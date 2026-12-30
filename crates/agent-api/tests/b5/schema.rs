@@ -738,7 +738,7 @@ async fn b5_shape(owner: &PgPool) -> BTreeSet<String> {
 async fn fresh_and_production_migration_orders_agree() {
     // production: main's ≤0134 already applied, then the release adds B5's 0140+
     let prod_url = common::fresh_database().await;
-    let prod = PgPool::connect(&prod_url).await.expect("owner pool");
+    let prod = common::owner_pool(&prod_url).await;
     let mut main = sqlx::migrate!("./migrations");
     main.migrations = Cow::Owned(main.iter().filter(|m| m.version <= 134).cloned().collect());
     assert!(
@@ -753,7 +753,7 @@ async fn fresh_and_production_migration_orders_agree() {
 
     // a fresh database: number order
     let fresh_url = common::fresh_database().await;
-    let fresh = PgPool::connect(&fresh_url).await.expect("owner pool");
+    let fresh = common::owner_pool(&fresh_url).await;
     sqlx::migrate!("./migrations")
         .run(&fresh)
         .await

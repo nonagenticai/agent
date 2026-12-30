@@ -27,6 +27,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
@@ -43,7 +44,7 @@ pub struct TestEnv {
 }
 
 struct TestDatabase {
-    admin: sqlx::postgres::PgConnectOptions,
+    admin: PgConnectOptions,
     name: String,
 }
 
@@ -51,7 +52,7 @@ type DatabaseGuards = std::sync::Mutex<HashMap<String, std::sync::Weak<TestDatab
 static DATABASE_GUARDS: std::sync::LazyLock<DatabaseGuards> =
     std::sync::LazyLock::new(Default::default);
 
-type CleanupRequest = (sqlx::postgres::PgConnectOptions, String);
+type CleanupRequest = (PgConnectOptions, String);
 
 /// The cleanup worker's last recorded outcome for one database, keyed by name.
 ///
@@ -92,7 +93,7 @@ struct DatabaseCleanup {
     workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
-async fn drop_database(admin: &sqlx::postgres::PgConnectOptions, name: &str) -> Result<(), String> {
+async fn drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), String> {
     use sqlx::Connection;
     let attempt = async {
         let mut conn = sqlx::PgConnection::connect_with(admin)
@@ -418,9 +419,7 @@ pub const APP_ROLE_PASSWORD: &str = "agent_app";
 /// across test binaries, so the guard must be cross-process: an in-process `OnceCell` does not
 /// cover it. The lock is transaction-scoped, so a `DO` block releases it when the statement ends.
 async fn ensure_app_role(base: &str) {
-    let admin = PgPool::connect(base)
-        .await
-        .expect("connect to the test postgres server");
+    let admin = connect_waited(base, "connect to the test postgres server").await;
     sqlx::query(
         "DO $$ BEGIN
              PERFORM pg_advisory_xact_lock(hashtext('agent_test_roles'));
@@ -479,7 +478,7 @@ pub async fn runtime_pool(owner: &PgPool) -> PgPool {
         .clone()
         .username("agent_runtime")
         .password(RUNTIME_ROLE_PASSWORD);
-    PgPool::connect_with(opts)
+    pool_waited(PgPoolOptions::new(), opts, "connect as agent_runtime")
         .await
         .expect("connect as agent_runtime")
 }
@@ -521,9 +520,7 @@ pub async fn role_statement(admin: &PgPool, sql: &'static str) {
 
 /// A superuser pool on the shared test server (role-level fixtures only; roles are server-wide).
 pub async fn server_admin() -> PgPool {
-    PgPool::connect(&server().await.base)
-        .await
-        .expect("connect to the test postgres server")
+    connect_waited(&server().await.base, "connect to the test postgres server").await
 }
 
 /// A fresh, empty, unmigrated database on the shared server; returns its owner URL.
@@ -534,12 +531,7 @@ pub async fn fresh_database() -> String {
 /// Boot the API on an existing database `url` (migrated to head by `state::build`, as in production): for
 /// upgrade tests that seed an older schema first.
 pub async fn env_for(url: String) -> TestEnv {
-    let vars = base_env(&url);
-    let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let state = state_waited(cfg).await.expect("state");
-    let owner = connect_waited(&url, "owner pool").await;
-    let app = agent_api::router(state.clone());
-    let e = TestEnv::new(state, app, owner);
+    let e = boot_on(&url, |_| {}).await;
     platform::install(&e).await;
     e
 }
@@ -557,7 +549,7 @@ pub async fn try_env() -> anyhow::Result<TestEnv> {
     let vars = base_env(&url);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned())?;
     let state = state_waited(cfg).await?;
-    let owner = PgPool::connect(&url).await?;
+    let owner = pool_waited(PgPoolOptions::new(), url.parse()?, "owner pool").await?;
     let app = agent_api::router(state.clone());
     let e = TestEnv::new(state, app, owner);
     platform::install(&e).await;
@@ -594,46 +586,128 @@ fn saturated(msg: &str) -> bool {
         || msg.contains("remaining connection slots are reserved")
 }
 
-/// A single pool connection, waiting out a saturated test server (5 s + 15 s of backoff) instead of failing the
-/// test that happened to ask first; any other error panics immediately.
-async fn connect_waited(url: &str, what: &str) -> PgPool {
-    for n in 1..=3u64 {
-        match PgPool::connect(url).await {
-            Ok(pool) => return pool,
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if saturated(&msg) && n < 3 {
-                    eprintln!(
-                        "{what} attempt {n}/3: the test server is saturated ({msg}); waiting"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(5 * n)).await;
-                } else {
-                    panic!("{what}: {msg}");
-                }
-            }
+/// Run `attempt` until it succeeds, at most 3 times; after a [`saturated`] refusal, `wait` gets the seconds to wait (5,
+/// then 10) and the refusal. Any other error, and the third refusal, is returned unchanged.
+///
+/// ⚠️ A server that is DOWN is retried too. sqlx's pool itself retries a refused connection, "too many clients" and
+/// "starting up" until its acquire timeout, and then reports the same `PoolTimedOut` as for a connection that hangs
+/// (sqlx-core 0.9.1, `PoolInner::connect`). So a dead server fails a boot after about 45 s (3 x 10 s + 15 s) and an
+/// owner pool after about 105 s (3 x 30 s + 15 s). Only an error sqlx returns itself, such as a dropped connection, a
+/// wrong password or a missing database, fails on the first attempt.
+pub async fn retry_saturated<T, E, A, Fut, S, Sleep>(
+    what: &str,
+    mut attempt: A,
+    mut wait: S,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    A: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    S: FnMut(u64, String) -> Sleep,
+    Sleep: Future<Output = ()>,
+{
+    let mut n = 1u64;
+    loop {
+        let e = match attempt().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        let msg = format!("{e:#}");
+        if n == 3 || !saturated(&msg) {
+            return Err(e);
         }
+        eprintln!(
+            "{what} attempt {n}/3: the test server is saturated, stalled or down ({msg}); waiting"
+        );
+        wait(5 * n, msg).await;
+        n += 1;
     }
-    unreachable!("the loop returns or panics")
 }
 
-/// Build the test state, waiting out a saturated server (5 s + 15 s of backoff); any other boot error is returned
-/// unchanged so a caller that reports errors keeps doing so.
-async fn state_waited(cfg: Config) -> anyhow::Result<AppState> {
-    for n in 1..=3u64 {
-        match agent_api::state::build_for_tests(cfg.clone(), TEST_SECRET).await {
-            Ok(st) => return Ok(st),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if saturated(&msg) && n < 3 {
-                    eprintln!("state attempt {n}/3: the test server is saturated ({msg}); waiting");
-                    tokio::time::sleep(std::time::Duration::from_secs(5 * n)).await;
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    }
-    unreachable!("the loop returns")
+/// The wait between two attempts of [`retry_saturated`].
+pub async fn wait_secs(secs: u64, _refusal: String) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+}
+
+/// A pool with the settings `pool` on the test server, through [`retry_saturated`].
+async fn pool_waited(
+    pool: PgPoolOptions,
+    options: PgConnectOptions,
+    what: &str,
+) -> Result<PgPool, sqlx::Error> {
+    retry_saturated(
+        what,
+        || pool.clone().connect_with(options.clone()),
+        wait_secs,
+    )
+    .await
+}
+
+async fn connect_waited(url: &str, what: &str) -> PgPool {
+    let options = url.parse().expect("test database URL");
+    pool_waited(PgPoolOptions::new(), options, what)
+        .await
+        .unwrap_or_else(|e| panic!("{what}: {e:#}"))
+}
+
+/// [`owner_pool`] with the test's own pool settings.
+pub async fn owner_pool_with(pool: PgPoolOptions, url: &str) -> PgPool {
+    let options = url.parse().expect("test database URL");
+    pool_waited(pool, options, "owner pool")
+        .await
+        .unwrap_or_else(|e| panic!("owner pool: {e:#}"))
+}
+
+/// The superuser pool on the test database `url`. Tests use this, never a bare `PgPool::connect`: a short stall of
+/// the shared server must not fail the test that happened to connect during it (issue #311).
+pub async fn owner_pool(url: &str) -> PgPool {
+    connect_waited(url, "owner pool").await
+}
+
+/// Run `migrations`, which must fail, and return the error with a NEW pool on `url`. sqlx returns early from a failed
+/// run without releasing its session advisory lock, and that connection goes back to the pool: a later run on any
+/// other connection of the pool waits until the idle reaper closes it (20 minutes, issue #311). Closing the pool
+/// ends the session, as the exiting process does in production.
+pub async fn refused_migration(
+    migrations: &sqlx::migrate::Migrator,
+    owner: PgPool,
+    url: &str,
+    why: &str,
+) -> (sqlx::migrate::MigrateError, PgPool) {
+    let err = migrations.run(&owner).await.expect_err(why);
+    owner.close().await;
+    (err, owner_pool(url).await)
+}
+
+/// Build the test state through [`retry_saturated`]; any other boot error is returned unchanged so a caller that
+/// reports errors keeps doing so. Tests use this, never a bare `build_for_tests` (issue #311).
+pub async fn state_waited(cfg: Config) -> anyhow::Result<AppState> {
+    state_waited_with(cfg, wait_secs).await
+}
+
+/// [`state_waited`] with the caller's `wait`, which sees every refusal that is retried.
+pub async fn state_waited_with<S, Sleep>(cfg: Config, wait: S) -> anyhow::Result<AppState>
+where
+    S: FnMut(u64, String) -> Sleep,
+    Sleep: Future<Output = ()>,
+{
+    retry_saturated(
+        "state",
+        || agent_api::state::build_for_tests(cfg.clone(), TEST_SECRET),
+        wait,
+    )
+    .await
+}
+
+/// Boot the API on the existing database `url`, the environment adjusted by `tweak`; no platform offering.
+pub async fn boot_on(url: &str, tweak: impl FnOnce(&mut HashMap<String, String>)) -> TestEnv {
+    let mut vars = base_env(url);
+    tweak(&mut vars);
+    let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
+    let state = state_waited(cfg).await.expect("state");
+    let owner = owner_pool(url).await;
+    let app = agent_api::router(state.clone());
+    TestEnv::new(state, app, owner)
 }
 
 /// A fresh, empty database on the shared server; returns its URL.
@@ -735,7 +809,7 @@ pub async fn env_bare_with(tweak: impl FnOnce(&mut HashMap<String, String>)) -> 
     tweak(&mut vars);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
     let state = state_waited(cfg).await.expect("state");
-    let owner = connect_waited(&url, "owner pool").await;
+    let owner = owner_pool(&url).await;
     let app = agent_api::router(state.clone());
     TestEnv::owned(state, app, owner)
 }

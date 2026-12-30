@@ -681,7 +681,7 @@ async fn migration_0132_rewrites_like_the_seeder_and_refuses_the_old_shape() {
 #[tokio::test]
 async fn migration_0132_rewrites_a_region_only_selection_so_its_check_holds() {
     let url = crate::common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = crate::common::owner_pool(&url).await;
     let mut before = sqlx::migrate!("./migrations");
     before.migrations =
         std::borrow::Cow::Owned(before.iter().filter(|m| m.version < 132).cloned().collect());
