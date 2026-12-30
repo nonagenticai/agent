@@ -8,7 +8,7 @@
 //!   `agent_handover_reminder_total{outcome}` counts what became of each look.
 //! - At most two posts, ever: the post is recorded before the edge is called and only a refusal that certainly posted
 //!   nothing takes it back. Telegram has no idempotency key, so a timeout counts as posted.
-//! - One sweeper per replica claims due items through `agent_claim_handover_overdue` (0313; the
+//! - One sweeper per replica claims due items through `agent_claim_handover_overdue` (0314; the
 //!   [`super::worker_mirror`] claim shape). It ticks because nothing happens at the moment an item falls due.
 //!
 //! The reminder names the item and how long the customer has waited, never the customer or what they wrote.

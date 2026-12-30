@@ -1,4 +1,4 @@
--- 0313 — overdue handover reminder (issue #314): staff are told in the handover's Telegram topic when nobody answered
+-- 0314 — overdue handover reminder (issue #314): staff are told in the handover's Telegram topic when nobody answered
 -- in time, once per item and at most once more (crate::conversations::overdue). Forward-only (pre-prod),
 -- drift-tolerant (IF NOT EXISTS, CREATE OR REPLACE).
 --
