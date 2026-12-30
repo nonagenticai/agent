@@ -1561,8 +1561,7 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
                   ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email, \
                 (SELECT c.started_at FROM conversation c \
                   WHERE c.job_id = $2 AND c.conversation_id = h.conversation_id) AS started_at, \
-                h.channel = 'staff' AND (h.env = 'test' OR NOT EXISTS ( \
-                  SELECT 1 FROM jobs j WHERE j.id = $2 AND j.audience = 'employees')) AS staff_test \
+                agent_handover_staff_test(h.tenant_id, h.job_id, h.id) AS staff_test \
            FROM agent_handover_items_owned h WHERE h.id = $1",
     )
     .bind(item_id)

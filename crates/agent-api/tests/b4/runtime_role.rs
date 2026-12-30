@@ -242,6 +242,13 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
         "EXECUTE",
     ),
     ("function", "agent_licence_attribution(text)", "", "EXECUTE"),
+    // 0314: the handover card's staff-test mark (invoker: it reads under the caller's own row policies)
+    (
+        "function",
+        "agent_handover_staff_test(uuid,uuid,text)",
+        "",
+        "EXECUTE",
+    ),
     // 0240: the MCP task poller's one cross-tenant claim (definer, runtime only)
     (
         "function",

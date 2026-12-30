@@ -283,6 +283,7 @@ async fn turn(
         let text = gate_block_text(&design, &verdict, locale.as_deref());
         return reply(st, bus, ctx, &text, false).await;
     }
+    recent::admit(st, ctx.tenant, ctx.job_id, &ids).await?;
     let hint = gates.hinter.hint(&verdict, &design);
     let model = match resolved {
         // the person who started the conversation (a staff test chat), else agent's service account

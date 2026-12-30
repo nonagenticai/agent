@@ -1,13 +1,16 @@
 //! Overdue handovers (#314): when no person answered a handed-over conversation by its first-response time, staff read
 //! it in the Telegram topic the handover opened — once, and once more [`REPEAT_AFTER`] later if it is still unanswered.
 //!
-//! - Due: a production item of a non-demo tenant, still open, with no first response, past `first_response_due`. An
-//!   item that falls due while the job is closed waits for the next opening; it is not overdue before that.
+//! - Due: a production item of a non-demo tenant, still open, with no first response, past `first_response_due` (4 hours
+//!   after it was queued when its job has no handover policy and so set none). Not a staff test chat's, also against the
+//!   live release (`agent_handover_staff_test`, the card's own mark). An item that falls due while the job is closed
+//!   waits for the next opening; it is not overdue before that.
 //! - `agent_handover_overdue_total` rises by one per item, the moment it is first found overdue (`overdue_at`), whether
 //!   or not a topic exists to post in: an alert on its increase fires for each item. No labels (never a tenant).
 //!   `agent_handover_reminder_total{outcome}` counts what became of each look.
-//! - At most two posts, ever: the post is recorded before the edge is called and only a refusal that certainly posted
-//!   nothing takes it back. Telegram has no idempotency key, so a timeout counts as posted.
+//! - Two reminders. The post is recorded before the edge is called; a timeout counts as posted, a refusal takes it back
+//!   and is tried again. Telegram has no idempotency key: when it took the line and then answered with a server error,
+//!   that try counts as refused and the same reminder can appear again. A rare double line is accepted over a lost one.
 //! - One sweeper per replica claims due items through `agent_claim_handover_overdue` (0314; the
 //!   [`super::worker_mirror`] claim shape). It ticks because nothing happens at the moment an item falls due.
 //!

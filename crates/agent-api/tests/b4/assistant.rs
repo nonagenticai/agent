@@ -561,7 +561,7 @@ async fn assistant_tool_call_goes_through_runner_checks() {
     assert_eq!(resolution(fx, "CS-2").await.outcome, CaseOutcome::Resolved);
 }
 
-/// One message of conversation `conv-<case>` at `at_ms`; its id.
+/// One message of conversation `conv-<case>` at `at_ms`, a customer's as the request gate let it through; its id.
 async fn message(
     fx: &Fx,
     conv: &str,
@@ -571,8 +571,9 @@ async fn message(
     at_ms: i64,
 ) -> String {
     sqlx::query_scalar(
-        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, case_id, role, author, text, at_ms) \
-         VALUES ($1, $2, $3, $4, $5, $5, $6, $7) RETURNING message_id::text",
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, case_id, role, author, text, at_ms, admitted) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, CASE WHEN $5 = 'customer' THEN true END) \
+         RETURNING message_id::text",
     )
     .bind(fx.d.f.tenant)
     .bind(fx.d.f.job.job_id)
@@ -586,8 +587,20 @@ async fn message(
     .unwrap()
 }
 
+async fn not_admitted(fx: &Fx, message_id: &str) {
+    sqlx::query(
+        "UPDATE conversation_message SET admitted = NULL WHERE message_id::text = $1 AND tenant_id = $2",
+    )
+    .bind(message_id)
+    .bind(fx.d.f.tenant)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+}
+
 /// CHAT-BOOK-1: the assistant asked for an email address and its case is closed. The visitor's address reaches the
-/// model with the lines it answers; a message a gate blocked (no case) or one of a handed-over case does not.
+/// model with the lines it answers; a message a gate blocked (no case), one of a handed-over case or one no gate let
+/// through does not.
 #[tokio::test]
 async fn a_follow_up_reaches_the_model_with_the_lines_it_answers() {
     let ax = setup("t7a-follow-up", true).await;
@@ -625,6 +638,9 @@ async fn a_follow_up_reaches_the_model_with_the_lines_it_answers() {
         40,
     )
     .await;
+    // on the resolved case, but no gate let it through: the answer to a parked question may be a secret
+    let parked = message(fx, conv, Some("CS-8"), "customer", "a parked answer", 45).await;
+    not_admitted(fx, &parked).await;
     let id = message(fx, conv, None, "customer", "visitor@example.com", 50).await;
     let o = orchestrator(fx, assistant(fx, &[]));
     ax.llm.script(vec![final_msg("On its way.")]);
@@ -660,6 +676,8 @@ async fn messages_answered_together_are_all_asked() {
     let id = message(fx, conv, Some("CS-1"), "customer", "Hi", 50).await;
     message(fx, conv, Some("CS-1"), "customer", "What does it cost?", 51).await;
     message(fx, conv, Some("CS-1"), "agent", "an answer", 52).await;
+    let parked = message(fx, conv, Some("CS-1"), "customer", "a parked answer", 53).await;
+    not_admitted(fx, &parked).await;
     message(fx, conv, Some("CS-2"), "customer", "a later turn", 60).await;
     let together = "Hi\nWhat does it cost?";
 

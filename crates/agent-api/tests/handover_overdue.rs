@@ -1,10 +1,11 @@
 //! Overdue handover reminders (#314, crate::conversations::overdue): staff read one line in the handover's Telegram
 //! topic when nobody answered in time, one more later, never a third; none for an item that was answered, closed, of a
-//! demo tenant or of the test environment; one that falls due while closed waits for the opening. Real Postgres 19.
+//! demo tenant, of the test environment or of a staff test chat; one that falls due while closed waits for the
+//! opening. Real Postgres 19.
 use crate::common;
 use crate::worker_mirror::{queued, telegram_worker, wait_telegram_thread};
 
-use agent_api::conversations::overdue;
+use agent_api::conversations::{handover, overdue, store};
 use common::conv::{self, Ctx};
 use serde_json::{Value, json};
 
@@ -13,9 +14,50 @@ async fn handed_over(c: &Ctx) -> String {
     telegram_worker(c).await;
     let (_, item) = queued(c, "wc-1").await;
     wait_telegram_thread(c).await;
+    // the job was never released, but a customer channel's conversation is a production one
+    set(c, "first_response_due = now() + interval '1 hour'").await;
+    assert_eq!(self::item(c).await["env"], "prod");
+    item
+}
+
+/// An item of the tenant's own, raised over `channel` in `env` as the drain raises it (case, then item), an hour past
+/// its due time: its id.
+async fn raised(c: &Ctx, channel: &str, env: &str) -> String {
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let conv = store::Conv {
+        id: format!("conv-{channel}-{env}"),
+        channel: channel.into(),
+        env: env.into(),
+        customer_id: Some("cust-1".into()),
+        customer_name: None,
+        initiator_sub: None,
+        identity_source: None,
+        customer_email: None,
+        identity_strength: None,
+    };
+    let d = store::design_of(&mut tx, c.job, "j1", &conv).await.unwrap();
+    let case_id = store::create_case(&mut tx, c.job, &conv, "Help", &d)
+        .await
+        .unwrap();
+    let item = handover::create(
+        &mut tx,
+        handover::NewItem {
+            job_id: c.job,
+            case_id: &case_id,
+            conv: &conv,
+            reason: "customer_asked",
+            trigger: "test",
+            subject: "Help",
+            actor: "agent",
+            design: &d,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     set(
         c,
-        "env = 'prod', first_response_due = now() + interval '1 hour'",
+        "queued_at = now() - interval '3 hours', first_response_due = now() - interval '1 hour'",
     )
     .await;
     item
@@ -100,7 +142,6 @@ async fn an_item_nobody_waits_for_is_not_reminded() {
             "state = 'resolved', closed_at = now()",
             "state = 'queued', closed_at = NULL",
         ),
-        ("env = 'test'", "env = 'prod'"),
     ] {
         set(&c, off).await;
         sweep(&c).await;
@@ -114,6 +155,101 @@ async fn an_item_nobody_waits_for_is_not_reminded() {
     demo(&c, false).await;
     sweep(&c).await;
     assert_eq!(c.edge.notes().len(), 1, "the same item, once it counts");
+}
+
+/// CHAT-OVERDUE-3: a chat in the test environment is nobody's customer.
+#[tokio::test]
+async fn a_test_environment_item_is_not_reminded() {
+    let c = conv::setup().await;
+    raised(&c, "web_chat", "test").await;
+    sweep(&c).await;
+    assert_eq!(item(&c).await["overdue_at"], Value::Null);
+}
+
+/// CHAT-OVERDUE-5: a staff member's test chat against the live release is neither reminded nor counted, by the
+/// definition the card is marked with; the staff chat of an employees job is a real conversation and is.
+#[tokio::test]
+async fn a_staff_test_chat_in_production_is_not_reminded() {
+    let c = conv::setup().await;
+    let id = raised(&c, "staff", "prod").await;
+    let staff_test = async || -> bool {
+        sqlx::query_scalar("SELECT agent_handover_staff_test($1, $2, $3)")
+            .bind(c.t)
+            .bind(c.job)
+            .bind(&id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap()
+    };
+    assert!(staff_test().await);
+    sweep(&c).await;
+    let i = item(&c).await;
+    assert_eq!(i["overdue_at"], Value::Null, "{i}");
+    assert_eq!(i["reminder_state"], "pending", "{i}");
+
+    sqlx::query("UPDATE jobs SET audience = 'employees' WHERE id = $1")
+        .bind(c.job)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    assert!(!staff_test().await);
+    sweep(&c).await;
+    let i = item(&c).await;
+    assert!(i["overdue_at"].is_string(), "{i}");
+}
+
+/// CHAT-OVERDUE-6: a job without a handover policy gives its items no due time; they are due 4 hours after they were
+/// queued.
+#[tokio::test]
+async fn an_item_without_a_due_time_is_due_after_four_hours() {
+    let c = conv::setup().await;
+    handed_over(&c).await;
+    set(
+        &c,
+        "first_response_due = NULL, queued_at = now() - interval '3 hours 50 minutes'",
+    )
+    .await;
+    sweep(&c).await;
+    assert!(c.edge.notes().is_empty(), "not due yet");
+    set(&c, "queued_at = now() - interval '4 hours 1 minute'").await;
+    sweep(&c).await;
+    assert_eq!(c.edge.notes().len(), 1);
+}
+
+/// CHAT-OVERDUE-7: what was already overdue when 0314 ships is not announced, nor is a staff test chat; an item that
+/// still has time is. The migration is written to run again, so it is.
+#[tokio::test]
+async fn shipping_the_reminder_announces_nothing_old() {
+    let c = conv::setup().await;
+    handed_over(&c).await;
+    for (what, state) in [
+        ("first_response_due = now() + interval '1 hour'", "pending"),
+        (
+            "first_response_due = NULL, queued_at = now() - interval '1 hour'",
+            "pending",
+        ),
+        ("queued_at = now() - interval '5 hours'", "done"),
+        (OVERDUE, "done"),
+    ] {
+        set(&c, "reminder_state = 'pending'").await;
+        set(&c, what).await;
+        ship(&c).await;
+        assert_eq!(item(&c).await["reminder_state"], state, "{what}");
+    }
+    let c = conv::setup().await;
+    raised(&c, "staff", "prod").await;
+    set(&c, "first_response_due = now() + interval '1 hour'").await;
+    ship(&c).await;
+    assert_eq!(item(&c).await["reminder_state"], "done", "a staff test");
+}
+
+async fn ship(c: &Ctx) {
+    sqlx::raw_sql(include_str!(
+        "../migrations/0314_handover_overdue_reminder.sql"
+    ))
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
 }
 
 async fn demo(c: &Ctx, on: bool) {
