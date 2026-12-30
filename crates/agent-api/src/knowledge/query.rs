@@ -373,12 +373,14 @@ struct PriceForms {
     tails: &'static [&'static str],
 }
 
-/// A form matches when it is the whole question, alone or with one of its tails ([`price_question`]), whatever greeting
-/// or filler surrounds it. English questions with anything else around the form are handled by [`PRICE_FORMS`]. A form
-/// that points at an earlier topic ("how much is it?", "wat kost dit?") is left out: the search does not know the
-/// conversation. Measured on two public sites (issue #313, 2026-12-30): the bare rewrites score 0.58 or higher, the
-/// rewrites with a tail 0.40 or higher, and the asked texts 0.15 or lower ("how does pricing work" up to 0.80). Polish
-/// and Russian have no tails: their rewrites with one stay below the floor on one of the two sites.
+/// A form matches when it is the whole question, alone or with one of its tails ([`price_question`]), whatever
+/// greeting or filler surrounds it. English questions with anything else around the form are handled by
+/// [`PRICE_FORMS`]. "How much is it?" and "wat kost dit?" are left out: they point at an earlier topic, and the
+/// search does not know the conversation. "Was kostet das?", "combien ça coûte ?", "ile to kosztuje?" and "сколько
+/// это стоит?" can too, but they are the ordinary way to ask for a price. Measured on two public sites (issue #313,
+/// 2026-12-30): the bare rewrites score 0.58 or higher, the rewrites with a tail 0.40 or higher, and the asked texts
+/// 0.15 or lower ("how does pricing work" up to 0.80). Polish and Russian have no tails: their rewrites with one stay
+/// below the floor on one of the two sites.
 const PRICE_QUESTIONS: &[PriceForms] = &[
     PriceForms {
         rewrite: "how does the pricing of {brand} work{tail}?",
@@ -511,8 +513,8 @@ const SITE_REQUESTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The English price forms replaced inside a longer question ("Hi all, how much does it cost for a large team?"),
-/// unless it names a purchase ([`PURCHASES`]).
+/// The English price forms replaced inside a longer question ("Hi all, how much does it cost for a large team?"). Only
+/// a job whose identity names a site gets a rewrite, so "it" is what that site sells.
 const PRICE_FORMS: &[(&str, &str)] = &[
     (
         "how much does it cost",
@@ -528,37 +530,6 @@ const PRICE_FORMS: &[(&str, &str)] = &[
         "how does the pricing of {brand} work?",
     ),
     ("what is the cost?", "how does the pricing of {brand} work?"),
-];
-
-/// What a visitor owns or ordered: "How much does it cost to ship my parcel?" asks about the parcel, not about what the
-/// site sells, so an English question with one of these words keeps its price form.
-const PURCHASES: &[&str] = &[
-    "ticket",
-    "tickets",
-    "order",
-    "orders",
-    "parcel",
-    "parcels",
-    "shipment",
-    "shipments",
-    "ship",
-    "shipping",
-    "delivery",
-    "deliveries",
-    "invoice",
-    "invoices",
-    "item",
-    "items",
-    "return",
-    "returns",
-    "refund",
-    "refunds",
-    "booking",
-    "bookings",
-    "reservation",
-    "reservations",
-    "repair",
-    "repairs",
 ];
 
 /// Greetings and filler around a whole question ("Hi there, how much does it cost, please?"); a phrase comes before
@@ -949,13 +920,6 @@ fn whole_question(text: &str) -> String {
     asked.to_owned()
 }
 
-/// Does `text` name something the visitor owns or ordered ([`PURCHASES`])?
-fn names_a_purchase(text: &str) -> bool {
-    fold(text)
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| PURCHASES.contains(&w))
-}
-
 /// Is `tail` the qualifier `pattern`, where `#` stands for any number?
 fn is_tail(tail: &str, pattern: &str) -> bool {
     let number = |w: &str| {
@@ -1019,9 +983,7 @@ pub fn expansion(text: &str, site: &SiteName) -> Option<String> {
         !f.is_empty() && lower.contains(f.as_str())
     };
     let mut forms: Vec<&(&str, &str)> = QUESTION_FORMS.iter().collect();
-    if !names_a_purchase(text) {
-        forms.extend(PRICE_FORMS);
-    }
+    forms.extend(PRICE_FORMS);
     let triggered = SITE_PHRASES.iter().any(|p| has(p))
         || QUESTION_TRIGGERS.iter().any(|p| has(p))
         || forms.iter().any(|(p, _)| has(p));
@@ -1474,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn a_price_question_about_a_purchase_or_an_earlier_topic_is_not_rewritten() {
+    fn a_question_that_is_not_a_known_price_form_is_not_rewritten() {
         let site = SiteName {
             host: "example.test".into(),
             brand: Some("Acme".into()),
@@ -1485,12 +1447,6 @@ mod tests {
             "Wat kost dit?",
             "What does my ticket cost?",
             "How much does my ticket cost?",
-            "How much does it cost to ship my parcel?",
-            "How much does it cost for my ticket?",
-            "How much does it cost per order?",
-            "How much does it cost for 3 tickets?",
-            "How much does it cost for a small team to return an order?",
-            "Where is my parcel and what does it cost?",
             "Wat kost mijn ticket?",
             "Wat kost het ticket?",
             "Was kostet mein Ticket?",
@@ -1509,8 +1465,8 @@ mod tests {
         }
     }
 
-    /// Everything the previous English forms rewrote is still rewritten, except a question that names a purchase and
-    /// "how much is it?", which points at an earlier topic.
+    /// Everything the previous English forms rewrote is still rewritten, except "how much is it?", which points at an
+    /// earlier topic.
     #[test]
     fn a_price_question_rewritten_before_is_still_rewritten() {
         let site = SiteName {
@@ -1552,14 +1508,16 @@ mod tests {
                 " monthly?",
                 " to get started?",
                 " if we are with three people?",
+                " per ticket?",
+                " to sell tickets?",
+                " in order to get started?",
+                ", can I pay by invoice?",
+                ", is there a refund?",
+                " per booking?",
             ] {
                 let asked = format!("{form}{tail}");
                 let got = expansion(&asked, &site).unwrap_or_default();
                 assert!(got.contains("the pricing of Acme work"), "{asked} -> {got}");
-            }
-            for purchase in PURCHASES {
-                let asked = format!("{form} for the {purchase}?");
-                assert_eq!(expansion(&asked, &site), None, "{asked}");
             }
         }
         // what surrounds the form stays in the question
