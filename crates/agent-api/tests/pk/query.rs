@@ -757,7 +757,7 @@ async fn a_site_deictic_question_below_the_floor_is_retried_with_the_site_name()
     // the asked text scores below the floor; the name-substituted query grounds
     lock(&w.fake.rag).hits = vec![hit_at(0.10)];
     lock(&w.fake.rag).hits_by_query = vec![(
-        "What do Acme (example.test) offer?".to_string(),
+        "What does Acme (example.test) offer?".to_string(),
         vec![hit_at(0.90)],
     )];
     let design = site_design(&w);
@@ -768,17 +768,17 @@ async fn a_site_deictic_question_below_the_floor_is_retried_with_the_site_name()
         &design,
         STAGE,
         "faq.x",
-        "What do you offer?",
+        "What does this site offer?",
         Some(3),
     )
     .await
     .expect("search");
-    assert_eq!(used, "What do Acme (example.test) offer?");
+    assert_eq!(used, "What does Acme (example.test) offer?");
     assert_eq!(answer.resp.results.len(), 1);
     let qs = w.queries();
     assert_eq!(qs.len(), 2, "the asked query and the one retry");
-    assert_eq!(qs[0].body["query"], "What do you offer?");
-    assert_eq!(qs[1].body["query"], "What do Acme (example.test) offer?");
+    assert_eq!(qs[0].body["query"], "What does this site offer?");
+    assert_eq!(qs[1].body["query"], "What does Acme (example.test) offer?");
 }
 
 #[tokio::test]
@@ -795,12 +795,12 @@ async fn a_question_that_grounds_is_never_rewritten() {
         &design,
         STAGE,
         "faq.x",
-        "What do you offer?",
+        "What does this site offer?",
         Some(3),
     )
     .await
     .expect("search");
-    assert_eq!(used, "What do you offer?");
+    assert_eq!(used, "What does this site offer?");
     assert_eq!(w.queries().len(), 1, "a grounded question is not retried");
 }
 
@@ -814,7 +814,7 @@ async fn a_weak_hit_above_the_floor_is_retried_and_the_stronger_expansion_is_kep
     // (measured 0.756) and replaces it
     lock(&w.fake.rag).hits = vec![hit_at(0.427)];
     lock(&w.fake.rag).hits_by_query = vec![(
-        "What do Acme (example.test) offer?".to_string(),
+        "What does Acme (example.test) offer?".to_string(),
         vec![hit_at(0.756)],
     )];
     let design = site_design(&w);
@@ -825,17 +825,17 @@ async fn a_weak_hit_above_the_floor_is_retried_and_the_stronger_expansion_is_kep
         &design,
         STAGE,
         "faq.x",
-        "What do you offer?",
+        "What does this site offer?",
         Some(3),
     )
     .await
     .expect("search");
-    assert_eq!(used, "What do Acme (example.test) offer?");
+    assert_eq!(used, "What does Acme (example.test) offer?");
     assert_eq!(answer.resp.results.len(), 1);
     let qs = w.queries();
     assert_eq!(qs.len(), 2, "the weak asked query and the one retry");
-    assert_eq!(qs[0].body["query"], "What do you offer?");
-    assert_eq!(qs[1].body["query"], "What do Acme (example.test) offer?");
+    assert_eq!(qs[0].body["query"], "What does this site offer?");
+    assert_eq!(qs[1].body["query"], "What does Acme (example.test) offer?");
 }
 
 #[tokio::test]
@@ -845,7 +845,7 @@ async fn a_weak_hit_keeps_the_asked_query_when_the_expansion_is_not_better() {
     w.kind("faq.x", Some("faq"), &[]).await;
     lock(&w.fake.rag).hits = vec![hit_at(0.427)];
     lock(&w.fake.rag).hits_by_query = vec![(
-        "What do Acme (example.test) offer?".to_string(),
+        "What does Acme (example.test) offer?".to_string(),
         vec![hit_at(0.40)],
     )];
     let design = site_design(&w);
@@ -856,12 +856,12 @@ async fn a_weak_hit_keeps_the_asked_query_when_the_expansion_is_not_better() {
         &design,
         STAGE,
         "faq.x",
-        "What do you offer?",
+        "What does this site offer?",
         Some(3),
     )
     .await
     .expect("search");
-    assert_eq!(used, "What do you offer?");
+    assert_eq!(used, "What does this site offer?");
     assert_eq!(
         w.queries().len(),
         2,
@@ -890,65 +890,4 @@ async fn a_question_with_no_site_reference_is_not_retried() {
     .expect("search");
     assert_eq!(used, "How do I reset my password?");
     assert_eq!(w.queries().len(), 1);
-}
-
-/// The site question whose asked wording never finds an answer, searched with `hits` for it and `rewritten` for the
-/// question naming the site: the query that answered, its best score, and the queries in the order they were sent.
-async fn rewrite_first_search(hits: f32, rewritten: f32) -> (String, f32, Vec<String>) {
-    let w = world().await;
-    w.tenant_leaf("faq").await;
-    w.kind("faq.x", Some("faq"), &[]).await;
-    lock(&w.fake.rag).hits = vec![hit_at(hits)];
-    lock(&w.fake.rag).hits_by_query = vec![(
-        "What does Acme (example.test) offer?".to_string(),
-        vec![hit_at(rewritten)],
-    )];
-    let design = site_design(&w);
-    let (answer, used) = agent_api::knowledge::query::search_for_question(
-        &w.e.state,
-        w.tenant,
-        &w.job,
-        &design,
-        STAGE,
-        "faq.x",
-        "What does this site offer?",
-        Some(3),
-    )
-    .await
-    .expect("search");
-    let best = agent_api::knowledge::query::best_grounded_score(&answer).unwrap_or_default();
-    let sent = w
-        .queries()
-        .iter()
-        .map(|q| q.body["query"].as_str().unwrap_or_default().to_owned())
-        .collect();
-    (used, best, sent)
-}
-
-#[tokio::test]
-async fn a_confident_rewrite_searched_first_saves_the_asked_search() {
-    let (used, best, sent) = rewrite_first_search(0.02, 0.90).await;
-    assert_eq!(used, "What does Acme (example.test) offer?");
-    assert_eq!(best, 0.90);
-    assert_eq!(sent, ["What does Acme (example.test) offer?"]);
-}
-
-#[tokio::test]
-async fn a_weak_rewrite_searched_first_still_searches_the_asked_text_and_keeps_the_better() {
-    let both = [
-        "What does Acme (example.test) offer?",
-        "What does this site offer?",
-    ];
-    // the rewrite is weak but better
-    let (used, best, sent) = rewrite_first_search(0.02, 0.50).await;
-    assert_eq!(used, both[0]);
-    assert_eq!(best, 0.50);
-    assert_eq!(sent, both);
-    // the asked text is better, weak or confident: it answers as before
-    for asked in [0.55, 0.90] {
-        let (used, best, sent) = rewrite_first_search(asked, 0.40).await;
-        assert_eq!(used, both[1], "{asked}");
-        assert_eq!(best, asked);
-        assert_eq!(sent, both, "{asked}");
-    }
 }

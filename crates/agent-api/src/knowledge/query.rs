@@ -520,32 +520,6 @@ const SITE_REQUESTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Whole questions about the site whose asked wording never finds an answer, so the rewrite is searched first
-/// ([`rewrite_first`]). Measured on three public sites 2026-12-30: each scores 0.17 or lower as asked and 0.55 or
-/// higher naming the site. "What do you offer?" (0.427 as asked) and "How does it work?" (0.886) are left out.
-const REWRITE_FIRST: &[&str] = &[
-    "what does this site offer",
-    "what is this website about",
-    "what does it do",
-    "who are you",
-    "wat biedt deze site aan",
-    "wat doen jullie",
-    "was bietet diese website an",
-    "was macht ihr",
-    "que propose ce site",
-    "que faites-vous",
-    "qué ofrece este sitio",
-    "qué hacen",
-    "co oferuje ta strona",
-    "czym się zajmujecie",
-    "что предлагает этот сайт",
-    "чем вы занимаетесь",
-    "ماذا يقدم هذا الموقع",
-    "מה מציע האתר הזה",
-    "这个网站提供什么",
-    "你们提供什么",
-];
-
 /// The greetings that may open a whole question ("Hi, how much does it cost?").
 const GREETINGS: &[&str] = &[
     "hello",
@@ -910,12 +884,6 @@ fn site_request(text: &str, site: &SiteName) -> Option<String> {
         })
 }
 
-/// Should the rewrite be searched before the asked text? Yes for the whole questions whose asked wording is known to
-/// find nothing: the generic price questions and [`REWRITE_FIRST`].
-fn rewrite_first(text: &str, site: &SiteName) -> bool {
-    REWRITE_FIRST.contains(&whole_question(text).as_str()) || price_question(text, site).is_some()
-}
-
 /// The expanded query for a site-deictic question, or `None` when `text` does not refer to the site itself.
 /// A question form ("wer seid ihr", ...) is replaced by a third-person form naming the site; a site phrase
 /// ("this site", "deze site", "cette page", ...) is replaced whole; the pronouns ("you", "jullie", "ihr",
@@ -974,10 +942,6 @@ pub fn best_grounded_score(answer: &LeafSetAnswer) -> Option<f32> {
 /// itself, one retry with the site's public name substituted ([`expansion`]), kept only when it is grounded and
 /// scores higher. Returns the answer and the query that produced it. A failed retry is logged and never fails the
 /// turn: the first answer stands.
-///
-/// A question whose asked wording is known to find nothing ([`rewrite_first`]) is searched the other way round: a
-/// confident rewrite answers without the asked search; otherwise the asked text is searched too and the same choice
-/// is made between the two.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_for_question(
     st: &AppState,
@@ -989,73 +953,36 @@ pub async fn search_for_question(
     text: &str,
     top_k: Option<usize>,
 ) -> crate::error::ApiResult<(LeafSetAnswer, String)> {
-    let search = |query: &str| {
-        let req = QueryReq {
-            query: query.to_owned(),
-            top_k,
-            ..QueryReq::default()
-        };
-        async move { kinds::search(st, tenant, job, stage, kind, &design.of, &req).await }
+    let asked = QueryReq {
+        query: text.to_owned(),
+        top_k,
+        ..QueryReq::default()
     };
-    // the rewrite's search; a failure is logged and counts as no answer
-    let search_rewrite = |query: &str| {
-        let found = search(query);
-        async move {
-            found
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!(
-                        tenant = %tenant,
-                        job = %job.key,
-                        stage,
-                        kind,
-                        code = e.code(),
-                        "knowledge_query_expansion_failed"
-                    );
-                })
-                .ok()
-        }
-    };
-    let expanded_used = || {
-        tracing::info!(
-            tenant = %tenant,
-            job = %job.key,
-            stage,
-            kind,
-            "knowledge_query_expanded"
-        );
-    };
-    let confident =
-        |a: &LeafSetAnswer| best_grounded_score(a).is_some_and(|s| s >= CONFIDENT_HIT_SCORE);
-
-    let site = site_name(design);
-    let expanded = site.as_ref().and_then(|site| expansion(text, site));
-    // `None` until the rewrite was searched; then its answer, `None` when that search failed
-    let mut rewritten: Option<Option<LeafSetAnswer>> = None;
-    if let (Some(site), Some(q)) = (&site, &expanded)
-        && rewrite_first(text, site)
-    {
-        match search_rewrite(q).await {
-            Some(a) if confident(&a) => {
-                expanded_used();
-                return Ok((a, q.clone()));
-            }
-            other => rewritten = Some(other),
-        }
-    }
-    let first = search(text).await?;
-    if confident(&first) {
+    let first = kinds::search(st, tenant, job, stage, kind, &design.of, &asked).await?;
+    if best_grounded_score(&first).is_some_and(|s| s >= CONFIDENT_HIT_SCORE) {
         return Ok((first, text.to_owned()));
     }
-    let Some(expanded) = expanded else {
+    let Some(expanded) = site_name(design).and_then(|site| expansion(text, &site)) else {
         return Ok((first, text.to_owned()));
     };
-    let second = match rewritten {
-        Some(searched) => searched,
-        None => search_rewrite(&expanded).await,
+    let retry = QueryReq {
+        query: expanded.clone(),
+        top_k,
+        ..QueryReq::default()
     };
-    let Some(second) = second else {
-        return Ok((first, text.to_owned()));
+    let second = match kinds::search(st, tenant, job, stage, kind, &design.of, &retry).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(
+                tenant = %tenant,
+                job = %job.key,
+                stage,
+                kind,
+                code = e.code(),
+                "knowledge_query_expansion_failed"
+            );
+            return Ok((first, text.to_owned()));
+        }
     };
     let better = match (best_grounded_score(&first), best_grounded_score(&second)) {
         (None, Some(_)) => true,
@@ -1063,7 +990,13 @@ pub async fn search_for_question(
         _ => false,
     };
     if better {
-        expanded_used();
+        tracing::info!(
+            tenant = %tenant,
+            job = %job.key,
+            stage,
+            kind,
+            "knowledge_query_expanded"
+        );
         Ok((second, expanded))
     } else {
         Ok((first, text.to_owned()))
@@ -1348,39 +1281,6 @@ mod tests {
             ("כמה זה עולה לחודש?", "איך עובד התמחור של Merqi לחודש?"),
         ] {
             assert_eq!(expansion(asked, &site).as_deref(), Some(want), "{asked}");
-        }
-    }
-
-    #[test]
-    fn only_questions_whose_wording_finds_nothing_search_the_rewrite_first() {
-        let site = SiteName {
-            host: "merqi.nl".into(),
-            brand: Some("Merqi".into()),
-        };
-        for asked in [
-            "What does this site offer?",
-            "Hi, what does it do?",
-            "Que propose ce site ?",
-            "这个网站提供什么？",
-            "How much does it cost?",
-            "How much does it cost per user?",
-            "Was kostet das?",
-        ] {
-            assert!(rewrite_first(asked, &site), "{asked}");
-        }
-        for asked in [
-            "What do you offer?",
-            "How does it work?",
-            "How can I get in touch?",
-            "What does this site offer for my parcel?",
-            "What does my ticket cost?",
-            "Where is my order?",
-        ] {
-            assert!(!rewrite_first(asked, &site), "{asked}");
-        }
-        // every listed question has a rewrite to search
-        for asked in REWRITE_FIRST {
-            assert!(expansion(asked, &site).is_some(), "{asked}");
         }
     }
 
