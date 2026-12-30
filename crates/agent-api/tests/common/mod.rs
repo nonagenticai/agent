@@ -740,6 +740,32 @@ pub async fn env_bare_with(tweak: impl FnOnce(&mut HashMap<String, String>)) -> 
     TestEnv::owned(state, app, owner)
 }
 
+/// How many 25 ms polls a test gives work that runs off the request (a spawned worker notify, a mirror, a release
+/// hook): 30 s. The shared CI runner's speed varies (the suite took 2172 s and 3210 s on 2026-12-29), so a 5 s bound
+/// failed on work that was only slow (issue #309). A wait ends as soon as its condition holds.
+pub const DETACHED_POLLS: usize = 1200;
+
+/// `agent_app` backends of this database that hold a transaction open while the caller's request is suspended (it
+/// awaits the test's resolver probe). A held transaction is idle and stays so until the probe returns; the pool's own
+/// `after_release` check and a detached hook are neither, so sample until none is left, for at most 5 s (issue #309).
+pub async fn held_app_transactions(owner: &PgPool) -> i64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND usename = 'agent_app' \
+                AND state IN ('idle in transaction', 'idle in transaction (aborted)')",
+        )
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        if open == 0 || std::time::Instant::now() >= deadline {
+            return open;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 /// Inserts a tenant through the owner pool (RLS does not apply to it).
 pub async fn insert_tenant(db: &PgPool, id: uuid::Uuid, name: &str) {
     sqlx::query(

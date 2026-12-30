@@ -644,7 +644,7 @@ async fn worker_binding(c: &Ctx, kind: &str, settings: Value, credential: Value)
 }
 
 async fn wait_worker_thread(c: &Ctx) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         if !c
             .texts("SELECT external_id FROM channel_conversation_refs WHERE side = 'worker'")
             .await
@@ -698,9 +698,9 @@ async fn mirror_row(
     .unwrap()
 }
 
-/// Poll (25 ms steps, at most 5 s) until message `id` matches SQL condition `cond`; the fast path runs off the request.
+/// Poll (25 ms steps, at most 30 s) until message `id` matches SQL condition `cond`; the fast path runs off the request.
 async fn wait_mirror(c: &Ctx, id: Uuid, cond: &str) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM conversation_message WHERE message_id = $1 AND ({cond})"
         )))
@@ -1027,8 +1027,8 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     .unwrap();
     let (_, item) = queued(&c, "wc-crm").await;
     let mut seen = None;
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    for _ in 0..common::DETACHED_POLLS {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         let row: CrmAttemptRow = sqlx::query_as(
             "SELECT crm_state, crm_attempts, crm_error, crm_due_at, crm_claim \
                FROM agent_handover_items WHERE id = $1",

@@ -326,14 +326,7 @@ async fn slot_host_is_resolved_before_the_transaction() {
                 if h != target {
                     return;
                 }
-                let open: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity \
-                      WHERE datname = current_database() AND usename = 'agent_app' \
-                        AND pid <> pg_backend_pid() AND xact_start IS NOT NULL",
-                )
-                .fetch_one(&owner)
-                .await
-                .unwrap();
+                let open = common::held_app_transactions(&owner).await;
                 seen.lock().unwrap().push(open);
             }) as Pin<Box<dyn Future<Output = ()> + Send>>
         });
