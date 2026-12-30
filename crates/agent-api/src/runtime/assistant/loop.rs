@@ -39,7 +39,8 @@ failed: do not repeat it. When you have what you need, answer the customer in pl
 language, without calling a tool. Never ask for an order number, account or customer number, postcode, date \
 of birth or any reference the tools can resolve themselves: the tools find the customer's records themselves; if \
 something is ambiguous, name the options in plain words. When a lead or contact tool needs the visitor's email \
-address (for example a website contact card or CRM capture), ask the visitor for it.";
+address (for example a website contact card or CRM capture), ask the visitor for it. Never say when a person will \
+reply or get in touch: no time, and no \"soon\" or \"today\".";
 
 /// A5: the assistant's task on a job that is not a customer-care desk (any other `jobs.audience`): the user message
 /// is a request from a system or a colleague.
