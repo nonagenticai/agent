@@ -46,7 +46,7 @@ fn all_versions() -> Vec<i64> {
 #[tokio::test]
 async fn higher_applied_first_then_lower_pending() {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
 
     let mut partial = sqlx::migrate!("./migrations");
     partial.migrations = Cow::Owned(
@@ -93,7 +93,7 @@ async fn higher_applied_first_then_lower_pending() {
 #[tokio::test]
 async fn number_order_fresh() {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run(&owner)
         .await

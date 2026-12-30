@@ -3,13 +3,10 @@
 //! container for this binary). Keys are built at runtime: no key literal is committed.
 use crate::common;
 
-use std::collections::HashMap;
-
-use agent_api::config::Config;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use common::{TestEnv, get, insert_tenant, send};
+use common::{boot_on as boot, get, insert_tenant, send};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -17,19 +14,6 @@ use uuid::Uuid;
 fn legacy_bytes() -> [u8; 32] {
     let v: Vec<u8> = (0u8..32).collect();
     v.try_into().unwrap()
-}
-
-/// Boot the API on `url` with the test environment adjusted by `tweak`.
-async fn boot(url: &str, tweak: impl FnOnce(&mut HashMap<String, String>)) -> TestEnv {
-    let mut vars = common::base_env(url);
-    tweak(&mut vars);
-    let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let state = agent_api::state::build_for_tests(cfg, common::TEST_SECRET)
-        .await
-        .expect("state");
-    let owner = PgPool::connect(url).await.expect("owner pool");
-    let app = agent_api::router(state.clone());
-    TestEnv::new(state, app, owner)
 }
 
 async fn tenant_token(owner: &PgPool, t: Uuid) -> Option<String> {

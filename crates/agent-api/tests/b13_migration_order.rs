@@ -31,7 +31,7 @@ fn all_versions() -> Vec<i64> {
 
 async fn fresh() -> PgPool {
     let url = common::fresh_database().await;
-    PgPool::connect(&url).await.expect("owner pool")
+    common::owner_pool(&url).await
 }
 
 #[test]

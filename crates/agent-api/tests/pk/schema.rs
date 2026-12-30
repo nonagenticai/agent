@@ -707,7 +707,7 @@ async fn pk_migrations_apply_on_top_of_0122() {
     const B4: [i64; 7] = [62, 64, 65, 66, 68, 123, 128];
     for with_b13 in [false, true] {
         let url = common::fresh_database().await;
-        let owner = PgPool::connect(&url).await.expect("owner pool");
+        let owner = common::owner_pool(&url).await;
         let mut before = sqlx::migrate!("./migrations");
         before.migrations = std::borrow::Cow::Owned(
             before

@@ -8,11 +8,8 @@ use sqlx::postgres::PgPoolOptions;
 #[tokio::test]
 async fn a_connection_left_in_a_transaction_is_never_reused() {
     let url = common::fresh_database().await;
-    let pool = agent_api::state::transaction_safe(PgPoolOptions::new())
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .unwrap();
+    let options = agent_api::state::transaction_safe(PgPoolOptions::new()).max_connections(1);
+    let pool = common::owner_pool_with(options, &url).await;
     // what a cancelled `begin()` leaves behind: BEGIN on the server, nothing tracked by sqlx
     {
         let mut c = pool.acquire().await.unwrap();

@@ -813,7 +813,7 @@ async fn limits_survive_new_app_state() {
     let s1 = session(&c, &ip(2)).await;
     assert_eq!(say(&c, &s1, "m1", "first").await.0, StatusCode::OK);
     // a second agent-api on the same database (a restart): the counters are in Postgres
-    let mut st2 = agent_api::state::build_for_tests((*c.e.state.cfg).clone(), common::TEST_SECRET)
+    let mut st2 = common::state_waited((*c.e.state.cfg).clone())
         .await
         .expect("second state");
     st2.interaction = c.backend.clone();

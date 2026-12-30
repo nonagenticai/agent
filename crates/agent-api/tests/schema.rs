@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// A fresh database migrated only up to 0030 (the schema before B1), plus its owner pool.
 async fn at_0030() -> (String, PgPool) {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(30, &owner)
         .await
