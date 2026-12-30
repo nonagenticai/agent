@@ -175,7 +175,7 @@ async fn a_staff_reply_carries_its_display_name_to_the_customer_stream() {
         &id,
         &cref,
         DeliverKind::HandoverNotice,
-        "",
+        "A colleague replies within about 15 minutes.",
         None,
         "m_3",
         Some(15),
