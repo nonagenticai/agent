@@ -97,6 +97,13 @@ pub(crate) async fn assert_notified(fx: &Fx, e: &Edge, case: &str, reason: &str,
     assert_eq!(sent[0]["job_id"], json!(fx.d.f.job.job_id), "{sent:?}");
     assert_eq!(sent[0]["item"]["id"], json!(item), "{sent:?}");
     assert_eq!(sent[0]["item"]["reason"], json!(reason), "{sent:?}");
+    // these conversations are staff chats of a customers job: the card must say so (#314 CHAT-CARD-1)
+    assert_eq!(sent[0]["item"]["staff_test"], json!(true), "{sent:?}");
+    assert_eq!(
+        sent[0]["item"]["started"].as_str().map(str::len),
+        Some(5),
+        "HH:MM: {sent:?}"
+    );
     let targets = sent[0]["targets"].as_array().cloned().unwrap_or_default();
     assert_eq!(targets.len(), 1, "{sent:?}");
     assert_eq!(targets[0]["kind"], "helpdesk", "{sent:?}");

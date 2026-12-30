@@ -1558,10 +1558,15 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
         "SELECT h.conversation_id, h.subject, h.customer, h.channel, h.reason, h.priority, \
                 (SELECT pi.subject FROM party_identity pi \
                   WHERE pi.party_id = h.party_id AND pi.channel = 'email' \
-                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email \
+                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email, \
+                (SELECT c.started_at FROM conversation c \
+                  WHERE c.job_id = $2 AND c.conversation_id = h.conversation_id) AS started_at, \
+                h.channel = 'staff' AND (h.env = 'test' OR NOT EXISTS ( \
+                  SELECT 1 FROM jobs j WHERE j.id = $2 AND j.audience = 'employees')) AS staff_test \
            FROM agent_handover_items_owned h WHERE h.id = $1",
     )
     .bind(item_id)
+    .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(not_found)?;
@@ -1572,6 +1577,11 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
     let reason: String = r.get("reason");
     let priority: String = r.get("priority");
     let customer_email: Option<String> = r.get("customer_email");
+    let started = r
+        .get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at")
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_default();
+    let staff_test: bool = r.get("staff_test");
     // SW-11: the excerpt is `last_shared`: a staff note is not in it. A rich card shows the legacy transcript tail
     // (up to TRANSCRIPT_MAX lines); the helpdesk ticket body still clips to its own last 5.
     let excerpt: Vec<ExcerptLine> =
@@ -1584,7 +1594,7 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
             })
             .collect();
     // Rich web-chat visitor facts (label, fingerprint, prior counts, presence, intel inputs), read inside the
-    // same scoped transaction. A conversation with no session row keeps the plain card.
+    // same scoped transaction. A conversation with no session row gets the card without them.
     let session = if channel == "web_chat" {
         visitor_card::session_facts(
             &mut tx,
@@ -1639,6 +1649,8 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
             excerpt,
             customer_email,
             visitor,
+            started,
+            staff_test,
         },
         targets: targets.clone(),
     };

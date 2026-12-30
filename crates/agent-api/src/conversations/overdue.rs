@@ -283,10 +283,10 @@ pub fn reminder_text(item_id: &str, waited_minutes: i64, last: bool) -> String {
     let waited = policy::duration(waited_minutes.max(1));
     if last {
         format!(
-            "⏰ Still overdue: {item_id} has waited {waited} for a first reply. This is the last reminder."
+            "⏰ Still waiting: nobody has answered this chat for {waited} ({item_id}). This is the last reminder."
         )
     } else {
-        format!("⏰ Overdue: {item_id} has waited {waited} for a first reply. Reply in this topic.")
+        format!("⏰ Overdue: nobody has answered this chat for {waited} ({item_id}).")
     }
 }
 
@@ -313,7 +313,11 @@ mod tests {
     #[test]
     fn the_reminder_names_the_item_and_the_wait() {
         let first = reminder_text("HO-7", 125, false);
-        assert!(first.starts_with("⏰ Overdue: HO-7 has waited "), "{first}");
+        assert!(
+            first.starts_with("⏰ Overdue: nobody has answered this chat for ")
+                && first.ends_with("(HO-7)."),
+            "{first}"
+        );
         assert!(!first.contains("last reminder"));
         assert!(reminder_text("HO-7", 400, true).ends_with("This is the last reminder."));
     }

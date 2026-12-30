@@ -9,9 +9,10 @@
 //!   supergroup, a non-zero integer) and `staff` (an object of 1 to [`MAX_STAFF`] entries, `"<telegram user id>":
 //!   "<agent member email>"`: the Telegram user ids that may answer and the member email each answers as; an
 //!   object rather than `{user_id, email}` rows because a settings key may not contain `email`).
-//! - `notify_worker` (the unbound connector, binding by `target.binding_id`): `createForumTopic` in `chat_id` (name
-//!   from the item id and subject, at most [`MAX_TOPIC_NAME_CHARS`] characters), then `sendMessage` of the handover
-//!   card into the topic. The thread is `{chat}:{thread}` with route `{chat_id, message_thread_id, binding_id}`.
+//! - `notify_worker` (the unbound connector, binding by `target.binding_id`): `createForumTopic` in `chat_id` (named
+//!   after who the chat is with, [`topic_name`], at most [`MAX_TOPIC_NAME_CHARS`] characters), then `sendMessage` of
+//!   the handover card ([`card_markdown`], one format for every channel) into the topic. The thread is
+//!   `{chat}:{thread}` with route `{chat_id, message_thread_id, binding_id}`.
 //! - Ingress (the bound connector, `for_binding`): a message in `chat_id` from a `staff` user id inside a forum topic
 //!   (`is_topic_message` + `message_thread_id`) is `Ingress::Staff` with `in_thread = true`. Any other message in that
 //!   group (an unknown user, the General topic, a service message, a bot) is acked and dropped: it never reaches the
@@ -419,88 +420,119 @@ const SEPARATOR: &str = "——————————";
 /// is handled by the worker ingest (issue #303): `/auto` and `/close`; `/block` has no backing mechanism yet and is
 /// deliberately not advertised.
 const FOOTER: &str = "Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic.";
+/// [`FOOTER`] for a channel with no way back to the customer (`api`, `voice`): a reply is stored and pauses the LLM,
+/// but nothing delivers it (crate::conversations::staff).
+const FOOTER_NO_WAY_BACK: &str = "A reply here pauses the LLM and is saved, but this channel cannot send it to the customer. /auto hands it back · /close finishes and deletes this topic.";
 /// What a one-time download link is replaced with (chat-bridge `redactSecrets`).
 const REDACTED_LINK: &str = "[download link shown in the chat]";
 
-/// The topic name of a handover item. A rich web-chat card uses the legacy chat-bridge title
-/// (`💬 <label> #v<8hex>`); anything else keeps `{id} {subject}`. One line, at most [`MAX_TOPIC_NAME_CHARS`].
+/// The most characters of a customer's name in the card and the topic name.
+const LABEL_MAX: usize = 100;
+
+/// `s` on one line.
+fn flat(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A customer value a person can read: not empty and not one of our own keys (`wc:…`, `tg:…`, a uuid).
+fn readable(customer: &str) -> Option<String> {
+    let c = flat(&redact_token_urls(customer));
+    let first = c.split(' ').next().unwrap_or_default();
+    let key = first.contains(':') || Uuid::parse_str(&c).is_ok();
+    (!c.is_empty() && !key).then(|| clip_chars(&c, LABEL_MAX))
+}
+
+/// The customer's email, when known.
+fn email_of(item: &WorkerItem) -> Option<String> {
+    item.customer_email
+        .as_deref()
+        .map(flat)
+        .filter(|e| !e.is_empty())
+}
+
+/// Who the card is about: the web-chat visitor's label, else the customer's name or email, else `Visitor HH:MM`.
+fn label_of(item: &WorkerItem) -> String {
+    if let Some(v) = item.visitor.as_ref() {
+        let label = flat(&v.label);
+        return if label.is_empty() {
+            "Visitor".into()
+        } else {
+            label
+        };
+    }
+    readable(&item.customer)
+        .or_else(|| email_of(item))
+        .unwrap_or_else(|| flat(&format!("Visitor {}", item.started)))
+}
+
+/// The topic name of a handover item: `💬 <label> <#v fingerprint>`, or the item id when there is no fingerprint;
+/// `🧪 Test chat — <label> <id>` for a staff member's test. One line, at most [`MAX_TOPIC_NAME_CHARS`].
 pub fn topic_name(item: &WorkerItem) -> String {
-    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let rich = item
+    let label = label_of(item);
+    let key = item
         .visitor
         .as_ref()
-        .map(|v| {
-            let label = flat(&v.label);
-            let fp = flat(&v.fingerprint);
-            match (label.is_empty(), fp.is_empty()) {
-                (false, false) => format!("💬 {label} {fp}"),
-                (false, true) => format!("💬 {label}"),
-                (true, false) => format!("💬 {fp}"),
-                (true, true) => String::new(),
-            }
-        })
-        .unwrap_or_default();
-    let raw = if rich.is_empty() {
-        let legacy = format!("{} {}", flat(&item.id), flat(&item.subject));
-        if legacy.trim().is_empty() {
-            "Handover".to_string()
-        } else {
-            legacy
-        }
+        .map(|v| flat(&v.fingerprint))
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| flat(&item.id));
+    let icon = if item.staff_test {
+        "🧪 Test chat —"
     } else {
-        rich
+        "💬"
     };
-    workers::clip(&raw, MAX_TOPIC_NAME_CHARS)
+    workers::clip(&format!("{icon} {label} {key}"), MAX_TOPIC_NAME_CHARS)
 }
 
-/// The handover card posted into the new topic. With rich web-chat visitor facts it renders the legacy
-/// chat-bridge / care-bus note (header, identity, reason, presence, intel, transcript, footer); without them it
-/// keeps the plain card so helpdesk and other channels do not regress.
+/// The facts a web chat's visitor lines do not carry, for an item without them: the item id, the channel when it is
+/// not the web chat, and a priority that is not normal.
+fn item_line(item: &WorkerItem) -> String {
+    let mut parts = vec![flat(&item.id)];
+    match item.channel.trim() {
+        "" | "web_chat" => {}
+        "staff" if item.staff_test => {}
+        "staff" => parts.push("employee chat".into()),
+        "telegram" => parts.push("via Telegram".into()),
+        "api" => parts.push("via the API".into()),
+        other => parts.push(format!("via {}", flat(other))),
+    }
+    match item.priority.trim() {
+        "" | "normal" => {}
+        p => parts.push(format!("{} priority", flat(p))),
+    }
+    parts.retain(|p| !p.is_empty());
+    format!("🎫 {}", parts.join(" · "))
+}
+
+/// The footer of `item`'s card: [`FOOTER`], except on a channel that cannot carry a reply back.
+fn footer(item: &WorkerItem) -> &'static str {
+    match item.channel.trim() {
+        "api" | "voice" => FOOTER_NO_WAY_BACK,
+        _ => FOOTER,
+    }
+}
+
+/// The handover card posted into the new topic, one format for every channel: header, identity, reason, presence,
+/// intel, transcript and footer (the legacy chat-bridge / care-bus note). A line whose fact is unknown is left out;
+/// an item without web-chat visitor facts says its email, id, channel and priority instead ([`item_line`]).
 pub fn card_markdown(item: &WorkerItem) -> String {
-    match item.visitor.as_ref() {
-        Some(v) => rich_card_markdown(item, v),
-        None => plain_card_markdown(item),
-    }
-}
-
-/// The plain card: the title line, the facts, the customer email when known, the last conversation lines and how
-/// to answer.
-fn plain_card_markdown(item: &WorkerItem) -> String {
-    let mut s = format!("**{}**\n", workers::title(item));
-    for (label, value) in workers::facts(item) {
-        if !value.trim().is_empty() {
-            s.push_str(&format!("{label}: {value}\n"));
-        }
-    }
-    if let Some(email) = item
-        .customer_email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        s.push_str(&format!("Email: {email}\n"));
-    }
-    let lines = workers::excerpt(item);
-    if !lines.is_empty() {
-        s.push('\n');
-        for (role, text) in lines {
-            s.push_str(&format!("- {role}: {}\n", redact_token_urls(&text)));
-        }
-    }
-    s.push_str("\nReply in this topic to answer the customer.");
-    s
-}
-
-/// The rich note in the legacy chat-bridge / care-bus shape.
-fn rich_card_markdown(item: &WorkerItem, v: &VisitorCard) -> String {
+    let unknown = VisitorCard::default();
+    let v = item.visitor.as_ref().unwrap_or(&unknown);
+    let footer = footer(item);
     let mut head = String::new();
-    let label = v.label.split_whitespace().collect::<Vec<_>>().join(" ");
-    let label = if label.is_empty() {
-        "Visitor".to_string()
+    let label = label_of(item);
+    let title = if item.staff_test {
+        "🧪 Test chat"
     } else {
-        label
+        "🆕 New chat"
     };
-    head.push_str(&format!("🆕 New chat — {label}"));
+    head.push_str(&format!("{title} — {label}"));
+    if item.visitor.is_none() {
+        if let Some(email) = email_of(item).filter(|e| *e != label) {
+            head.push_str(&format!("\n✉️ {email}"));
+        }
+        head.push('\n');
+        head.push_str(&item_line(item));
+    }
     let fp = v.fingerprint.trim();
     if !fp.is_empty() {
         head.push('\n');
@@ -534,7 +566,7 @@ fn rich_card_markdown(item: &WorkerItem, v: &VisitorCard) -> String {
         lines = lines.split_off(lines.len() - TRANSCRIPT_MAX);
     }
     if lines.is_empty() {
-        return fit_card(&head, &format!("\n{SEPARATOR}\n{FOOTER}"));
+        return fit_card(&head, &format!("\n{SEPARATOR}\n{footer}"));
     }
     let capped = total > lines.len();
     // The tail carries the warning (when trimmed), the transcript lines, both separators and the footer; the head
@@ -556,7 +588,7 @@ fn rich_card_markdown(item: &WorkerItem, v: &VisitorCard) -> String {
         t.push('\n');
         t.push_str(SEPARATOR);
         t.push('\n');
-        t.push_str(FOOTER);
+        t.push_str(footer);
         t
     };
     let mut shown = lines.len();
@@ -929,6 +961,8 @@ mod tests {
             }],
             customer_email: Some("ada@shop.example".into()),
             visitor: None,
+            started: "09:23".into(),
+            staff_test: false,
         }
     }
 
@@ -977,6 +1011,8 @@ mod tests {
             ],
             customer_email: None,
             visitor: Some(visitor_card()),
+            started: "18:22".into(),
+            staff_test: false,
         }
     }
 
@@ -1202,19 +1238,21 @@ mod tests {
 
     #[test]
     fn the_footer_names_only_commands_the_ingest_handles() {
-        for token in FOOTER.split(|c: char| c.is_whitespace() || "·.".contains(c)) {
-            if token.starts_with('/') {
-                assert!(
-                    parse_command(token).is_some(),
-                    "the footer names an unhandled command: {token}"
-                );
+        for footer in [FOOTER, FOOTER_NO_WAY_BACK] {
+            for token in footer.split(|c: char| c.is_whitespace() || "·.".contains(c)) {
+                if token.starts_with('/') {
+                    assert!(
+                        parse_command(token).is_some(),
+                        "the footer names an unhandled command: {token}"
+                    );
+                }
             }
+            assert!(!footer.contains("/block"), "{footer}");
+            assert!(
+                footer.contains("/auto") && footer.contains("/close"),
+                "{footer}"
+            );
         }
-        assert!(!FOOTER.contains("/block"), "{FOOTER}");
-        assert!(
-            FOOTER.contains("/auto") && FOOTER.contains("/close"),
-            "{FOOTER}"
-        );
     }
 
     #[tokio::test]
@@ -1505,29 +1543,112 @@ mod tests {
         assert_eq!(calls[0].1["text"], json!(workers::CLOSED));
     }
 
+    /// CHAT-CARD-1: a staff member's test chat has the one format and cannot be mistaken for a visitor.
     #[test]
-    fn topic_name_and_card_are_single_line_and_escaped() {
+    fn a_staff_test_chat_is_marked_in_the_one_format() {
+        let it = WorkerItem {
+            id: "HO-29".into(),
+            subject: "it_services:faq:site_faq".into(),
+            customer: "tester@example.com".into(),
+            channel: "staff".into(),
+            reason: "success_criteria_unmet".into(),
+            priority: "normal".into(),
+            excerpt: vec![ExcerptLine {
+                role: "customer".into(),
+                text: "Ile to kosztuje?".into(),
+            }],
+            customer_email: Some("tester@example.com".into()),
+            visitor: None,
+            started: "09:23".into(),
+            staff_test: true,
+        };
+        assert_eq!(topic_name(&it), "🧪 Test chat — tester@example.com HO-29");
+        assert_eq!(
+            card_markdown(&it),
+            "🧪 Test chat — tester@example.com\n\
+             🎫 HO-29\n\
+             Reason: success_criteria_unmet — it_services:faq:site_faq\n\
+             ——————————\n\
+             💬 Ile to kosztuje?\n\
+             ——————————\n\
+             Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic."
+        );
+        // an employee's chat with an employees job is a real one
+        let employee = WorkerItem {
+            staff_test: false,
+            ..it
+        };
+        assert!(
+            card_markdown(&employee).starts_with(
+                "🆕 New chat — tester@example.com\n🎫 HO-29 · employee chat\nReason: "
+            ),
+            "{}",
+            card_markdown(&employee)
+        );
+    }
+
+    /// CHAT-CARD-2: another channel's item keeps the facts only the plain card had.
+    #[test]
+    fn an_item_of_another_channel_says_its_email_channel_and_priority() {
         let mut it = item();
-        it.subject = format!("{}\nsecond line", "x".repeat(200));
+        it.channel = "email".into();
+        assert_eq!(topic_name(&it), "💬 Ada HO-57");
+        assert_eq!(
+            card_markdown(&it),
+            "🆕 New chat — Ada\n\
+             ✉️ ada@shop.example\n\
+             🎫 HO-57 · via email · high priority\n\
+             Reason: customer_asked — Refund <order> 42 & more\n\
+             ——————————\n\
+             💬 I want to talk with George\n\
+             ——————————\n\
+             Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic."
+        );
+        // rendered to Telegram HTML the angle brackets are escaped, never markup
+        let html = telegram_html::html_parts(&card_markdown(&it), MAX_TEXT_CHARS).join("");
+        assert!(html.contains("&lt;order&gt;"), "{html}");
+        assert!(!html.contains("<order>"), "{html}");
+        // no way back to the customer: the footer does not promise one
+        for channel in ["api", "voice"] {
+            it.channel = channel.into();
+            let card = card_markdown(&it);
+            assert!(card.ends_with(FOOTER_NO_WAY_BACK), "{card}");
+            assert!(!card.contains("Reply here to take over"), "{card}");
+        }
+    }
+
+    /// CHAT-CARD-3: a web chat whose session row is gone gets the same card, with nothing empty or invented.
+    #[test]
+    fn a_web_chat_without_visitor_facts_leaves_their_lines_out() {
+        let mut it = rich_item();
+        it.visitor = None;
+        assert_eq!(topic_name(&it), "💬 Visitor 18:22 HO-66");
+        assert_eq!(
+            card_markdown(&it),
+            "🆕 New chat — Visitor 18:22\n\
+             🎫 HO-66\n\
+             Reason: customer_asked — Handover from the website chat\n\
+             ——————————\n\
+             🤖 Hi — I'm George's assistant.\n\
+             💬 What is the difference between an analogy and a model?\n\
+             I'll take this one.\n\
+             ——————————\n\
+             Reply here to take over (the LLM pauses automatically). /auto hands it back · /close finishes and deletes this topic."
+        );
+        // neither a time nor a readable customer: no invented one
+        it.started.clear();
+        it.customer = Uuid::nil().to_string();
+        assert!(card_markdown(&it).starts_with("🆕 New chat — Visitor\n🎫 HO-66\n"));
+    }
+
+    #[test]
+    fn a_topic_name_is_one_clipped_line() {
+        let mut it = item();
+        it.customer = format!("{}\nsecond line", "x".repeat(200));
         let n = topic_name(&it);
         assert!(n.chars().count() <= MAX_TOPIC_NAME_CHARS, "{n}");
         assert!(!n.contains('\n'), "{n}");
-        assert!(n.starts_with("HO-57 xxxx"), "{n}");
-        let card = card_markdown(&item());
-        assert!(
-            card.contains("Handover HO-57: Refund <order> 42 & more"),
-            "{card}"
-        );
-        assert!(card.contains("Item: HO-57"), "{card}");
-        assert!(card.contains("Email: ada@shop.example"), "{card}");
-        assert!(
-            card.contains("- customer: I want to talk with George"),
-            "{card}"
-        );
-        // rendered to Telegram HTML the angle brackets are escaped, never markup
-        let html = telegram_html::html_parts(&card, MAX_TEXT_CHARS).join("");
-        assert!(html.contains("&lt;order&gt;"), "{html}");
-        assert!(!html.contains("<order>"), "{html}");
+        assert!(n.ends_with("… HO-57"), "the id survives the clip: {n}");
     }
 
     #[test]
@@ -1786,7 +1907,7 @@ mod tests {
         assert_eq!(methods, ["createForumTopic", "sendMessage"]);
         assert_eq!(
             calls[0].1,
-            json!({"chat_id": CHAT.parse::<i64>().unwrap(), "name": "HO-57 Refund <order> 42 & more"})
+            json!({"chat_id": CHAT.parse::<i64>().unwrap(), "name": "💬 Ada HO-57"})
         );
         assert_eq!(calls[1].1["chat_id"], json!(CHAT.parse::<i64>().unwrap()));
         assert_eq!(calls[1].1["message_thread_id"], json!(77));

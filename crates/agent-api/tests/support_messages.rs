@@ -453,6 +453,10 @@ async fn a_note_is_never_in_the_worker_handover_excerpt() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(notified.len(), 1, "the worker channel was notified");
+    assert!(
+        notified[0]["item"].get("staff_test").is_none(),
+        "a customer's chat is no test: {notified:?}"
+    );
     let excerpt = notified[0]["item"]["excerpt"].as_array().unwrap().clone();
     assert!(
         excerpt.iter().any(|l| l["text"] == "My parcel is late"),

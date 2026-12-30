@@ -327,7 +327,12 @@ comparing or reporting it, never from a copied value.
   handover item in `settings.chat_id` (the supergroup) with the handover card (`createForumTopic` + `sendMessage`)
   and routes a staff reply in that topic back through core's staff seam (`settings.staff` maps the Telegram user id to
   the member email it answers as). One bot serves several jobs in one supergroup; the reply is resolved to its
-  binding by the thread ref (`GET /api/internal/channel/worker-binding`). The binding's credential is
+  binding by the thread ref (`GET /api/internal/channel/worker-binding`). The card has one format for every channel
+  (#314): `🆕 New chat — <who>`, the reason, the last lines, the footer; the network, presence and location lines only
+  when known. An item without website visitor facts also says its email, id, channel and a priority that is not
+  normal. A staff member's own test chat is headed `🧪 Test chat — <who>`, in the topic name too; an employee's chat
+  with an `employees` job is a real one. On `api` and `voice` the footer says that a reply is saved but cannot be
+  sent to the customer. The binding's credential is
   `{bot_token, webhook_secret}` and its webhook is `/api/channels/telegram/webhook/{binding id}`. Changing
   `settings.chat_id` does not move existing handovers: a stored thread route still naming the old chat is refused
   with 422 `delivery_rejected` for the Telegram mirror lines (visitor and assistant messages; the helpdesk ticket

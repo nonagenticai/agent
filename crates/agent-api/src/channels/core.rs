@@ -521,8 +521,8 @@ pub struct ExcerptLine {
     pub text: String,
 }
 
-/// Rich web-chat visitor facts behind the Telegram handover card (legacy chat-bridge / care-bus shape). Absent for
-/// other channels and from an older core: the worker card then falls back to the plain format.
+/// Web-chat visitor facts behind the Telegram handover card (legacy chat-bridge / care-bus shape). Absent for other
+/// channels and for a web chat whose session row is gone: the card has the same format, without these lines.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VisitorCard {
     /// Visitor label: the customer's name when known, else `Visitor HH:MM` (UTC from the session's `created_at`).
@@ -562,9 +562,16 @@ pub struct WorkerItem {
     /// The customer's email when their party has one (an `email` party identity): a ticket's requester (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_email: Option<String>,
-    /// Rich web-chat visitor facts for the Telegram handover card; `None` for other channels.
+    /// Web-chat visitor facts for the Telegram handover card; `None` for other channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visitor: Option<VisitorCard>,
+    /// When the conversation started (`HH:MM`, UTC): names a customer nothing else names. Empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started: String,
+    /// A staff member's own test chat (the workspace's "Talk to the agent"), not a customer. An employee's chat with
+    /// an `employees` job is a real one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staff_test: bool,
 }
 
 /// One worker-side binding to notify (Helpdesk `{base_url, service_user}`).

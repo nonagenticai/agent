@@ -152,6 +152,8 @@ mod tests {
                 .collect(),
             customer_email: None,
             visitor: None,
+            started: String::new(),
+            staff_test: false,
         }
     }
 
