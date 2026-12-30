@@ -388,6 +388,8 @@ const PRICE_QUESTIONS: &[PriceForms] = &[
             "what is the price",
             "what are the prices",
             "what is the cost",
+            "how does pricing work",
+            "how does the pricing work",
         ],
         tails: &[
             "for a team",
@@ -502,7 +504,23 @@ const PRICE_QUESTIONS: &[PriceForms] = &[
     },
 ];
 
-/// The greetings that may open a generic price question ("Hi, how much does it cost?").
+/// Whole questions about reaching the site that name nobody (`{site}` / `{brand}` as above). Measured 2026-12-30:
+/// "How can I get in touch?" scores 0.12 or lower on three public sites, naming the site 0.97 and 0.98 on the two
+/// that publish contact details; "How do I request early access?" 0.245 on the site that offers it, 0.832 naming it.
+const SITE_REQUESTS: &[(&str, &str)] = &[
+    ("how can i get in touch", "how can i contact {site}?"),
+    ("how do i get in touch", "how do i contact {site}?"),
+    (
+        "how can i request early access",
+        "how can i request early access to {brand}?",
+    ),
+    (
+        "how do i request early access",
+        "how do i request early access to {brand}?",
+    ),
+];
+
+/// The greetings that may open a whole question ("Hi, how much does it cost?").
 const GREETINGS: &[&str] = &[
     "hello",
     "hi",
@@ -854,14 +872,26 @@ fn price_question(text: &str, site: &SiteName) -> Option<String> {
     })
 }
 
+/// The rewrite of a whole question about reaching the site ([`SITE_REQUESTS`]).
+fn site_request(text: &str, site: &SiteName) -> Option<String> {
+    let asked = whole_question(text);
+    SITE_REQUESTS
+        .iter()
+        .find(|(form, _)| *form == asked)
+        .map(|(_, with)| {
+            with.replace("{site}", &site.phrase())
+                .replace("{brand}", site.short())
+        })
+}
+
 /// The expanded query for a site-deictic question, or `None` when `text` does not refer to the site itself.
 /// A question form ("wer seid ihr", ...) is replaced by a third-person form naming the site; a site phrase
 /// ("this site", "deze site", "cette page", ...) is replaced whole; the pronouns ("you", "jullie", "ihr",
-/// "vous", ...) are replaced on word boundaries. A generic price question is replaced whole
-/// ([`price_question`]). The caller retries the search with it only when the asked text
+/// "vous", ...) are replaced on word boundaries. A generic price question ([`price_question`]) and
+/// a question about reaching the site ([`site_request`]) are replaced whole. The caller retries the search with it only when the asked text
 /// found nothing grounded.
 pub fn expansion(text: &str, site: &SiteName) -> Option<String> {
-    if let Some(q) = price_question(text, site) {
+    if let Some(q) = price_question(text, site).or_else(|| site_request(text, site)) {
         return Some(q);
     }
     let lower = fold(text);
@@ -1178,6 +1208,7 @@ mod tests {
             "What is the price?",
             "What are the prices?",
             "What is the cost?",
+            "How does pricing work?",
         ] {
             assert_eq!(
                 expansion(asked, &merqi).as_deref(),
@@ -1250,6 +1281,33 @@ mod tests {
             ("כמה זה עולה לחודש?", "איך עובד התמחור של Merqi לחודש?"),
         ] {
             assert_eq!(expansion(asked, &site).as_deref(), Some(want), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_reaching_the_site_names_the_site() {
+        let site = SiteName {
+            host: "merqi.nl".into(),
+            brand: Some("Merqi".into()),
+        };
+        for (asked, want) in [
+            (
+                "How can I get in touch?",
+                "how can i contact Merqi (merqi.nl)?",
+            ),
+            (
+                "How do I request early access?",
+                "how do i request early access to Merqi?",
+            ),
+        ] {
+            assert_eq!(expansion(asked, &site).as_deref(), Some(want), "{asked}");
+        }
+        for asked in [
+            "How can I get in touch with the driver of my parcel?",
+            "How do I request early access to my salary?",
+            "How does the diagnostic work?",
+        ] {
+            assert_eq!(expansion(asked, &site), None, "{asked}");
         }
     }
 
