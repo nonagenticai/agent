@@ -5,7 +5,6 @@ use crate::common;
 
 use std::collections::HashMap;
 
-use agent_api::config::Config;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -31,15 +30,7 @@ fn keys(v: &mut HashMap<String, String>, current: &str) {
 
 /// Boot the API on `url` with the key set current at `current`.
 async fn boot(url: &str, current: &str) -> TestEnv {
-    let mut vars = common::base_env(url);
-    keys(&mut vars, current);
-    let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let state = agent_api::state::build_for_tests(cfg, common::TEST_SECRET)
-        .await
-        .expect("state");
-    let owner = PgPool::connect(url).await.expect("owner pool");
-    let app = agent_api::router(state.clone());
-    TestEnv::new(state, app, owner)
+    common::boot_on(url, |vars| keys(vars, current)).await
 }
 
 /// A tenant holding licence `lic-<name>` with its token sealed by `e` (or `raw` stored as is), plus a member `u-<name>`

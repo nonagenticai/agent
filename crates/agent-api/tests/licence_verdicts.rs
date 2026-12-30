@@ -265,13 +265,9 @@ async fn a_nudge_from_another_replica_rewrites_the_row() {
     let mut vars = common::base_env(&url);
     stub_env(&up, &mut vars);
     let cfg = Config::from_lookup(|k| vars.get(k).cloned()).expect("test config");
-    let a = agent_api::state::build_for_tests(cfg.clone(), common::TEST_SECRET)
-        .await
-        .expect("replica a");
-    let b = agent_api::state::build_for_tests(cfg, common::TEST_SECRET)
-        .await
-        .expect("replica b");
-    let owner = PgPool::connect(&url).await.unwrap();
+    let a = common::state_waited(cfg.clone()).await.expect("replica a");
+    let b = common::state_waited(cfg).await.expect("replica b");
+    let owner = common::owner_pool(&url).await;
     let t = tenant(&a, &owner, Some(("lic-n", "tok-n"))).await;
     up.answer("tok-n", active(t, "lic-n"));
     let refresher = verdict::spawn_refresher_every(b.clone(), Duration::from_secs(3600));

@@ -1005,7 +1005,7 @@ fn all() -> Vec<String> {
 #[tokio::test]
 async fn migration_0039_backfills_admins_to_all_and_users_to_observer() {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(38, &owner)
         .await

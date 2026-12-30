@@ -372,11 +372,9 @@ async fn services_api_is_write_only_for_tokens_and_guards_destinations() {
 
 #[tokio::test]
 async fn legacy_backfill_preserves_tokens_and_0302_drops_legacy_tables() {
-    use sqlx::PgPool;
-
     // Build the pre-0300 schema, seed the legacy provider/slot rows, then run 0300 + 0302 as production will.
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(299, &owner)
         .await
@@ -686,10 +684,8 @@ async fn legacy_backfill_preserves_tokens_and_0302_drops_legacy_tables() {
 
 #[tokio::test]
 async fn legacy_token_aad_mismatch_blocks_the_drop_and_versions_are_migrated() {
-    use sqlx::PgPool;
-
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(299, &owner)
         .await
@@ -767,10 +763,13 @@ async fn legacy_token_aad_mismatch_blocks_the_drop_and_versions_are_migrated() {
     .execute(&owner)
     .await
     .unwrap();
-    let err = sqlx::migrate!("./migrations")
-        .run(&owner)
-        .await
-        .expect_err("0302 refuses a slot token with lost AAD scope");
+    let (err, owner) = common::refused_migration(
+        &sqlx::migrate!("./migrations"),
+        owner,
+        &url,
+        "0302 refuses a slot token with lost AAD scope",
+    )
+    .await;
     assert!(
         format!("{err:#}").contains("legacy_token_aad_mismatch"),
         "{err:#}"
@@ -800,10 +799,13 @@ async fn legacy_token_aad_mismatch_blocks_the_drop_and_versions_are_migrated() {
     .execute(&owner)
     .await
     .unwrap();
-    let err = sqlx::migrate!("./migrations")
-        .run(&owner)
-        .await
-        .expect_err("0302 refuses an LLM token with lost AAD scope");
+    let (err, owner) = common::refused_migration(
+        &sqlx::migrate!("./migrations"),
+        owner,
+        &url,
+        "0302 refuses an LLM token with lost AAD scope",
+    )
+    .await;
     assert!(
         format!("{err:#}").contains("legacy_token_aad_mismatch"),
         "{err:#}"
@@ -839,10 +841,8 @@ async fn legacy_token_aad_mismatch_blocks_the_drop_and_versions_are_migrated() {
 
 #[tokio::test]
 async fn legitimate_post_cutover_cleared_deleted_and_llm_precedence_rows_do_not_block() {
-    use sqlx::PgPool;
-
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(299, &owner)
         .await
@@ -1411,10 +1411,8 @@ async fn legitimate_post_cutover_cleared_deleted_and_llm_precedence_rows_do_not_
 
 #[tokio::test]
 async fn drop_0302_copies_the_slot_baseline_remaps_outbox_refs_and_restores_model_refs() {
-    use sqlx::PgPool;
-
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     sqlx::migrate!("./migrations")
         .run_to(299, &owner)
         .await
