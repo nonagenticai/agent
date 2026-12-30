@@ -426,7 +426,7 @@ pub fn expected_cap_with(
             let dialect = slot.dialect(kind).unwrap_or(kind);
             let mut cap = json!({
                 "source": "tenant",
-                "base_url": r.destination_url,
+                "base_url": r.destination_url.as_deref().map(canonical_base_url),
                 "dialect": dialect,
                 "model": r.model,
                 "has_api_key": r.token_sealed.is_some(),
@@ -661,6 +661,17 @@ pub struct PushPayload {
     pub slots: Vec<PushSlot>,
 }
 
+/// `raw` as strata takes a `base_url`. Strata refuses a URL that is not written as it serialises (`parse_base_url`,
+/// trailing slashes aside): an upper-case host, a spelled-out default port. Such a URL becomes its serialised form;
+/// one that is in that form already, or does not parse, is left as it is.
+pub fn canonical_base_url(raw: &str) -> String {
+    let bare = |s: &str| s.trim_end_matches('/').to_string();
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(u) if bare(u.as_str()) != bare(raw) => bare(u.as_str()),
+        _ => raw.to_string(),
+    }
+}
+
 /// The outbox dedupe key of a service's pushes.
 pub fn dedupe_key(target: Target) -> String {
     format!("{}:{OP}", target.as_str())
@@ -756,7 +767,9 @@ async fn enqueue_push_inner(
         slot: slot.as_str().to_string(),
         configured: design.is_some(),
         kind: design.map(|d| d.kind.clone()),
-        base_url: design.and_then(|d| d.base_url.clone()),
+        base_url: design
+            .and_then(|d| d.base_url.as_deref())
+            .map(canonical_base_url),
         model: design.map(|d| d.model.clone()),
         key_ref: match key_mode {
             KeyMode::Include => design.and_then(|d| d.secret_id),
@@ -957,6 +970,28 @@ pub async fn requeue_withheld(c: &mut PgConnection, tenant: Uuid) -> ApiResult<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_base_url_is_pushed_as_strata_serialises_it() {
+        let gateway = "https://api.nonagentic.ai/embedding/v1";
+        for raw in [
+            "https://api.nonagentic.ai:443/embedding/v1",
+            "https://API.Nonagentic.ai/embedding/v1",
+            "HTTPS://api.nonagentic.ai:443/embedding/v1/",
+            " https://api.nonagentic.ai/embedding/v1 ",
+        ] {
+            assert_eq!(canonical_base_url(raw), gateway, "{raw}");
+        }
+        for same in [
+            gateway,
+            "https://api.nonagentic.ai/embedding/v1/",
+            "https://provider.example",
+            "https://provider.example:8443/v1",
+            "not a url",
+        ] {
+            assert_eq!(canonical_base_url(same), same);
+        }
+    }
 
     #[test]
     fn design_value_round_trips() {

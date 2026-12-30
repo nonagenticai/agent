@@ -456,7 +456,7 @@ async fn bindings(
         out.push(Binding {
             slot,
             kind,
-            base_url: base_url.to_string(),
+            base_url: crate::providers::slots::canonical_base_url(base_url),
             model: model.to_string(),
             dims,
             key,

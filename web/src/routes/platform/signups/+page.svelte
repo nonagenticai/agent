@@ -213,9 +213,12 @@
 		}
 	}
 
-	const hasFailedStep = (s: SignupApproval) => stepsOf(s.steps).some((st) => st.status === 'failed');
+	/** An app licences refused is not a failure (the signup is complete), but Retry asks for it again. */
+	const notGranted = (st: { code?: string | null }) => st.code === 'licences_not_granted';
+	const canRetry = (s: SignupApproval) =>
+		stepsOf(s.steps).some((st) => st.status === 'failed' || notGranted(st));
 
-	/** B1 T14 Retry: every failed provisioning step of an approved signup back to pending, run again. */
+	/** B1 T14 Retry: every failed or refused provisioning step of an approved signup back to pending, run again. */
 	async function retry(s: SignupApproval) {
 		retrying = s.id;
 		try {
@@ -223,7 +226,11 @@
 			const after = stepsOf(r.steps);
 			const still = after.filter((st) => st.status === 'failed').length;
 			toast(
-				still ? `Retried; ${still} step${still === 1 ? '' : 's'} still failing.` : 'Failed steps retried.',
+				still
+					? `Retried; ${still} step${still === 1 ? '' : 's'} still failing.`
+					: after.some(notGranted)
+						? 'Retried; licences still does not grant every app.'
+						: 'Steps retried.',
 			);
 			rows = rows.map((x) => (x.id === s.id ? { ...x, steps: r.steps } : x));
 		} catch (err) {
@@ -430,7 +437,7 @@
 									{#if s.decided_at}<span class="cell-sub">
 											{utc(s.decided_at)}{s.decided_by ? ` · ${s.decided_by}` : ''}
 										</span>{/if}
-									{#if s.status === 'approved' && hasFailedStep(s)}
+									{#if s.status === 'approved' && canRetry(s)}
 										<button
 											class="btn sm"
 											data-testid="signup-retry"
@@ -438,7 +445,7 @@
 											disabled={!allowed || !session.superAdmin || retrying === s.id}
 											onclick={() => retry(s)}
 										>
-											{retrying === s.id ? 'Retrying…' : 'Retry failed steps'}
+											{retrying === s.id ? 'Retrying…' : 'Retry steps'}
 										</button>
 									{/if}
 								</div>

@@ -1483,7 +1483,11 @@ pub async fn queue_unsent_gateway_rows(
         .bind(tenant)
         .bind(crate::providers::slots::target_of(slot).as_str())
         .bind(slot.as_str())
-        .bind(&row.destination_url)
+        .bind(
+            row.destination_url
+                .as_deref()
+                .map(crate::providers::slots::canonical_base_url),
+        )
         .bind(row.version)
         .fetch_one(&mut *c)
         .await?;

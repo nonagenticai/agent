@@ -638,7 +638,8 @@ pub enum Provisioned {
     AlreadyStored,
     /// The app's upstream is not configured here (no strata URL): nothing minted, nothing recorded.
     NotConfigured,
-    /// Licences refused to cover the app: the tenant does not have it. Recorded, nothing minted, not retried.
+    /// Licences refused to cover the app: the tenant does not have it. Recorded, nothing minted; asked again a day
+    /// later by the backfill, or at once by the signup's Retry.
     NotGranted,
 }
 
@@ -790,11 +791,20 @@ async fn record_failure(st: &AppState, tenant: Uuid, app: App, err: &ProvisionEr
     }
 }
 
-/// Record that licences refused `app` for `tenant`: settled (`refused_at`), so the backfill leaves the tenant alone.
-/// A row that is provisioned already is not touched.
+/// Record that licences refused `app` for `tenant` (`refused_at`): the backfill leaves the tenant alone for a day, then
+/// asks again. A row that is provisioned already is not touched. Logged when the answer is new, not on every re-check.
 async fn record_refusal(st: &AppState, tenant: Uuid, app: App, reason: &str) -> ApiResult<()> {
     let text: String = format!("not_granted: {reason}").chars().take(400).collect();
     let mut tx = begin_scoped(&st.db, tenant).await?;
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tenant_app_licence \
+          WHERE tenant_id = $1 AND app_key = $2 AND refused_at IS NOT NULL AND last_error = $3)",
+    )
+    .bind(tenant)
+    .bind(app.key())
+    .bind(&text)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO tenant_app_licence (tenant_id, app_key, last_error, refused_at) \
          SELECT id, $2, $3, now() FROM tenants WHERE id = $1 AND status = 'active' \
@@ -808,6 +818,9 @@ async fn record_refusal(st: &AppState, tenant: Uuid, app: App, reason: &str) -> 
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if !known {
+        tracing::info!(%tenant, app = app.key(), reason, "app_licence_not_granted");
+    }
     Ok(())
 }
 
@@ -942,9 +955,6 @@ async fn ensure_bundle(
         .ensure_bundle(tenant, bundle, &crate::licenses_admin::ENSURE_PLANS)
         .await
         .map_err(ensure_failure)?;
-    for (app, reason) in &done.refused {
-        tracing::info!(%tenant, app = %app, reason = %reason, "app_licence_not_granted");
-    }
     let router = App::InferenceRouter.key();
     if done.inserted.iter().any(|a| a == router) {
         // The bundle's dependency closure is licences' own: ensure has no way to leave an app out. A signup must not

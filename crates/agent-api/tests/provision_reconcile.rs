@@ -358,6 +358,8 @@ async fn unsent_gateway_registration_is_queued_once() {
     for tenant in [t, other] {
         insert_tenant(&e.owner, tenant, &format!("Gateway {tenant}")).await;
     }
+    // Saved in a form strata refuses; pushed in the one it writes itself.
+    let saved = "https://API.nonagentic.ai:443/embedding/v1";
     let url = "https://api.nonagentic.ai/embedding/v1";
     let id = common::services::put(
         &e,
@@ -365,7 +367,7 @@ async fn unsent_gateway_registration_is_queued_once() {
         "embedding",
         None,
         "openai_embeddings",
-        url,
+        saved,
         "bge-m3",
         "gateway-secret",
     )

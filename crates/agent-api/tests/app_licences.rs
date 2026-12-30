@@ -25,6 +25,7 @@ use common::{TestEnv, insert_tenant};
 use uuid::Uuid;
 
 const GOOD: &str = "tenant-token-good";
+const SIGNUP_ENABLED: &str = "EARLY_ACCESS_SIGNUP_ENABLED";
 
 #[derive(Default)]
 struct Smoke {
@@ -102,6 +103,9 @@ async fn fx_extra(configure_strata: bool, minter_configured: bool, extra: &[(&st
     }
     let e = common::env_with(|v: &mut HashMap<String, String>| {
         fakes::identity_env(&up, v);
+        if extra.iter().any(|(k, _)| *k == SIGNUP_ENABLED) {
+            fakes::signup_env(&up, v);
+        }
         if minter_configured {
             minter::env(&bm, v);
         } else {
@@ -863,4 +867,225 @@ async fn the_backfill_neither_revokes_nor_hands_out_an_inference_router_licence(
             .unwrap()
             .is_none()
     );
+}
+
+/// Whether `f.tenant`'s strata-rag is recorded as refused right now.
+async fn rag_refused(f: &Fx) -> bool {
+    sqlx::query_scalar(
+        "SELECT refused_at IS NOT NULL FROM tenant_app_licence \
+          WHERE tenant_id = $1 AND app_key = 'strata-rag'",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap()
+}
+
+/// The refusal of `f.tenant` is `hours` old.
+async fn age_refusal(f: &Fx, hours: i32) {
+    sqlx::query(
+        "UPDATE tenant_app_licence SET refused_at = now() - make_interval(hours => $2) \
+          WHERE tenant_id = $1 AND refused_at IS NOT NULL",
+    )
+    .bind(f.tenant)
+    .bind(hours)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_is_asked_again_a_day_later_and_a_later_grant_lands() {
+    use agent_api::signup::provisioning::reconcile;
+
+    let f = fx(true).await;
+    licensed(&f).await;
+    lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
+    let first = reconcile(&f.e.state).await.unwrap();
+    assert_eq!((first.app_licences, first.failed), (0, 0), "{first:?}");
+    assert_eq!(lock(&f.up.mock).ensure_calls.len(), 1);
+
+    // Settled within the day.
+    age_refusal(&f, 23).await;
+    assert!(!on_the_work_list(&f).await);
+    reconcile(&f.e.state).await.unwrap();
+    assert_eq!(lock(&f.up.mock).ensure_calls.len(), 1);
+
+    // Asked again after a day; still refused: settled for another day, and no failure is recorded or audited.
+    age_refusal(&f, 25).await;
+    assert!(on_the_work_list(&f).await);
+    let again = reconcile(&f.e.state).await.unwrap();
+    assert_eq!((again.app_licences, again.failed), (0, 0), "{again:?}");
+    assert_eq!(lock(&f.up.mock).ensure_calls.len(), 2);
+    assert!(rag_refused(&f).await && !on_the_work_list(&f).await);
+    let noise: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM licence_work_backoff WHERE tenant_id = $1) \
+              + (SELECT count(*) FROM platform_audit \
+                  WHERE action = 'license.issue_failed' AND subject_tenant = $1)",
+    )
+    .bind(f.tenant)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(noise, 0, "a refusal is not an error");
+
+    // The plan was added: the next daily check provisions the app.
+    lock(&f.up.mock).ensure_refused.clear();
+    age_refusal(&f, 25).await;
+    assert_eq!(reconcile(&f.e.state).await.unwrap().app_licences, 1);
+    assert!(!rag_refused(&f).await, "the refusal is cleared");
+    let rows = status_rows(&f).await;
+    let rag = rows.iter().find(|r| r.0 == "strata-rag").unwrap();
+    assert!(rag.3 && rag.4.is_none(), "{rows:?}");
+    assert!(!on_the_work_list(&f).await);
+}
+
+#[tokio::test]
+async fn a_refusal_due_again_waits_behind_a_tenant_never_answered_for() {
+    let f = fx(true).await;
+    licensed(&f).await;
+    lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
+    provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect("a refusal is an answer");
+    age_refusal(&f, 25).await;
+    // Younger than `f.tenant`, but nothing is known of it yet.
+    let fresh = Uuid::now_v7();
+    insert_tenant(&f.e.owner, fresh, "Initech").await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-test-2' WHERE id = $1")
+        .bind(fresh)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    let work: Vec<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM agent_app_licence_work(1000)")
+        .fetch_all(&f.e.owner)
+        .await
+        .unwrap();
+    let at = |t: Uuid| work.iter().position(|w| *w == t);
+    assert!(at(f.tenant).is_some() && at(fresh).is_some(), "{work:?}");
+    assert!(at(fresh) < at(f.tenant), "{work:?}");
+}
+
+/// The `app_licences` step of `signup`: (status, code).
+async fn licences_step(f: &Fx, signup: Uuid) -> (String, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, code FROM signup_provisioning_steps WHERE signup_id = $1 AND step = 'app_licences'",
+    )
+    .bind(signup)
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap()
+}
+
+/// An approved signup whose strata-rag licences refused, and the tenant it founded (`f.tenant` from here on).
+async fn refused_signup(f: &mut Fx) -> Uuid {
+    lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
+    // The tenant's id is only known after the approval, so the first run cannot mint for strata-ingest.
+    let client = "agent-signup-intake";
+    let (s, b) = common::send(
+        &f.e.app,
+        common::json(
+            "POST",
+            "/api/signup-approvals/intake",
+            Some(&common::service(client, &[client], &[client])),
+            serde_json::json!({"email": "ann@globex.example", "name": "Ann", "source": "web"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM signup_approvals WHERE email = 'ann@globex.example' AND status = 'pending'",
+    )
+    .fetch_one(&f.e.owner)
+    .await
+    .unwrap();
+    let (s, b) = common::send(
+        &f.e.app,
+        common::json(
+            "POST",
+            &format!("/api/signup-approvals/{id}/approve"),
+            Some(&common::super_admin()),
+            serde_json::json!({"residency": "eu"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    f.tenant = b["tenant"]["id"].as_str().unwrap().parse().unwrap();
+    for app in ALL {
+        f.minter.grant(f.tenant, app.key(), GOOD);
+    }
+    sqlx::query(
+        "UPDATE signup_provisioning_steps SET next_attempt_at = now(), lease_until = NULL \
+          WHERE signup_id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+    let sg = f.e.state.signup.clone().expect("signup is on");
+    agent_api::signup::provisioning::run(&f.e.state, &sg, id)
+        .await
+        .unwrap();
+    id
+}
+
+async fn operator_retry(f: &Fx, signup: Uuid) -> serde_json::Value {
+    let (s, b) = common::send(
+        &f.e.app,
+        common::json(
+            "POST",
+            &format!("/api/signup-approvals/{signup}/retry"),
+            Some(&common::super_admin()),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b
+}
+
+#[tokio::test]
+async fn the_operators_retry_asks_for_a_refused_app_at_once() {
+    let mut f = fx_extra(true, true, &[(SIGNUP_ENABLED, "true")]).await;
+    let id = refused_signup(&mut f).await;
+    let skipped = (
+        "skipped".to_string(),
+        Some("licences_not_granted".to_string()),
+    );
+    assert_eq!(
+        licences_step(&f, id).await,
+        skipped,
+        "complete, and visible"
+    );
+    assert!(rag_refused(&f).await);
+
+    // Still refused: the step stays as it is.
+    let b = operator_retry(&f, id).await;
+    assert_eq!(b["requeued"], serde_json::json!(["app_licences"]));
+    assert_eq!(licences_step(&f, id).await, skipped);
+
+    // The plan was added a minute ago: Retry does not wait for the daily check.
+    lock(&f.up.mock).ensure_refused.clear();
+    operator_retry(&f, id).await;
+    assert_eq!(licences_step(&f, id).await, ("ok".to_string(), None));
+    assert!(!rag_refused(&f).await);
+    assert_eq!(
+        operator_retry(&f, id).await["requeued"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn the_daily_check_settles_the_signups_step_too() {
+    use agent_api::signup::provisioning::reconcile;
+
+    let mut f = fx_extra(true, true, &[(SIGNUP_ENABLED, "true")]).await;
+    let id = refused_signup(&mut f).await;
+    assert_eq!(licences_step(&f, id).await.0, "skipped");
+    lock(&f.up.mock).ensure_refused.clear();
+    age_refusal(&f, 25).await;
+    reconcile(&f.e.state).await.unwrap();
+    assert!(!rag_refused(&f).await);
+    assert_eq!(licences_step(&f, id).await, ("ok".to_string(), None));
 }

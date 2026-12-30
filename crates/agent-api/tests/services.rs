@@ -3399,6 +3399,27 @@ async fn slot_sync_skips_a_router_format_chat_without_outbox_row() {
 /// The estate gateway is an ordinary provider: its registrations validate and each save queues a push that
 /// names the registration's own stored token.
 #[tokio::test]
+async fn slot_sync_queues_the_url_as_strata_writes_it() {
+    let (e, tenant, admin, _observer) = world().await;
+    let url = "https://API.nonagentic.ai:443/embedding/v1";
+    let body = json!({"destination_url": url, "model": "m-1", "token": "gateway-secret"});
+    let (s, b) = call(&e, "PUT", "/api/services/embedding", &admin, body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' AND status = 'pending'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        payload["slots"][0]["base_url"], "https://api.nonagentic.ai/embedding/v1",
+        "{payload}"
+    );
+}
+
+#[tokio::test]
 async fn slot_sync_queues_estate_gateway_registrations() {
     let (e, tenant, admin, _observer) = world().await;
     for (service, target, slot, url) in [

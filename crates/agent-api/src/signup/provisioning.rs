@@ -54,7 +54,7 @@ use crate::signup::store::{self, Approval, StepRow};
 use crate::signup::{DEFAULT_LOCALE, Signup, default_tenant_name};
 use crate::state::AppState;
 use crate::tenancy::begin_scoped;
-use crate::tenants::app_licence;
+use crate::tenants::app_licence::{self, Provisioned};
 use crate::tenants::lifecycle;
 
 /// The steps, in run order (`ord` = index + 1). The first [`GATING`] decide whether the signup is approved.
@@ -111,6 +111,9 @@ pub const KEYCLOAK_IDENTITY_MISSING: &str = "keycloak_identity_missing";
 pub const CANCELLED_REJECTED: &str = "signup_rejected";
 /// Terminal `code` for a step whose workspace was erased: the identity it targets is gone.
 pub const CANCELLED_ERASED: &str = "tenant_erased";
+/// `app_licences` is `skipped` with this code while licences refuses an app the signup needs: the signup is complete,
+/// the operator sees what is missing, and [`retry`] asks again.
+pub const NOT_GRANTED: &str = "licences_not_granted";
 
 /// Backoff before attempt `attempts + 1`.
 pub fn backoff_secs(attempts: i32) -> f64 {
@@ -1165,6 +1168,20 @@ async fn run_step(
                 return Ok(tenant_missing());
             };
             match app_licence::provision_tenant(st, tenant, &tick_actor()).await? {
+                Ok(done) if done.iter().any(|(_, p)| *p == Provisioned::NotGranted) => {
+                    let missing: Vec<&str> = done
+                        .iter()
+                        .filter(|(_, p)| *p == Provisioned::NotGranted)
+                        .map(|(a, _)| a.key())
+                        .collect();
+                    Outcome::Skip(
+                        NOT_GRANTED,
+                        format!(
+                            "licences does not grant {}; asked again every day, or now with Retry",
+                            missing.join(", ")
+                        ),
+                    )
+                }
                 Ok(done) => {
                     let apps: serde_json::Map<String, Value> = done
                         .iter()
@@ -1433,16 +1450,16 @@ pub enum Retried {
     NotFound,
     /// The signup is not approved (its status).
     NotApproved(String),
-    /// The journal after the re-run; `requeued` = the failed steps that were set pending again (none = a no-op).
+    /// The journal after the re-run; `requeued` = the steps that were set pending again (none = a no-op).
     Steps {
         requeued: Vec<String>,
         steps: Vec<StepRow>,
     },
 }
 
-/// The super_admin Retry: every `failed` step of an APPROVED signup is set `pending` (attempts 0, due now, code
-/// cleared), platform-audited `signup.retry` (the step names and their failure codes), and the steps run inline. No
-/// failed step: nothing changes, nothing is audited.
+/// The super_admin Retry: every `failed` step of an APPROVED signup, and an `app_licences` step licences refused
+/// ([`NOT_GRANTED`]), is set `pending` (attempts 0, due now, code cleared), platform-audited `signup.retry` (the step
+/// names and their codes), and the steps run inline. No such step: nothing changes, nothing is audited.
 pub async fn retry(st: &AppState, sg: &Signup, id: Uuid, actor: &Actor) -> ApiResult<Retried> {
     let mut tx = begin_platform(&st.db).await?;
     let Some(a) = store::lock(&mut tx, id).await? else {
@@ -1453,7 +1470,8 @@ pub async fn retry(st: &AppState, sg: &Signup, id: Uuid, actor: &Actor) -> ApiRe
     }
     let requeued: Vec<(String, Option<String>)> = sqlx::query_as(
         "WITH f AS (SELECT step, code FROM signup_provisioning_steps \
-                     WHERE signup_id = $1 AND status = 'failed' FOR UPDATE) \
+                     WHERE signup_id = $1 AND (status = 'failed' OR (status = 'skipped' AND code = $2)) \
+                     FOR UPDATE) \
          UPDATE signup_provisioning_steps s \
             SET status = 'pending', attempts = 0, next_attempt_at = now(), code = NULL, message = NULL, \
                 lease_until = NULL, updated_at = now() \
@@ -1461,6 +1479,7 @@ pub async fn retry(st: &AppState, sg: &Signup, id: Uuid, actor: &Actor) -> ApiRe
          RETURNING s.step, f.code",
     )
     .bind(id)
+    .bind(NOT_GRANTED)
     .fetch_all(&mut *tx)
     .await?;
     if requeued.is_empty() {
@@ -1593,10 +1612,11 @@ pub async fn reconcile(st: &AppState) -> ApiResult<Reconciled> {
 }
 
 /// The app-licence BACKFILL (tenants that predate `tenant_app_licence`, and any whose signup step did not land). It
-/// covers strata-rag and strata-ingest only: it neither hands out nor revokes an inference-router licence, and an app
-/// licences refused (`refused_at`) is settled. It takes at most [`APP_LICENCE_BATCH`] tenants per pass from
-/// `agent_app_licence_work`, each with its own persisted backoff (`licence_work_backoff`, kind `app_licence`, the
-/// reconciler's limits), failures audited like the other kinds when their backoff state changes and counted in the `agent_licence_work_backoff` gauges. Never fails the pass.
+/// covers strata-rag and strata-ingest only: it neither hands out nor revokes an inference-router licence. An app
+/// licences refused (`refused_at`) is settled for a day and then asked again, after the tenants never answered for. It
+/// takes at most [`APP_LICENCE_BATCH`] tenants per pass from `agent_app_licence_work`, each with its own persisted
+/// backoff (`licence_work_backoff`, kind `app_licence`, the reconciler's limits); failures are audited like the other
+/// kinds when their backoff state changes and counted in the `agent_licence_work_backoff` gauges. Never fails the pass.
 async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled) {
     let work: ApiResult<Vec<Uuid>> = async {
         let mut tx = begin_platform(&st.db).await?;
@@ -1618,8 +1638,15 @@ async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled)
     for tenant in tenants {
         let (failure, terminal): (Option<&'static str>, bool) =
             match app_licence::provision_tenant(st, tenant, actor).await {
-                Ok(Ok(_)) => {
-                    r.app_licences += 1;
+                Ok(Ok(done)) => {
+                    if done.iter().any(|(_, p)| *p == Provisioned::NotGranted) {
+                        tracing::debug!(%tenant, "app_licences_still_not_granted");
+                    } else {
+                        r.app_licences += 1;
+                        if let Err(e) = settle_not_granted_step(st, tenant).await {
+                            tracing::warn!(%tenant, error = %e, "app_licences_step_settle_failed");
+                        }
+                    }
                     (None, false)
                 }
                 Ok(Err(e)) => (Some(e.code), !e.retry),
@@ -1653,6 +1680,24 @@ async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled)
             Err(e) => tracing::warn!(%tenant, error = %e, "app_licence_backoff_failed"),
         }
     }
+}
+
+/// Licences now grants every app of `tenant`: its signup's `app_licences` step no longer says [`NOT_GRANTED`].
+async fn settle_not_granted_step(st: &AppState, tenant: Uuid) -> ApiResult<()> {
+    let mut tx = begin_platform(&st.db).await?;
+    sqlx::query(
+        "UPDATE signup_provisioning_steps s \
+            SET status = 'ok', code = NULL, message = NULL, updated_at = now() \
+           FROM signup_approvals a \
+          WHERE a.id = s.signup_id AND a.approved_tenant_id = $1 AND s.step = 'app_licences' \
+            AND s.status = 'skipped' AND s.code = $2",
+    )
+    .bind(tenant)
+    .bind(NOT_GRANTED)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Backoff before the next attempt of a licence work item that has failed `attempts` times (review #2): 30 s
