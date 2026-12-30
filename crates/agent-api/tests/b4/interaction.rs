@@ -704,12 +704,25 @@ async fn a_complaint_conversation_is_not_armed() {
 async fn a_reply_that_settles_nothing_is_not_armed() {
     let fx = setup("t8-csat-unsettled", Env::Prod, "resolved").await;
     on_channel(&fx, "web_chat").await;
-    for (i, (kind, wrote)) in [
-        ("payment_errors", true),
-        ("pending_charge", true),
-        ("delivery_problem", true),
-        ("change_plan", false),
-        ("refunds", false),
+    for (i, (kind, wrote, facts)) in [
+        ("payment_errors", true, json!({})),
+        ("pending_charge", true, json!({})),
+        (
+            "delivery_problem",
+            true,
+            json!({
+                "order": {"status": "shipped", "lines": []},
+                "delivery": {
+                    "status": "in_transit",
+                    "carrier": "PostNL",
+                    "tracking_ref": "3S-1",
+                    "expected_window": {"from": "2026-10-21", "until": "2026-10-23"},
+                },
+                "report": {"case_id": "DP-1", "status": "open"},
+            }),
+        ),
+        ("change_plan", false, json!({})),
+        ("refunds", false, json!({})),
     ]
     .into_iter()
     .enumerate()
@@ -719,7 +732,7 @@ async fn a_reply_that_settles_nothing_is_not_armed() {
         let env = resolved_case(
             &fx,
             &case,
-            json!({"request_type": kind, "wrote": wrote, "facts": {}}),
+            json!({"request_type": kind, "wrote": wrote, "facts": facts}),
         );
         let d = deliver(&fx, &env).await.unwrap();
         assert!(

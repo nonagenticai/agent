@@ -878,7 +878,6 @@ pub fn settles(r: &Resolution) -> bool {
     match r.request_type.as_str() {
         "order_status" if !fact(f, "order", "status").is_empty() => true,
         "delivery_status" | "return" | "warranty_claim" | "payment_error" => true,
-        "delivery_problem" if !fact(f, "delivery", "status").is_empty() => true,
         "track_parcel" => track_parcel(f) != NO_TRACKING,
         "refunds" | "refund_status" => {
             !matches!(refund_status(f).as_str(), NO_PAYMENT | RETURN_REJECTED)
@@ -1920,8 +1919,17 @@ mod tests {
             (
                 "delivery_problem",
                 true,
-                json!({}),
-                "I've reported the problem with your delivery.",
+                json!({
+                    "order": {"status": "shipped", "lines": []},
+                    "delivery": {
+                        "status": "in_transit",
+                        "carrier": "PostNL",
+                        "tracking_ref": "3S-1",
+                        "expected_window": {"from": "2026-10-21", "until": "2026-10-23"},
+                    },
+                    "report": {"case_id": "DP-1", "status": "open"},
+                }),
+                "Your parcel is in transit, expected by 23 October. I've logged your report.",
             ),
             (
                 "complaint_intake",
