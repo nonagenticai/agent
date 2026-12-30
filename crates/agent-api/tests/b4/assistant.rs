@@ -561,6 +561,88 @@ async fn assistant_tool_call_goes_through_runner_checks() {
     assert_eq!(resolution(fx, "CS-2").await.outcome, CaseOutcome::Resolved);
 }
 
+/// One message of conversation `conv-<case>` at `at_ms`; its id.
+async fn message(
+    fx: &Fx,
+    conv: &str,
+    of_case: Option<&str>,
+    role: &str,
+    text: &str,
+    at_ms: i64,
+) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, case_id, role, author, text, at_ms) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7) RETURNING message_id::text",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(conv)
+    .bind(of_case)
+    .bind(role)
+    .bind(text)
+    .bind(at_ms)
+    .fetch_one(&fx.d.e.owner)
+    .await
+    .unwrap()
+}
+
+/// CHAT-BOOK-1: the assistant asked for an email address and its case is closed. The visitor's address reaches the
+/// model with the lines it answers; a message a gate blocked (no case) or one of a handed-over case does not.
+#[tokio::test]
+async fn a_follow_up_reaches_the_model_with_the_lines_it_answers() {
+    let ax = setup("t7a-follow-up", true).await;
+    let fx = &ax.fx;
+    let conv = "conv-CS-1";
+    conversation(fx, "CS-1").await;
+    let design = current_design(fx).await;
+    for (case, status) in [("CS-8", "resolved"), ("CS-9", "handover")] {
+        crate::b4::flow::insert_case_in(fx, case, conv, &design).await;
+        sqlx::query("UPDATE agent_case SET status = $3 WHERE tenant_id = $1 AND case_id = $2")
+            .bind(fx.d.f.tenant)
+            .bind(case)
+            .bind(status)
+            .execute(&fx.d.e.owner)
+            .await
+            .unwrap();
+    }
+    message(
+        fx,
+        conv,
+        Some("CS-8"),
+        "customer",
+        "How do I get the book?",
+        10,
+    )
+    .await;
+    message(fx, conv, Some("CS-8"), "agent", "Which email address?", 20).await;
+    message(fx, conv, None, "customer", "a blocked message", 30).await;
+    message(
+        fx,
+        conv,
+        Some("CS-9"),
+        "customer",
+        "a handed over message",
+        40,
+    )
+    .await;
+    let id = message(fx, conv, None, "customer", "visitor@example.com", 50).await;
+    let o = orchestrator(fx, assistant(fx, &[]));
+    ax.llm.script(vec![final_msg("On its way.")]);
+    start(fx, &o, &request("CS-1", 0, Some(&id))).await;
+    let reqs = ax.llm.requests();
+    let user: Value =
+        serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["message"], "visitor@example.com", "{user}");
+    assert_eq!(
+        user["earlier"]["lines"],
+        json!([
+            {"from": "customer", "text": "How do I get the book?"},
+            {"from": "assistant", "text": "Which email address?"},
+        ]),
+        "{user}"
+    );
+}
+
 #[tokio::test]
 async fn assistant_w_call_without_confirm_ref_is_confirmation_required() {
     let ax = setup("t7a-confirm", true).await;

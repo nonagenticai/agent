@@ -1191,6 +1191,7 @@ async fn a_handover_notice_the_sweeper_delivered_is_not_sent_again() {
     let conv_id = a["conversation_id"].as_str().unwrap().to_string();
     let item_id = a["item_id"].as_str().unwrap().to_string();
     let resp = InboundResp::Queued {
+        text: "A colleague will reply here.".into(),
         conversation_id: conv_id.clone(),
         case_id: a["case_id"].as_str().unwrap().to_string(),
         item_id: item_id.clone(),

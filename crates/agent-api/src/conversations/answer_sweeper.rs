@@ -368,13 +368,14 @@ pub async fn deliver_answer(
             notice: true,
             item_id,
             eta_minutes,
+            text,
             ..
         } if deliver(
             st,
             scope,
             conversation_id,
             DeliverKind::HandoverNotice,
-            "",
+            text,
             *eta_minutes,
             None,
         )

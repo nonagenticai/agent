@@ -281,6 +281,7 @@ async fn a_401_on_a_minted_token_remints_and_retries_once() {
         &design.spaces,
         &design.settings,
         &p,
+        None,
     )
     .await;
     assert!(out.is_ok(), "{out:?}");

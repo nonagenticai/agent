@@ -224,8 +224,7 @@ pub enum InboundResp {
         retry_after_s: Option<u64>,
     },
     /// The conversation is with a person. `notice` = newly queued: the edge sends the handover notice once.
-    /// `eta_minutes` (when the job has a handover policy and business hours allow an estimate) is the reply ETA the
-    /// notice promises.
+    /// `text` is that notice in the customer's language; `eta_minutes` the reply time it names, if any.
     Queued {
         conversation_id: String,
         case_id: String,
@@ -233,6 +232,8 @@ pub enum InboundResp {
         notice: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         eta_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
     },
     CsatRecorded {
         text: String,

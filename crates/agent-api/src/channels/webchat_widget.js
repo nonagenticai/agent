@@ -558,6 +558,7 @@
   /* The remaining visible status/aria/refusal strings (attachment refusals, upload chips, queued notices). */
   var CHROME_EXTRA = {
     en: {
+      stillWorking: "I'm still working on your answer. Thanks for waiting.",
       refuseUnsupportedType: "That file type is not supported. Please send a photo (JPEG, PNG or WebP) or a PDF.",
       refuseTooLarge: "That file is too big. The limit is 10 MB.",
       refuseTooManyPixels: "That image is too large. Please send a smaller photo.",
@@ -583,6 +584,7 @@
       sentYou: "Sent you {files}"
     },
     nl: {
+      stillWorking: "Ik werk nog aan je antwoord. Bedankt voor het wachten.",
       refuseUnsupportedType: "Dit bestandstype wordt niet ondersteund. Stuur een foto (JPEG, PNG of WebP) of een pdf.",
       refuseTooLarge: "Dit bestand is te groot. De limiet is 10 MB.",
       refuseTooManyPixels: "Die afbeelding is te groot. Stuur een kleinere foto.",
@@ -608,6 +610,7 @@
       sentYou: "Stuurde je {files}"
     },
     pl: {
+      stillWorking: "Nadal pracuję nad odpowiedzią. Dziękuję za cierpliwość.",
       refuseUnsupportedType: "Ten typ pliku nie jest obsługiwany. Wyślij zdjęcie (JPEG, PNG lub WebP) albo PDF.",
       refuseTooLarge: "Ten plik jest za duży. Limit to 10 MB.",
       refuseTooManyPixels: "To zdjęcie jest za duże. Wyślij mniejsze zdjęcie.",
@@ -633,6 +636,7 @@
       sentYou: "Wysłał(a) Ci {files}"
     },
     fr: {
+      stillWorking: "Je travaille encore sur votre réponse. Merci de patienter.",
       refuseUnsupportedType: "Ce type de fichier n'est pas pris en charge. Envoyez une photo (JPEG, PNG ou WebP) ou un PDF.",
       refuseTooLarge: "Ce fichier est trop volumineux. La limite est de 10 Mo.",
       refuseTooManyPixels: "Cette image est trop grande. Envoyez une photo plus petite.",
@@ -658,6 +662,7 @@
       sentYou: "Vous a envoyé {files}"
     },
     es: {
+      stillWorking: "Sigo preparando tu respuesta. Gracias por esperar.",
       refuseUnsupportedType: "Ese tipo de archivo no es compatible. Envía una foto (JPEG, PNG o WebP) o un PDF.",
       refuseTooLarge: "Ese archivo es demasiado grande. El límite es de 10 MB.",
       refuseTooManyPixels: "Esa imagen es demasiado grande. Envía una foto más pequeña.",
@@ -683,6 +688,7 @@
       sentYou: "Te envió {files}"
     },
     de: {
+      stillWorking: "Ich arbeite noch an deiner Antwort. Danke fürs Warten.",
       refuseUnsupportedType: "Dieser Dateityp wird nicht unterstützt. Sende ein Foto (JPEG, PNG oder WebP) oder ein PDF.",
       refuseTooLarge: "Diese Datei ist zu groß. Das Limit liegt bei 10 MB.",
       refuseTooManyPixels: "Dieses Bild ist zu groß. Bitte sende ein kleineres Foto.",
@@ -708,6 +714,7 @@
       sentYou: "Hat dir {files} gesendet"
     },
     ar: {
+      stillWorking: "ما زلت أعمل على إجابتك. شكرًا لانتظارك.",
       refuseUnsupportedType: "نوع الملف هذا غير مدعوم. يُرجى إرسال صورة (JPEG أو PNG أو WebP) أو ملف PDF.",
       refuseTooLarge: "هذا الملف كبير جدًا. الحد الأقصى 10 ميغابايت.",
       refuseTooManyPixels: "هذه الصورة كبيرة جدًا. يُرجى إرسال صورة أصغر.",
@@ -733,6 +740,7 @@
       sentYou: "أرسل لك {files}"
     },
     he: {
+      stillWorking: "אני עדיין עובד על התשובה שלך. תודה על ההמתנה.",
       refuseUnsupportedType: "סוג הקובץ הזה אינו נתמך. שלח תמונה (JPEG, PNG או WebP) או PDF.",
       refuseTooLarge: "הקובץ הזה גדול מדי. המגבלה היא 10 MB.",
       refuseTooManyPixels: "התמונה הזו גדולה מדי. שלח תמונה קטנה יותר.",
@@ -758,6 +766,7 @@
       sentYou: "שלח לך {files}"
     },
     zh: {
+      stillWorking: "我还在准备您的回答，感谢您的耐心等待。",
       refuseUnsupportedType: "不支持该文件类型。请发送照片（JPEG、PNG 或 WebP）或 PDF。",
       refuseTooLarge: "该文件太大，上限为 10 MB。",
       refuseTooManyPixels: "该图片太大，请发送较小的照片。",
@@ -783,6 +792,7 @@
       sentYou: "给您发送了 {files}"
     },
     ru: {
+      stillWorking: "Я всё ещё готовлю ответ. Спасибо за ожидание.",
       refuseUnsupportedType: "Этот тип файла не поддерживается. Отправьте фото (JPEG, PNG или WebP) или PDF.",
       refuseTooLarge: "Этот файл слишком большой. Ограничение — 10 МБ.",
       refuseTooManyPixels: "Это изображение слишком большое. Отправьте фото поменьше.",
@@ -1041,7 +1051,8 @@
     ".root[dir=\"rtl\"] .suggest{text-align:right}" +
     ".suggest:hover{border-color:var(--accent)}" +
     ".typing{align-self:flex-start;display:flex;gap:4px;padding:10px 12px;background:var(--them);border-radius:12px}" +
-    ".typing[hidden]{display:none}" +
+    ".typing[hidden],.waiting[hidden]{display:none}" +
+    ".waiting{align-self:flex-start;color:var(--muted);font-size:12px}" +
     ".typing span{width:6px;height:6px;border-radius:50%;background:var(--muted);animation:b 1.2s infinite ease-in-out}" +
     ".typing span:nth-child(2){animation-delay:.15s}.typing span:nth-child(3){animation-delay:.3s}" +
     "@keyframes b{0%,80%,100%{opacity:.3;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}" +
@@ -1179,6 +1190,9 @@
   typing.appendChild(el("span"));
   typing.appendChild(el("span"));
   typing.hidden = true;
+  /* The line a slow answer gets next to the dots. It is said once through `live` (the list itself is not live). */
+  var waiting = el("div", "waiting", { "data-waiting": "" });
+  waiting.hidden = true;
 
   /* B7: the sign-in prompt, shown by a refused assertion or the agent's `sign_in` event. */
   var signBox = el("div", "signin");
@@ -1782,6 +1796,7 @@
     var last = state.messages[state.messages.length - 1];
     if (last && last.csat && state.csat) list.appendChild(csatButtons());
     list.appendChild(typing);
+    list.appendChild(waiting);
     applySignIn();
     renderChips();
     scrollDown();
@@ -1907,7 +1922,35 @@
     busy = b;
     applySendDisabled();
     typing.hidden = !b;
-    if (b) scrollDown();
+    clearWaiting();
+    if (b) {
+      waitTimer = setTimeout(showWaiting, STILL_WORKING_MS);
+      scrollDown();
+    }
+  }
+
+  /* An answer can take up to a minute: after STILL_WORKING_MS without a word of it, say once that it is still
+     coming. Gone as soon as the answer starts, arrives or fails. */
+  var STILL_WORKING_MS = 15000;
+  var waitTimer = null;
+  function showWaiting() {
+    waitTimer = null;
+    if (!busy) return;
+    var text = t("stillWorking");
+    waiting.textContent = text;
+    waiting.hidden = false;
+    live.textContent = text;
+    scrollDown();
+  }
+  function clearWaiting() {
+    if (waitTimer !== null) {
+      clearTimeout(waitTimer);
+      waitTimer = null;
+    }
+    if (waiting.hidden) return;
+    if (live.textContent === waiting.textContent) live.textContent = "";
+    waiting.hidden = true;
+    waiting.textContent = "";
   }
 
   /* A Retry-After hint carried by an answered response or a customer stream frame: show the localized wait,
@@ -2742,6 +2785,7 @@
         handled = true;
       } else {
         var outcome = await readStream(res, function (delta) {
+          clearWaiting();
           if (!answer) {
             answer = bubble("assistant", "");
             list.insertBefore(answer, typing);
@@ -2908,6 +2952,7 @@
           handled = true;
         } else {
           var outcome = await readStream(res, function (delta) {
+            clearWaiting();
             answerText += delta;
             scrollDown();
           });

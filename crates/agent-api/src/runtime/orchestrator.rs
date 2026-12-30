@@ -2081,6 +2081,23 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &crate::conversations::state::load(&mut tx, &req.conversation_id).await?,
         );
         let text = assistant_turn::customer_text(&mut tx, req).await?;
+        // a reply to the assistant's own question means nothing without the question (#314)
+        let earlier = match req
+            .message_id
+            .as_deref()
+            .and_then(|m| uuid::Uuid::parse_str(m).ok())
+        {
+            Some(m) => {
+                crate::conversations::recent::before(
+                    &mut tx,
+                    &req.conversation_id,
+                    m,
+                    Some(&req.case_id),
+                )
+                .await?
+            }
+            None => None,
+        };
         // the turn's resolved locale: a web chat session's locale, else the interaction seam's `locale` state
         // (None when neither names one): the assistant prompt selects that language's variant layers and replies in it
         let locale = crate::conversations::state::locale(&mut tx, &req.conversation_id).await?;
@@ -2235,7 +2252,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
             &prompt,
             &task,
             &design.settings,
-            &assistant_turn::user_message(req, text.as_deref()),
+            &assistant_turn::user_message(req, text.as_deref(), earlier.as_ref()),
             &state.messages,
             &assistant::tools::specs(&state.tools),
         );

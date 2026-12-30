@@ -17,7 +17,7 @@ const CHAT_ID: i64 = -1004368404922;
 
 /// A verified Telegram worker binding on j1: a handover opens a topic in its supergroup (`thread-{item}` from the
 /// fake edge) and the mirror posts the visitor's and the assistant's lines into it.
-async fn telegram_worker(c: &Ctx) -> Uuid {
+pub(crate) async fn telegram_worker(c: &Ctx) -> Uuid {
     let (s, b) = c
         .call(
             "POST",
@@ -36,7 +36,7 @@ async fn telegram_worker(c: &Ctx) -> Uuid {
 }
 
 /// A conversation on web chat `wc` whose customer asked for a person: (conversation id, item id).
-async fn queued(c: &Ctx, wc: &str) -> (String, String) {
+pub(crate) async fn queued(c: &Ctx, wc: &str) -> (String, String) {
     let (s, b) = c
         .inbound(wc, &format!("{wc}-1"), "Can I speak to a real person?")
         .await;
@@ -49,7 +49,7 @@ async fn queued(c: &Ctx, wc: &str) -> (String, String) {
 }
 
 /// Wait until the handover's Telegram worker thread ref is stored (the notify runs off the inbound request).
-async fn wait_telegram_thread(c: &Ctx) {
+pub(crate) async fn wait_telegram_thread(c: &Ctx) {
     for _ in 0..common::DETACHED_POLLS {
         if !c
             .texts("SELECT external_id FROM channel_conversation_refs WHERE side = 'worker' AND channel = 'telegram'")

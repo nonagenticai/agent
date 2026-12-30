@@ -2,16 +2,14 @@
 //! (`routes::job_design::gates`), the `gate_setting` design target (`job_design::targets::gate_settings`, 0146) and
 //! the fold (`job_design::gates::library`): a disabled question is a draft (Test skips it, Production still asks it
 //! until a release), safety gates are enabled and fail closed by default and the job may turn them off like any
-//! other question, the customer text is setting ?? the question's own ?? the care-bus default. Real Postgres 18,
+//! other question, the customer text is setting ?? the question's own ?? the platform's sentence. Real Postgres 18,
 //! through `agent_app`.
 use agent_api::design::DesignOf;
 use agent_api::job_design::gates::evaluate::{RawAnswer, apply_rule};
-use agent_api::job_design::gates::library::{
-    self, DEFAULT_BLOCK_REPLY, DEFAULT_HANDOVER_REPLY, DISABLED_REASON,
-};
+use agent_api::job_design::gates::library::{self, DISABLED_REASON};
 use agent_api::job_design::gates::stats::Stats;
 use agent_api::job_design::readiness::{GATES_UNREVIEWED, GatesReadiness};
-use agent_api::job_design::types::{EffGateQuestion, GateAction, GateDecision, GateFail, GateRule};
+use agent_api::job_design::types::{EffGateQuestion, GateAction, GateFail, GateRule};
 use agent_api::platform::templates;
 use agent_api::readiness::{self, AreaKey, AreaStatus, ReadOf, ReadinessContributor};
 use agent_api::release::compile::job_key;
@@ -342,7 +340,7 @@ async fn reply_over_500_chars_422_invalid_reply() {
 }
 
 #[tokio::test]
-async fn handover_uses_question_customer_reply_then_default() {
+async fn the_customer_text_is_the_setting_then_the_questions_own() {
     let x = setup().await;
     let gate = plain_noul(&x).await;
     let mut tq = tenant_question("TQ1");
@@ -356,30 +354,16 @@ async fn handover_uses_question_customer_reply_then_default() {
     )
     .await);
     let qs = design(&x, DesignOf::Draft).await;
-    let text = |k: &str, d| library::customer_text(find(&qs, k), d);
-    assert_eq!(
-        text(&gate, GateDecision::Handover).as_deref(),
-        Some("Setting text.")
-    );
-    assert_eq!(
-        text("TQ1", GateDecision::Block).as_deref(),
-        Some("Own text.")
-    );
+    let text = |k: &str| library::customer_text(find(&qs, k));
+    assert_eq!(text(&gate).as_deref(), Some("Setting text."));
+    assert_eq!(text("TQ1").as_deref(), Some("Own text."));
     let other = qs
         .iter()
         .find(|q| q.key != gate && q.key != "TQ1")
         .unwrap()
         .key
         .clone();
-    assert_eq!(
-        text(&other, GateDecision::Handover).as_deref(),
-        Some(DEFAULT_HANDOVER_REPLY)
-    );
-    assert_eq!(
-        text(&other, GateDecision::Block).as_deref(),
-        Some(DEFAULT_BLOCK_REPLY)
-    );
-    assert_eq!(text(&other, GateDecision::Allow), None);
+    assert_eq!(text(&other), None, "the platform's own sentence stands");
 }
 
 #[tokio::test]

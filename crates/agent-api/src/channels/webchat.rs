@@ -1692,11 +1692,12 @@ async fn core_turn(core: &CoreLink, t: TurnReq<'_>) -> Result<TurnDone, TurnErro
             conversation_id,
             notice,
             eta_minutes,
+            text,
             ..
         }) => (
             "queued",
             notice
-                .then(|| outbound_text(&Outbound::HandoverNotice { eta_minutes }))
+                .then(|| outbound_text(&Outbound::HandoverNotice { text, eta_minutes }))
                 .flatten(),
             Some(conversation_id),
             Vec::new(),

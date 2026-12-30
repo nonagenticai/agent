@@ -31,7 +31,7 @@ use super::route_hint::QualifierHint;
 use super::state::{self, ResponseContext};
 use crate::design::JobRef;
 use crate::job_design::toolset::DesignToolsets;
-use crate::job_design::types::{GateDecision, GateFail, GatePoint};
+use crate::job_design::types::{GateFail, GatePoint};
 use crate::runtime::assistant::tools::ToolsetIndex;
 use crate::runtime::design::RuntimeDesign;
 use crate::runtime::domain::OpCall;
@@ -161,24 +161,16 @@ async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
 }
 
 /// F-16: what the customer reads when `v` hands over or blocks: the first deciding question's effective
-/// `customer_reply`, else the care-bus default of the decision. `None` for an allow.
+/// `customer_reply`. `None` for an allow, and when the question has no text of its own: the caller then says the
+/// platform's sentence in the customer's language (crate::conversations::visitor_text).
 pub fn customer_text(d: &RuntimeDesign, v: &GateVerdict) -> Option<String> {
-    let decision = match v.decision {
-        Decision::Allow => return None,
-        Decision::Block => GateDecision::Block,
-        Decision::Handover => GateDecision::Handover,
-    };
-    let q = v
-        .deciding
+    if v.decision == Decision::Allow {
+        return None;
+    }
+    v.deciding
         .iter()
-        .find_map(|k| d.job_design.gates.question(k));
-    Some(match q {
-        Some(q) => library::customer_text(q, decision).unwrap_or_default(),
-        None => match decision {
-            GateDecision::Block => library::DEFAULT_BLOCK_REPLY.to_owned(),
-            _ => library::DEFAULT_HANDOVER_REPLY.to_owned(),
-        },
-    })
+        .find_map(|k| d.job_design.gates.question(k))
+        .and_then(library::customer_text)
 }
 
 // ---- P1 -------------------------------------------------------------------------------------------------------------

@@ -230,13 +230,17 @@ pub fn parse_reply(v: &Value) -> Result<Reply, &'static str> {
 }
 
 /// The user message of every round: the customer's words (when the request names its inbound message) and the
-/// qualified request.
-pub fn user_message(req: &QualifiedRequest, text: Option<&str>) -> String {
-    json!({
+/// qualified request, with the conversation's previous lines when there are any (`earlier`,
+/// [`crate::conversations::recent::before`]).
+pub fn user_message(req: &QualifiedRequest, text: Option<&str>, earlier: Option<&Value>) -> String {
+    let mut m = json!({
         "message": text,
         "request": {"context_space": req.context_space, "request_type": req.request_type, "slots": req.slots},
-    })
-    .to_string()
+    });
+    if let Some(e) = earlier {
+        m["earlier"] = e.clone();
+    }
+    m.to_string()
 }
 
 /// The assistant's one system message: `prompt` (the job's assembled layers, crate::runtime::prompt::assemble) with

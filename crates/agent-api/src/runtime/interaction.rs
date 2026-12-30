@@ -305,7 +305,8 @@ impl Interaction {
         let text = match text_override {
             Some(t) => reply::with_floor(t),
             None => {
-                composed = reply::compose(r);
+                let locale = crate::conversations::state::locale(&mut *tx, conv).await?;
+                composed = reply::compose_in(r, locale.as_deref());
                 reply::with_floor(&composed)
             }
         };

@@ -323,7 +323,7 @@ async fn the_same_paths_while_open_queue_in_hours() {
     assert_eq!(row.clock_starts_at, None);
     assert_eq!(rs[0].out_of_hours, None, "{rs:?}");
     assert!(
-        reply::compose(&rs[0]).ends_with("A colleague will follow up here today."),
+        reply::compose(&rs[0]).ends_with("A colleague will follow up here."),
         "{rs:?}"
     );
 }

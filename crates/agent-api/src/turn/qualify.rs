@@ -449,7 +449,8 @@ pub fn system(
     prompt.clone().with_task("qualify", &task)
 }
 
-/// The chat-completions body of one qualifier call.
+/// The chat-completions body of one qualifier call. `earlier`: the conversation's previous lines
+/// ([`crate::conversations::recent::before`]).
 pub fn body(
     model: &str,
     text: &str,
@@ -457,12 +458,17 @@ pub fn body(
     spaces: &SpaceCatalog,
     settings: &BTreeMap<String, Value>,
     prompt: &SystemMessage,
+    earlier: Option<&Value>,
 ) -> Value {
-    let user = json!({
+    let mut user = json!({
         "message": text,
         "draft": draft.map(|d| json!({"context_space": d.context_space, "slots": d.slots, "awaiting": d.awaiting})),
         "context_spaces": spaces_prompt(spaces),
     });
+    // absent on a first message, whose request stays what it was
+    if let Some(e) = earlier {
+        user["earlier"] = e.clone();
+    }
     // ONE system message, first: the internal model's chat template (Qwen3 on the pgx vLLM) rejects a system
     // message anywhere but at index 0 with 400 "System message must be at the beginning." — so the job's layers,
     // the task and the job context are sections of one message, never a second system message.
@@ -599,6 +605,7 @@ pub async fn extract(
     spaces: &SpaceCatalog,
     settings: &BTreeMap<String, Value>,
     prompt: &SystemMessage,
+    earlier: Option<&Value>,
 ) -> (ApiResult<Extraction>, LlmUsage) {
     let started = Instant::now();
     let mut usage = LlmUsage {
@@ -608,7 +615,7 @@ pub async fn extract(
         ..LlmUsage::default()
     };
     // built once: a 401 on a tenant bundle token resends the same body under a fresh token
-    let payload = body(&m.model, text, draft, spaces, settings, prompt);
+    let payload = body(&m.model, text, draft, spaces, settings, prompt, earlier);
     let mut sent = send(m, &payload, &m.token).await;
     // The router refused the tenant's cached bundle token (rotated, revoked, expired early): drop it, mint once,
     // resend once. A second 401, a failed mint, or any other key (platform, BYO) takes the error path below.
@@ -1280,7 +1287,7 @@ mod tests {
         };
         let mut settings = BTreeMap::new();
         assert_eq!(job_context(&settings), None);
-        let b = body("m", "hi", None, &spaces(), &settings, &layers);
+        let b = body("m", "hi", None, &spaces(), &settings, &layers, None);
         assert_eq!(b["messages"].as_array().map(Vec::len), Some(2));
         // the preamble is the identity layer's section, never a job-context line again
         settings.insert(
@@ -1290,7 +1297,7 @@ mod tests {
         settings.insert("actor".to_owned(), json!("customer care"));
         settings.insert("stance".to_owned(), json!("  "));
         settings.insert("other".to_owned(), json!("not a job setting"));
-        let b = body("m", "hi", None, &spaces(), &settings, &layers);
+        let b = body("m", "hi", None, &spaces(), &settings, &layers, None);
         let msgs = b["messages"].as_array().unwrap();
         // one system message, at index 0 (a later one is a 400 from the internal model's chat template)
         assert_eq!(msgs.len(), 2);
@@ -1323,6 +1330,7 @@ mod tests {
             &spaces(),
             &BTreeMap::new(),
             &SystemMessage::default(),
+            None,
         );
         let user: Value =
             serde_json::from_str(b["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -1337,6 +1345,26 @@ mod tests {
         assert!(content.contains("item_hint"), "{content}");
     }
 
+    /// CHAT-BOOK-1: a follow-up carries the lines it answers; a first message's request has no `earlier` at all.
+    #[test]
+    fn earlier_lines_are_in_the_request_only_when_there_are_some() {
+        let user = |earlier: Option<&Value>| -> Value {
+            let b = body(
+                "m",
+                "v@example.com",
+                None,
+                &spaces(),
+                &BTreeMap::new(),
+                &SystemMessage::default(),
+                earlier,
+            );
+            serde_json::from_str(b["messages"][1]["content"].as_str().unwrap()).unwrap()
+        };
+        assert!(user(None).get("earlier").is_none());
+        let e = json!({"lines": [{"from": "assistant", "text": "Which email address?"}]});
+        assert_eq!(user(Some(&e))["earlier"], e);
+    }
+
     #[test]
     fn the_task_shows_a_space_description_else_its_label() {
         // KH-F1: `retail:faq:shipping` has a description (shown, on one line), `returns` has none (its label)
@@ -1347,6 +1375,7 @@ mod tests {
             &spaces(),
             &BTreeMap::new(),
             &SystemMessage::default(),
+            None,
         );
         let content = b["messages"][0]["content"].as_str().unwrap();
         let task = &content[content.find("[task qualify]\n").expect("the task section")..];

@@ -1,5 +1,6 @@
 //! Business hours (F-14, B4 T16a): when a job's people are available. The `hours` of the job's `handover_policy`
-//! value (0069; `null` = always staffed), read like the targets (crate::handover::policy: live for a prod item, the
+//! value (0069; `null` = none set: the SLA clocks run at every hour and the visitor is
+//! told no reply time), read like the targets (crate::handover::policy: live for a prod item, the
 //! draft for a test item).
 //!
 //! ```json
@@ -238,6 +239,28 @@ pub fn is_open(hours: Option<&Hours>, calendar: Option<&Calendar>, at: NaiveDate
     }
 }
 
+/// How many more minutes the scope stays open from `at` (the local wall clock of `hours.timezone`), across windows and
+/// days that follow each other without a gap; 0 when closed. Counted up to a week.
+pub fn open_minutes_left(hours: &Hours, calendar: Option<&Calendar>, at: NaiveDateTime) -> u32 {
+    let mut left = 0;
+    let mut t = at;
+    while left < 7 * u32::from(DAY_MIN) && is_open(Some(hours), calendar, t).open {
+        let now = (t.time().num_seconds_from_midnight() / 60) as u16;
+        let Some(w) = hours
+            .day(t.date())
+            .iter()
+            .find(|w| w.from <= now && now < w.to)
+        else {
+            break;
+        };
+        let run = w.to - now;
+        left += u32::from(run);
+        // from the whole minute, so the next look is exactly at the window's end
+        t = t.date().and_time(time_of(now)) + chrono::Duration::minutes(i64::from(run));
+    }
+    left
+}
+
 /// `tz` names a timezone Postgres knows (`pg_timezone_names`).
 pub async fn known_timezone(c: &mut PgConnection, tz: &str) -> ApiResult<bool> {
     Ok(sqlx::query_scalar::<_, bool>(
@@ -369,6 +392,21 @@ mod tests {
         );
         assert_eq!(is_open(Some(&h), None, at("2026-10-23 23:59")), OPEN);
         assert_eq!(is_open(None, None, at("2026-10-24 03:00")), OPEN);
+    }
+
+    #[test]
+    fn open_minutes_left_counts_to_the_first_gap() {
+        let h = office();
+        let left = |s: &str| open_minutes_left(&h, None, at(s));
+        assert_eq!(left("2026-10-19 11:30"), 30, "lunch closes");
+        assert_eq!(left("2026-10-19 12:30"), 0, "closed");
+        assert_eq!(left("2026-10-20 09:00"), 480);
+        assert_eq!(left("2026-10-23 23:00"), 60, "Saturday is closed");
+        let all = json!([{"from": "00:00", "to": "24:00"}]);
+        let always = validate(&json!({"timezone": "UTC", "weekly":
+            {"mon": all, "tue": all, "wed": all, "thu": all, "fri": all, "sat": all, "sun": all}}))
+        .unwrap();
+        assert!(open_minutes_left(&always, None, at("2026-10-19 23:59")) >= 7 * 1440);
     }
 
     #[test]

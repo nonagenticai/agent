@@ -14,7 +14,7 @@
 //! the status and order templates, and [`reply::FAQ_FALLBACK`] with no grounded answer) is stored as composed —
 //! no gate evaluation, no regeneration, no second handover. Live 2026-12-29 (merqi CS-71): a `failed` case queued
 //! its own handover item and its reply was the platform's notice ("I couldn't finish this automatically: … A
-//! colleague will follow up here today."); gating it fired F3 (an action claim with no successful operation) on
+//! colleague will follow up here."); gating it fired F3 (an action claim with no successful operation) on
 //! the platform's own text and the regeneration echoed the failed check to the visitor. A regenerated reply is a
 //! customer reply only: the model is asked for one JSON object `{"reply": …}` and a candidate that is empty,
 //! overlong, not a reply, or carries a failed check's question or the gate's internal phrasing is unusable
@@ -521,7 +521,10 @@ impl ReplyHook {
             },
         };
         let mut item = None;
-        if handover::open_for_case(&mut *tx, case_id).await?.is_none() {
+        let open = handover::open_for_case(&mut *tx, case_id)
+            .await?
+            .map(|i| i.id);
+        if open.is_none() {
             let conv = store::conversation_or_404(&mut *tx, c.conversation_id).await?;
             let trigger = match v.cause {
                 VerdictCause::Fired => "a reply gate fired",
@@ -547,7 +550,14 @@ impl ReplyHook {
             item =
                 Some(handover::create_with(&mut *tx, new, closed.as_ref().map(|(_, o)| o)).await?);
         }
-        let notice = crate::job_design::gates::hooks::customer_text(d, v).unwrap_or_default();
+        // the gate's own authored text, else what is true of the item that holds the case
+        let notice = match crate::job_design::gates::hooks::customer_text(d, v) {
+            Some(t) => t,
+            None => {
+                let id = item.as_deref().or(open.as_deref()).unwrap_or_default();
+                handover::notice_of_item(&mut *tx, id).await?.text
+            }
+        };
         let reply_key = format!("reply:{}", r.reply_ref());
         let s = store::append(
             &mut *tx,

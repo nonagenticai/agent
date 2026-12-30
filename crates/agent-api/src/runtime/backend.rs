@@ -108,12 +108,12 @@ pub enum Outcome {
         /// The reply's `Retry-After` seconds, when the resolved case carried one (e.g. a throttled image turn).
         retry_after_s: Option<u64>,
     },
-    /// The turn queued a handover item (a request gate's handover): a person answers. `eta_minutes` is the reply
-    /// ETA from the job's handover policy/business hours when configured.
+    /// The turn queued a handover item (a request gate's handover): a person answers. `notice` is what the
+    /// customer is told.
     Queued {
         case_id: String,
         item_id: String,
-        eta_minutes: Option<u32>,
+        notice: handover::Notice,
     },
     /// Staff took the conversation over while the turn ran: the agent's reply is withheld.
     StaffControl,
@@ -349,14 +349,11 @@ impl RuntimeBackend {
             // SW-1: anyone but the agent owns the conversation; an open item says who answers
             match handover::open_for_conversation(&mut tx, conversation_id).await? {
                 Some(item) => {
-                    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item.id)
-                        .await
-                        .ok()
-                        .flatten();
+                    let notice = handover::notice_of_item(&mut tx, &item.id).await?;
                     Some(Outcome::Queued {
                         case_id: item.case_id,
                         item_id: item.id,
-                        eta_minutes,
+                        notice,
                     })
                 }
                 None => Some(Outcome::StaffControl),

@@ -177,7 +177,10 @@ pub async fn published_with_attachments(
     }
     let msg = match kind {
         DeliverKind::Text => Outbound::Text(text.to_string()),
-        DeliverKind::HandoverNotice => Outbound::HandoverNotice { eta_minutes },
+        DeliverKind::HandoverNotice => Outbound::HandoverNotice {
+            text: text.to_string(),
+            eta_minutes,
+        },
         DeliverKind::CsatRequest => Outbound::CsatRequest {
             text: text.to_string(),
         },
