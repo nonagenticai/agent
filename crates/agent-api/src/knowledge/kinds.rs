@@ -1909,7 +1909,7 @@ mod tests {
             .collect()
     }
 
-    /// The live merqi.nl scores of "Was bietet Merqi (merqi.nl) an?" in a session whose locale is `en`.
+    /// The live scores of a German question about a public site in a session whose locale is `en`.
     #[test]
     fn a_weak_hit_in_the_locale_does_not_drop_a_grounded_hit_in_another_language() {
         let kept = filtered_for_en(&[(10, "de", 0.743), (11, "en", 0.311), (12, "en", 0.288)]);
