@@ -48,7 +48,7 @@ async fn sweep(c: &Ctx) {
     overdue::sweep_once(&c.e.state).await.unwrap();
 }
 
-/// CHAT-OVERDUE-1: one reminder in the item's topic, one repeat, never a third.
+/// CHAT-OVERDUE-1 / CHAT-OVERDUE-2: one reminder in the item's topic, one repeat, never a third.
 #[tokio::test]
 async fn an_overdue_handover_is_reminded_once_and_repeated_once() {
     let c = conv::setup().await;
@@ -88,7 +88,7 @@ async fn an_overdue_handover_is_reminded_once_and_repeated_once() {
     );
 }
 
-/// CHAT-OVERDUE-2: nothing for an answered or closed item, the test environment or a demo tenant.
+/// CHAT-OVERDUE-3: nothing for an answered or closed item, the test environment or a demo tenant.
 #[tokio::test]
 async fn an_item_nobody_waits_for_is_not_reminded() {
     let c = conv::setup().await;
@@ -163,7 +163,7 @@ async fn an_item_due_while_closed_waits_for_the_opening() {
     );
 }
 
-/// CHAT-OVERDUE-3: a refused post is tried again and the item counts as overdue once.
+/// CHAT-OVERDUE-1: a refused post is tried again and the item counts as overdue once.
 #[tokio::test]
 async fn a_failed_post_is_retried() {
     let c = conv::setup().await;
@@ -183,7 +183,7 @@ async fn a_failed_post_is_retried() {
     assert_eq!(i["overdue_at"], overdue_at, "counted once");
 }
 
-/// CHAT-OVERDUE-3: an item without a topic still counts as overdue (the metric's stamp), and nothing is posted.
+/// CHAT-OVERDUE-1: an item without a topic still counts as overdue (the metric's stamp), and nothing is posted.
 #[tokio::test]
 async fn an_item_without_a_topic_still_counts_as_overdue() {
     let c = conv::setup().await;

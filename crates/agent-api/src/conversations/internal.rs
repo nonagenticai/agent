@@ -941,7 +941,7 @@ async fn inbound_message(
     // closed now: the item's clocks start at the next opening and the customer hears when (B4 T16a)
     let closed = crate::runtime::runner::agent_cases::closed_at_now(
         &mut tx,
-        &JobRef {
+        &crate::design::JobRef {
             id: b.job_id,
             key: scope.job_key.clone(),
         },
