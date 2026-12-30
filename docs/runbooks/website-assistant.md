@@ -321,6 +321,20 @@ comparing or reporting it, never from a copied value.
   on 1 of 3 runs (ungrounded → handover), while the expanded text scored 0.756 and grounded every time. The triage
   probe and the answer step share `knowledge::query::search_for_question`; the answer prompt and
   `answer_grounding.knowledge_query` carry the query that grounded (`knowledge_query_expanded` is logged).
+- **Price questions (#313).** A general price question ("How much does it cost?", "Was kostet das?", "多少钱？") is
+  retried as a question about how the pricing of the brand works, in its own language, in all ten chat languages.
+  English keeps whatever surrounds the price form ("for a startup", "per ticket"). The other languages must ask
+  exactly that question, apart from greetings and filler; Dutch, German, French, Spanish, Arabic and Hebrew also keep
+  a few known qualifiers ("pro Monat"). "How much is it?" and "Wat kost dit?" are not rewritten: they point at an
+  earlier topic, which the search does not know. The rewrite finds the site's own pricing text; a site that publishes
+  none still hands the question over.
+- **Contact and early access (#313).** "How can I get in touch?" and "How do I request early access?" (also "How do
+  I get in touch?" and "How can I request early access?") are retried with the site's name. English only, and only as
+  the whole question: "How can I get in touch with the driver of my parcel?" is left alone.
+- The rules for a retry above hold for these too: the asked wording is searched first, and an answer at or above
+  `CONFIDENT_HIT_SCORE` is kept. A question that gets a retry can take 6 searches instead of 3.
+- **Language of the passages (#313).** Passages in the session's language are preferred only when one of them reaches
+  `MIN_HIT_SCORE`. Otherwise a passage in another language may answer.
 - The identity text is the only source of the name: a job whose identity does not name its site gets no expansion.
 - A triage probe that overruns `PROBE_BUDGET` (30 s) is logged at warn as `knowledge_triage_over_budget` with `budget_ms` and `elapsed_ms` and returns no space (the qualifier path) — never an error (#299). Live 2026-12-29: a saturated reranker cancelled the probe silently (only a debug line) and a knowledge question fell into the qualifier menu; the warn line makes the overrun visible and distinguishable from a question the knowledge cannot answer.
 
