@@ -376,7 +376,7 @@ async fn unsent_gateway_registration_is_queued_once() {
             "openai_embeddings",
             "https://api.nonagentic.ai:8443/embedding/v1",
         ),
-        ("reranker", "cohere_rerank", "https://rerank.internal/v1"),
+        ("reranker", "cohere_rerank", "https://10.0.0.5/v1"),
         (
             "llm_medium",
             "inference_router",
