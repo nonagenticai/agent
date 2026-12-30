@@ -2451,7 +2451,7 @@ mod tests {
     /// only as https on the default port with exactly that host.
     #[tokio::test]
     async fn slot_sync_pushes_the_estate_gateway_and_no_lookalike() {
-        let tailnet = ["100.81.177.99"];
+        let tailnet = ["10.0.0.9"];
         for (service, format, url) in [
             (
                 "embedding",
