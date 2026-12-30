@@ -643,6 +643,48 @@ async fn a_follow_up_reaches_the_model_with_the_lines_it_answers() {
     );
 }
 
+/// CHAT-MULTI-1: a visitor who sends a greeting and then the question before the answer starts gets the question
+/// answered. The model, and the knowledge step (the same reader), are given every message of the turn in order, and
+/// none of another turn.
+#[tokio::test]
+async fn messages_answered_together_are_all_asked() {
+    let ax = setup("t7a-together", true).await;
+    let fx = &ax.fx;
+    let conv = "conv-CS-1";
+    conversation(fx, "CS-1").await;
+    let design = current_design(fx).await;
+    for case in ["CS-1", "CS-2"] {
+        crate::b4::flow::insert_case_in(fx, case, conv, &design).await;
+    }
+    message(fx, conv, None, "customer", "before this turn", 10).await;
+    let id = message(fx, conv, Some("CS-1"), "customer", "Hi", 50).await;
+    message(fx, conv, Some("CS-1"), "customer", "What does it cost?", 51).await;
+    message(fx, conv, Some("CS-1"), "agent", "an answer", 52).await;
+    message(fx, conv, Some("CS-2"), "customer", "a later turn", 60).await;
+    let together = "Hi\nWhat does it cost?";
+
+    let o = orchestrator(fx, assistant(fx, &[]));
+    ax.llm.script(vec![final_msg("It is free.")]);
+    o.on_qualified(qualified(&request("CS-1", 0, Some(&id))))
+        .await
+        .unwrap();
+    let reqs = ax.llm.requests();
+    let user: Value =
+        serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["message"], together, "{user}");
+
+    let asked = async |id: &str, case: &str| {
+        let mut c = fx.d.e.owner.acquire().await.unwrap();
+        agent_api::conversations::recent::asked(&mut c, conv, id.parse().unwrap(), case)
+            .await
+            .unwrap()
+    };
+    assert_eq!(asked(&id, "CS-1").await.as_deref(), Some(together));
+    // the first message still counts when the case it opened is another's, and an unknown one asks nothing
+    assert_eq!(asked(&id, "CS-3").await.as_deref(), Some("Hi"));
+    assert_eq!(asked(&uuid::Uuid::nil().to_string(), "CS-1").await, None);
+}
+
 #[tokio::test]
 async fn assistant_w_call_without_confirm_ref_is_confirmation_required() {
     let ax = setup("t7a-confirm", true).await;

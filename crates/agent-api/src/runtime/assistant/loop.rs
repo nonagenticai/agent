@@ -3,8 +3,8 @@
 //!
 //! - The model is the job's `qualify` binding (§0 R8): crate::providers::llm::resolve(.., Use::Qualify, ..),
 //!   OpenAI-compatible only, called through the destination policy / netguard.
-//! - The customer's words are read from the inbound message the request was qualified from
-//!   (`conversation_message`, its id is `QualifiedRequest.message_id`) each round and never stored in Redis; the
+//! - The customer's words are read from the message the request was qualified from (`conversation_message`, its id is
+//!   `QualifiedRequest.message_id`) and those answered together with it, each round, and never stored in Redis; the
 //!   case hash keeps only the model's own messages and the tool results.
 //! - No text reaches a log line: codes and statuses only.
 use std::time::{Duration, Instant};
@@ -414,7 +414,10 @@ pub fn tool_messages(pending: &[Pending], results: &Map<String, Value>) -> Vec<V
         .collect()
 }
 
-/// The text of the inbound customer message the request was qualified from (`None` when it names none).
+/// The customer's words the request was qualified from: every message of the turn ([`recent::asked`]; `None` when it
+/// names none).
+///
+/// [`recent::asked`]: crate::conversations::recent::asked
 pub async fn customer_text(
     c: &mut PgConnection,
     req: &QualifiedRequest,
@@ -426,14 +429,7 @@ pub async fn customer_text(
     else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar::<_, String>(
-        "SELECT text FROM conversation_message \
-          WHERE message_id = $1 AND conversation_id = $2 AND role IN ('customer', 'caller')",
-    )
-    .bind(id)
-    .bind(req.conversation_id.clone())
-    .fetch_optional(c)
-    .await?)
+    crate::conversations::recent::asked(c, &req.conversation_id, id, &req.case_id).await
 }
 
 #[cfg(test)]

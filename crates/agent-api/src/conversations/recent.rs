@@ -55,6 +55,31 @@ pub async fn before(
     Ok(block(&rows))
 }
 
+/// What the customer asked in the turn that opened case `case_id`: message `message_id` and the messages that were
+/// answered together with it (the drain links every message of a turn to its case), one per line. A visitor who sends
+/// "hi" and then the question in one go is asking the question, not "hi". `None` when the message is not theirs.
+pub async fn asked(
+    conn: &mut PgConnection,
+    conversation_id: &str,
+    message_id: Uuid,
+    case_id: &str,
+) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT string_agg(m.text, E'\\n' ORDER BY m.at_ms, m.message_id) \
+           FROM conversation_message cur \
+           JOIN conversation_message m ON m.job_id = cur.job_id AND m.conversation_id = cur.conversation_id \
+          WHERE cur.message_id = $1 AND cur.conversation_id = $2 AND cur.role IN ('customer', 'caller') \
+            AND m.role IN ('customer', 'caller') \
+            AND (m.message_id = cur.message_id \
+                 OR (m.case_id = $3 AND (m.at_ms, m.message_id) > (cur.at_ms, cur.message_id)))",
+    )
+    .bind(message_id)
+    .bind(conversation_id)
+    .bind(case_id)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// `rows` (`(role, text)`, newest first) as the prompt's `earlier` object.
 fn block(rows: &[(String, String)]) -> Option<Value> {
     if rows.is_empty() {
