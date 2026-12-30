@@ -6,8 +6,9 @@
 //!
 //! A customer's message is given again only when a request gate let it through ([`admit`]): one it blocked or handed
 //! over, one written while a person had the conversation and the answer to a parked question (it may be a secret) are
-//! not. And only lines of a RESOLVED case (or of the case being answered) that never had a handover, whatever became
-//! of it: what a customer discussed with staff stays with staff after Resolve, `/close` and a hand-back.
+//! not. And only lines of a case that is RESOLVED or waits for the customer's word (`confirmation_required`: a "yes"
+//! means nothing without the question), or of the case being answered, that never had a handover, whatever became of
+//! it: what a customer discussed with staff stays with staff after Resolve, `/close` and a hand-back.
 //! Text is customer data: never logged.
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -59,7 +60,7 @@ pub async fn before(
             AND ((m.role = 'customer' AND m.admitted) OR (m.role = 'agent' AND m.author = 'agent')) \
             AND (m.at_ms, m.message_id) < (cur.at_ms, cur.message_id) \
             AND m.at_ms >= cur.at_ms - $3 \
-            AND (k.status = 'resolved' OR k.case_id = $4) AND k.escalation_reason IS NULL \
+            AND (k.status IN ('resolved', 'confirmation_required') OR k.case_id = $4) AND k.escalation_reason IS NULL \
             AND NOT EXISTS (SELECT 1 FROM agent_handover_items h \
                              WHERE h.job_id = k.job_id AND h.case_id = k.case_id) \
             AND btrim(m.text) <> '' \
