@@ -1,6 +1,7 @@
 //! P4 T8: the hourly provisioning reconciler (crate::provision::reconcile) against the strata fake: drift is recorded
 //! in `provision_state.drift` and cleared when strata matches what agent pushed, nothing is ever written to strata,
-//! nothing is queued, and suspended / archived tenants are skipped. Real Postgres 18 (one container for this binary).
+//! nothing is queued but an estate-gateway registration no push was ever queued for, and suspended / archived tenants
+//! are skipped. Real Postgres 18 (one container for this binary).
 use crate::common;
 
 use agent_api::providers::kinds::Slot;
@@ -251,7 +252,7 @@ async fn preexisting_drift_for_skipped_destination_is_cleared() {
 }
 
 #[tokio::test]
-async fn platform_internal_slot_destination_is_not_reported_as_drift() {
+async fn router_format_chat_at_the_gateway_is_not_reported_as_drift() {
     let t = Uuid::new_v4();
     let (e, fake) = world(&[t]).await;
     lock(&fake.rag).tenant_providers.insert(
@@ -329,4 +330,83 @@ async fn resolved_private_destination_reconcile_expects_default() {
     assert_eq!((r.tenants, r.drift_found, r.failed), (1, 0, 0), "{r:?}");
     assert_eq!(drift(&e, t, "strata_rag").await, None);
     assert_eq!(writes(&fake), Vec::<String>::new());
+}
+
+/// The queued `connections_put` payloads of `tenant`.
+async fn queued(e: &TestEnv, tenant: Uuid) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND op = 'connections_put' ORDER BY created_at, id",
+    )
+    .bind(tenant)
+    .fetch_all(&e.owner)
+    .await
+    .unwrap()
+}
+
+/// A registration at the estate gateway saved while slot sync skipped that host has no outbox row. The reconciler
+/// queues it once, with its own token, and leaves every registration that is still skipped alone.
+#[tokio::test]
+async fn unsent_gateway_registration_is_queued_once() {
+    let (t, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let fake = strata_fake::start().await;
+    let e = common::env_with(|v| {
+        fake.env(&[t, other], v);
+        common::services::with_keys(v);
+    })
+    .await;
+    for tenant in [t, other] {
+        insert_tenant(&e.owner, tenant, &format!("Gateway {tenant}")).await;
+    }
+    let url = "https://api.nonagentic.ai/embedding/v1";
+    let id = common::services::put(
+        &e,
+        t,
+        "embedding",
+        None,
+        "openai_embeddings",
+        url,
+        "bge-m3",
+        "gateway-secret",
+    )
+    .await;
+    for (service, format, skipped) in [
+        (
+            "embedding",
+            "openai_embeddings",
+            "https://api.nonagentic.ai:8443/embedding/v1",
+        ),
+        ("reranker", "cohere_rerank", "https://rerank.internal/v1"),
+        (
+            "llm_medium",
+            "inference_router",
+            "https://api.nonagentic.ai/inference-router",
+        ),
+    ] {
+        common::services::put(&e, other, service, None, format, skipped, "m", "secret").await;
+    }
+
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.queued, r.failed), (1, 0), "{r:?}");
+    let first = queued(&e, t).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let slots = first[0]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 1, "{first:?}");
+    assert_eq!(slots[0]["slot"], "embed");
+    assert_eq!(slots[0]["configured"], true);
+    assert_eq!(slots[0]["base_url"], url);
+    assert_eq!(slots[0]["model"], "bge-m3");
+    assert_eq!(slots[0]["key_ref"], json!(id));
+    assert_eq!(queued(&e, other).await, Vec::<Value>::new());
+    assert_eq!(writes(&fake), Vec::<String>::new());
+
+    // A second pass queues nothing more, also once the push has failed for good.
+    sqlx::query("UPDATE provision_outbox SET status = 'dead' WHERE tenant_id = $1")
+        .bind(t)
+        .execute(&e.owner)
+        .await
+        .unwrap();
+    let r = run_once(&e.state).await.unwrap();
+    assert_eq!((r.queued, r.failed), (0, 0), "{r:?}");
+    assert_eq!(queued(&e, t).await, first);
 }

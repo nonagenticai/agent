@@ -4,6 +4,8 @@
 //! with the tenant's `tenant_service_endpoint` registration, setting `provision_state.drift` to the slots that moved
 //! outside this app, or NULL when every slot matches. It NEVER writes to strata: a drift is shown (Integrations panel,
 //! slot views) and adopted or overwritten only by a person (06 §4.6, "never overwritten").
+//! - The one thing it queues is a push agent still owes: an estate-gateway registration saved while slot sync skipped
+//!   that host ([`services::queue_unsent_gateway_rows`]). The outbox drainer sends it like any saved registration.
 //!
 //! - A slot version here is the B3 fingerprint ([`slots::remote_fpr`]): `ours` = the fingerprint expected from
 //!   `tenant_service_endpoint`, `remote` = what strata reports now; `local_version` = 1, `remote_version` = 2
@@ -49,6 +51,8 @@ pub struct ReconcileReport {
     pub drift_found: usize,
     /// Targets whose drift was cleared by this pass.
     pub drift_cleared: usize,
+    /// Estate-gateway registrations queued because no push of them was ever queued.
+    pub queued: usize,
     /// Targets skipped because strata did not answer (drift left as it was).
     pub unreachable: usize,
     /// Tenants whose local write failed (logged; retried next hour).
@@ -169,21 +173,28 @@ async fn reconcile_tenant(
     }
     let mut found = 0;
     let mut cleared = 0;
-    if !views.is_empty() {
-        // Read the registrations and resolve slot hosts (DNS) BEFORE the write transaction begins.
-        let rows = {
-            let mut rtx = begin_scoped(&st.db, tenant).await?;
-            let r = services::rows(&mut rtx, tenant).await?;
-            rtx.commit().await?;
-            r
-        };
-        let mut blocks: HashMap<String, Option<&'static str>> = HashMap::new();
-        for row in &rows {
-            if Slot::for_service(&row.service).is_some() {
-                let reason = services::row_slot_sync_block_reason(row).await;
-                blocks.insert(row.service.clone(), reason);
-            }
+    // Read the registrations and resolve slot hosts (DNS) BEFORE a write transaction begins.
+    let rows = {
+        let mut rtx = begin_scoped(&st.db, tenant).await?;
+        let r = services::rows(&mut rtx, tenant).await?;
+        rtx.commit().await?;
+        r
+    };
+    let blocks = services::slot_blocks_for_rows(&rows).await;
+    // Of its own, so a queue that fails never loses the drift of this pass (nor the reverse).
+    let mut qtx = begin_scoped(&st.db, tenant).await?;
+    match services::queue_unsent_gateway_rows(&mut qtx, tenant, &rows, &blocks).await {
+        Ok(n) => {
+            qtx.commit().await?;
+            report.queued += n;
         }
+        Err(e) => {
+            qtx.rollback().await?;
+            report.failed += 1;
+            tracing::warn!(%tenant, error = %e, "slot_sync_gateway_queue_failed");
+        }
+    }
+    if !views.is_empty() {
         let mut tx = begin_scoped(&st.db, tenant).await?;
         for (service, view) in &views {
             match reconcile_target(&mut tx, tenant, *service, view, &rows, &blocks).await? {

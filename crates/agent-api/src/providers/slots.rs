@@ -407,7 +407,7 @@ pub fn observed_of(cap: Option<&Value>) -> Value {
 }
 
 /// The value `cap` strata reports for the canonical registration of `slot` (what the reconciler compares against).
-/// A registration whose slot sync is blocked (platform-internal/non-public destination, or a chat format strata's
+/// A registration whose slot sync is blocked (internal/non-public destination, or a chat format strata's
 /// OpenAI chat dialect cannot speak) is never pushed to strata, so its expected value is the deployment default and
 /// the reconciler reports no drift against it. `blocked` is the slot-sync block reason precomputed OUTSIDE any DB
 /// connection/transaction (`crate::services::load_slot_blocks` / `slot_blocks_for_rows`).
