@@ -66,6 +66,11 @@ impl SiteName {
             None => self.host.clone(),
         }
     }
+
+    /// The brand alone, else the host.
+    pub fn short(&self) -> &str {
+        self.brand.as_deref().unwrap_or(&self.host)
+    }
 }
 
 /// The phrases that name the site itself, in the languages the public sites publish (English, Dutch, German,
@@ -359,6 +364,253 @@ pub const QUESTION_TRIGGERS: &[&str] = &[
     "你们是谁",
 ];
 
+/// One language's generic price questions: the wording that finds the site's own pricing answer (`{brand}` is
+/// [`SiteName::short`], `{tail}` the general qualifier asked with it), the question forms, and the qualifiers.
+struct PriceForms {
+    rewrite: &'static str,
+    forms: &'static [&'static str],
+    /// What may follow a form ("per user", "for a small team"); `#` is any number.
+    tails: &'static [&'static str],
+}
+
+/// A form matches when it is the whole question, alone or with one of its tails ([`price_question`]), whatever
+/// greeting or filler surrounds it. English questions with anything else around the form are handled by
+/// [`PRICE_FORMS`]. "How much is it?" and "wat kost dit?" are left out: they point at an earlier topic, and the
+/// search does not know the conversation. "Was kostet das?", "combien ça coûte ?", "ile to kosztuje?" and "сколько
+/// это стоит?" can too, but they are the ordinary way to ask for a price. Measured on two public sites (issue #313,
+/// 2026-12-30): the bare rewrites score 0.58 or higher, the rewrites with a tail 0.40 or higher, and the asked texts
+/// 0.15 or lower ("how does pricing work" up to 0.80). Polish and Russian have no tails: their rewrites with one stay
+/// below the floor on one of the two sites.
+const PRICE_QUESTIONS: &[PriceForms] = &[
+    PriceForms {
+        rewrite: "how does the pricing of {brand} work{tail}?",
+        forms: &[
+            "how much does it cost",
+            "what does it cost",
+            "what is the price",
+            "what are the prices",
+            "what is the cost",
+            "how does pricing work",
+            "how does the pricing work",
+        ],
+        tails: &[
+            "for a team",
+            "for a small team",
+            "for my team",
+            "for a company",
+            "for our company",
+            "for a business",
+            "for # people",
+            "for # users",
+            "per user",
+            "per person",
+            "per seat",
+            "per month",
+            "per year",
+            "per user per month",
+            "a month",
+        ],
+    },
+    PriceForms {
+        rewrite: "Hoe werkt de prijsstelling van {brand}{tail}?",
+        forms: &[
+            "wat kost het",
+            "hoeveel kost het",
+            "wat is de prijs",
+            "wat zijn de prijzen",
+            "wat zijn de kosten",
+        ],
+        tails: &["voor een klein team", "per gebruiker"],
+    },
+    PriceForms {
+        rewrite: "Wie funktioniert die Preisgestaltung von {brand}{tail}?",
+        forms: &[
+            "was kostet das",
+            "was kostet es",
+            "wie viel kostet das",
+            "wie viel kostet es",
+            "wieviel kostet das",
+            "was ist der preis",
+            "was sind die preise",
+            "wie hoch sind die kosten",
+        ],
+        tails: &["für ein kleines team", "pro benutzer", "pro monat"],
+    },
+    PriceForms {
+        rewrite: "Comment fonctionne la tarification de {brand}{tail} ?",
+        forms: &[
+            "combien ça coûte",
+            "combien ca coute",
+            "combien cela coûte",
+            "combien est-ce que ça coûte",
+            "ça coûte combien",
+            "quel est le prix",
+            "quels sont les prix",
+            "quels sont les tarifs",
+        ],
+        tails: &["pour une petite équipe", "par utilisateur"],
+    },
+    PriceForms {
+        rewrite: "¿Cómo funcionan los precios de {brand}{tail}?",
+        forms: &[
+            "cuánto cuesta",
+            "cuanto cuesta",
+            "cuál es el precio",
+            "cuáles son los precios",
+        ],
+        tails: &["para un equipo pequeño", "por usuario", "al mes"],
+    },
+    PriceForms {
+        rewrite: "Jak działa cennik {brand}{tail}?",
+        forms: &[
+            "ile to kosztuje",
+            "ile kosztuje",
+            "jaka jest cena",
+            "jakie są ceny",
+        ],
+        tails: &[],
+    },
+    PriceForms {
+        rewrite: "Какие цены у {brand}{tail}?",
+        forms: &[
+            "сколько это стоит",
+            "сколько стоит",
+            "какая цена",
+            "какие цены",
+        ],
+        tails: &[],
+    },
+    PriceForms {
+        rewrite: "كيف يعمل تسعير {brand}{tail}؟",
+        forms: &["كم يكلف", "كم السعر", "ما هو السعر", "ما هي الأسعار"],
+        tails: &["لفريق صغير", "لكل مستخدم", "شهريا", "شهرياً", "شهريًا"],
+    },
+    PriceForms {
+        rewrite: "איך עובד התמחור של {brand}{tail}?",
+        forms: &["כמה זה עולה", "מה המחיר", "מה המחירים"],
+        tails: &["לצוות קטן", "למשתמש", "לחודש"],
+    },
+    PriceForms {
+        rewrite: "{brand} 的定价是怎样的{tail}？",
+        forms: &["多少钱", "要多少钱", "价格是多少"],
+        tails: &[],
+    },
+];
+
+/// Whole questions about reaching the site that name nobody (`{site}` / `{brand}` as above). Measured 2026-12-30:
+/// "How can I get in touch?" scores 0.12 or lower on three public sites, naming the site 0.97 and 0.98 on the two
+/// that publish contact details; "How do I request early access?" 0.245 on the site that offers it, 0.832 naming it.
+const SITE_REQUESTS: &[(&str, &str)] = &[
+    ("how can i get in touch", "how can i contact {site}?"),
+    ("how do i get in touch", "how do i contact {site}?"),
+    (
+        "how can i request early access",
+        "how can i request early access to {brand}?",
+    ),
+    (
+        "how do i request early access",
+        "how do i request early access to {brand}?",
+    ),
+];
+
+/// The English price forms replaced inside a longer question ("Hi all, how much does it cost for a large team?"). Only
+/// a job whose identity names a site gets a rewrite, so "it" is what that site sells.
+const PRICE_FORMS: &[(&str, &str)] = &[
+    (
+        "how much does it cost",
+        "how does the pricing of {brand} work",
+    ),
+    ("what does it cost", "how does the pricing of {brand} work"),
+    (
+        "what is the price?",
+        "how does the pricing of {brand} work?",
+    ),
+    (
+        "what are the prices?",
+        "how does the pricing of {brand} work?",
+    ),
+    ("what is the cost?", "how does the pricing of {brand} work?"),
+];
+
+/// Greetings and filler around a whole question ("Hi there, how much does it cost, please?"); a phrase comes before
+/// the shorter one it starts with.
+const FILLERS: &[&str] = &[
+    // English
+    "hello there",
+    "hello",
+    "hi there",
+    "hi",
+    "hey there",
+    "hey",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "please",
+    "thank you",
+    "thanks",
+    "okay",
+    "ok",
+    "so",
+    "and",
+    // Dutch
+    "hallo",
+    "hoi",
+    "goedendag",
+    "goedemorgen",
+    "goedemiddag",
+    "goedenavond",
+    "alstublieft",
+    "alsjeblieft",
+    "bedankt",
+    "dus",
+    // German
+    "guten tag",
+    "guten morgen",
+    "guten abend",
+    "bitte",
+    "danke",
+    "und",
+    "also",
+    // French
+    "bonjour",
+    "bonsoir",
+    "s'il vous plaît",
+    "s'il te plaît",
+    "merci",
+    "et",
+    // Spanish
+    "hola",
+    "buenos días",
+    "buenas tardes",
+    "por favor",
+    "gracias",
+    "y",
+    // Polish
+    "dzień dobry",
+    "cześć",
+    "proszę",
+    "dziękuję",
+    // Russian
+    "здравствуйте",
+    "добрый день",
+    "привет",
+    "пожалуйста",
+    "спасибо",
+    // Arabic
+    "مرحبا",
+    "من فضلك",
+    "شكرا",
+    // Hebrew
+    "שלום",
+    "בבקשה",
+    "תודה",
+    // Chinese
+    "你好",
+    "您好",
+    "请问",
+    "谢谢",
+];
+
 /// Question forms whose subject is the site ("who are you?", "Wer seid ihr?", "¿Qué hacen?", "Czym się
 /// zajmujecie?") where replacing only a pronoun would not read as a question about the site: the whole form is
 /// replaced by a third-person form naming the site (`{site}` is [`SiteName::phrase`]).
@@ -436,12 +688,6 @@ pub const QUESTION_FORMS: &[(&str, &str)] = &[
     ("你们做什么", "{site} 做什么"),
     ("你们是谁", "{site} 是谁"),
     // English generic forms that ask about the site/product as "it" or "them"
-    ("how much does it cost", "how much does {site} cost"),
-    ("how much is it?", "how much is {site}?"),
-    ("what does it cost", "what does {site} cost"),
-    ("what is the price?", "what is the price of {site}?"),
-    ("what are the prices?", "what are the prices of {site}?"),
-    ("what is the cost?", "what is the cost of {site}?"),
     ("what does it do", "what does {site} do"),
     ("what can it do", "what can {site} do"),
     ("what does it offer", "what does {site} offer"),
@@ -652,29 +898,106 @@ fn longest_first(mut items: Vec<&str>) -> Vec<&str> {
     items
 }
 
+/// `text` as a whole question, for an exact comparison: lowercase, single spaces, without the punctuation, greetings
+/// and filler around it.
+fn whole_question(text: &str) -> String {
+    let edges = |c: char| !c.is_alphanumeric();
+    let folded = fold(text).replace('’', "'");
+    let words = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut asked = words.trim_matches(edges);
+    while let Some(rest) = FILLERS.iter().find_map(|f| {
+        asked
+            .strip_prefix(f)
+            .filter(|rest| rest.starts_with(separates))
+            .or_else(|| {
+                asked
+                    .strip_suffix(f)
+                    .filter(|rest| rest.ends_with(separates))
+            })
+    }) {
+        asked = rest.trim_matches(edges);
+    }
+    asked.to_owned()
+}
+
+/// Is `tail` the qualifier `pattern`, where `#` stands for any number?
+fn is_tail(tail: &str, pattern: &str) -> bool {
+    let number = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_digit())
+            && w.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-'))
+    };
+    let (mut asked, mut wanted) = (tail.split(' '), pattern.split(' '));
+    loop {
+        match (asked.next(), wanted.next()) {
+            (None, None) => return true,
+            (Some(a), Some(w)) if a == w || (w == "#" && number(a)) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The rewrite of a whole price question ([`PRICE_QUESTIONS`]), or `None` when `text` asks anything more than that.
+fn price_question(text: &str, site: &SiteName) -> Option<String> {
+    let asked = whole_question(text);
+    PRICE_QUESTIONS.iter().find_map(|p| {
+        let tail = p.forms.iter().find_map(|form| {
+            let rest = asked.strip_prefix(form)?;
+            let known = |tail: &str| p.tails.iter().any(|t| is_tail(tail, t));
+            (rest.is_empty() || rest.strip_prefix(' ').is_some_and(known)).then_some(rest)
+        })?;
+        Some(
+            p.rewrite
+                .replace("{brand}", site.short())
+                .replace("{tail}", tail),
+        )
+    })
+}
+
+/// The rewrite of a whole question about reaching the site ([`SITE_REQUESTS`]).
+fn site_request(text: &str, site: &SiteName) -> Option<String> {
+    let asked = whole_question(text);
+    SITE_REQUESTS
+        .iter()
+        .find(|(form, _)| *form == asked)
+        .map(|(_, with)| {
+            with.replace("{site}", &site.phrase())
+                .replace("{brand}", site.short())
+        })
+}
+
 /// The expanded query for a site-deictic question, or `None` when `text` does not refer to the site itself.
 /// A question form ("wer seid ihr", ...) is replaced by a third-person form naming the site; a site phrase
 /// ("this site", "deze site", "cette page", ...) is replaced whole; the pronouns ("you", "jullie", "ihr",
-/// "vous", ...) are replaced on word boundaries. The caller retries the search with it only when the asked text
+/// "vous", ...) are replaced on word boundaries. A whole price question ([`price_question`]) and
+/// a question about reaching the site ([`site_request`]) are replaced whole; an English price form inside a longer
+/// question is replaced in place ([`PRICE_FORMS`]). The caller retries the search with it only when the asked text
 /// found nothing grounded.
 pub fn expansion(text: &str, site: &SiteName) -> Option<String> {
+    if let Some(q) = price_question(text, site).or_else(|| site_request(text, site)) {
+        return Some(q);
+    }
     let lower = fold(text);
     let has = |p: &str| {
         let f = fold(p);
         !f.is_empty() && lower.contains(f.as_str())
     };
+    let mut forms: Vec<&(&str, &str)> = QUESTION_FORMS.iter().collect();
+    forms.extend(PRICE_FORMS);
     let triggered = SITE_PHRASES.iter().any(|p| has(p))
         || QUESTION_TRIGGERS.iter().any(|p| has(p))
-        || QUESTION_FORMS.iter().any(|(p, _)| has(p));
+        || forms.iter().any(|(p, _)| has(p));
     if !triggered {
         return None;
     }
     let name = site.phrase();
     let mut out = text.to_string();
-    let mut forms: Vec<&(&str, &str)> = QUESTION_FORMS.iter().collect();
     forms.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     for form in forms {
-        let with = form.1.replace("{site}", &name);
+        let with = form
+            .1
+            .replace("{site}", &name)
+            .replace("{brand}", site.short());
         out = replace_word_ci(&out, form.0, &with);
     }
     for p in longest_first(SITE_PHRASES.to_vec()) {
@@ -930,10 +1253,6 @@ mod tests {
         };
         let name = site.phrase();
         for (asked, want) in [
-            ("How much does it cost?", "how much does {n} cost?"),
-            ("What does it cost?", "what does {n} cost?"),
-            ("How much is it?", "how much is {n}?"),
-            ("What is the price?", "what is the price of {n}?"),
             ("What does it do?", "what does {n} do?"),
             ("What can it do?", "what can {n} do?"),
             ("What does it offer?", "what does {n} offer?"),
@@ -962,6 +1281,250 @@ mod tests {
                 "{asked}"
             );
         }
+    }
+
+    #[test]
+    fn a_generic_price_question_asks_how_the_pricing_works() {
+        let acme = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        for asked in [
+            "How much does it cost?",
+            "What does it cost?",
+            "What is the price?",
+            "What are the prices?",
+            "What is the cost?",
+            "How does pricing work?",
+        ] {
+            assert_eq!(
+                expansion(asked, &acme).as_deref(),
+                Some("how does the pricing of Acme work?"),
+                "{asked}"
+            );
+        }
+        // a site with no brand is named by its host
+        let host_only = SiteName {
+            host: "example.test".into(),
+            brand: None,
+        };
+        assert_eq!(
+            expansion("How much does it cost?", &host_only).as_deref(),
+            Some("how does the pricing of example.test work?")
+        );
+    }
+
+    #[test]
+    fn a_generic_price_question_is_rewritten_in_its_own_language() {
+        let site = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        for (asked, want) in [
+            ("Wat kost het?", "Hoe werkt de prijsstelling van Acme?"),
+            (
+                "Was kostet das?",
+                "Wie funktioniert die Preisgestaltung von Acme?",
+            ),
+            (
+                "Combien ça coûte ?",
+                "Comment fonctionne la tarification de Acme ?",
+            ),
+            ("¿Cuánto cuesta?", "¿Cómo funcionan los precios de Acme?"),
+            ("Ile to kosztuje?", "Jak działa cennik Acme?"),
+            ("Сколько это стоит?", "Какие цены у Acme?"),
+            ("كم يكلف؟", "كيف يعمل تسعير Acme؟"),
+            ("כמה זה עולה?", "איך עובד התמחור של Acme?"),
+            ("多少钱？", "Acme 的定价是怎样的？"),
+            // case, spacing, a missing question mark, greetings and filler do not change the question
+            (
+                "Hoi, wat kost het alstublieft?",
+                "Hoe werkt de prijsstelling van Acme?",
+            ),
+            (
+                "Bonjour, combien ça coûte, s’il vous plaît ?",
+                "Comment fonctionne la tarification de Acme ?",
+            ),
+            (
+                "Hola, ¿cuánto cuesta, por favor?",
+                "¿Cómo funcionan los precios de Acme?",
+            ),
+            ("请问多少钱？", "Acme 的定价是怎样的？"),
+            ("  WAT  KOST HET", "Hoe werkt de prijsstelling van Acme?"),
+            (
+                "Hi, how much does it cost?",
+                "how does the pricing of Acme work?",
+            ),
+            (
+                "Guten Tag! Was kostet das?",
+                "Wie funktioniert die Preisgestaltung von Acme?",
+            ),
+            ("你好，多少钱？", "Acme 的定价是怎样的？"),
+            // a general qualifier stays in the question
+            (
+                "Wat kost het per gebruiker?",
+                "Hoe werkt de prijsstelling van Acme per gebruiker?",
+            ),
+            (
+                "Was kostet das für ein kleines Team?",
+                "Wie funktioniert die Preisgestaltung von Acme für ein kleines team?",
+            ),
+            (
+                "Combien ça coûte par utilisateur ?",
+                "Comment fonctionne la tarification de Acme par utilisateur ?",
+            ),
+            (
+                "¿Cuánto cuesta al mes?",
+                "¿Cómo funcionan los precios de Acme al mes?",
+            ),
+            ("كم يكلف لكل مستخدم؟", "كيف يعمل تسعير Acme لكل مستخدم؟"),
+            ("كم يكلف شهرياً؟", "كيف يعمل تسعير Acme شهرياً؟"),
+            ("כמה זה עולה לחודש?", "איך עובד התמחור של Acme לחודש?"),
+        ] {
+            assert_eq!(expansion(asked, &site).as_deref(), Some(want), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_reaching_the_site_names_the_site() {
+        let site = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        for (asked, want) in [
+            (
+                "How can I get in touch?",
+                "how can i contact Acme (example.test)?",
+            ),
+            (
+                "How do I request early access?",
+                "how do i request early access to Acme?",
+            ),
+        ] {
+            assert_eq!(expansion(asked, &site).as_deref(), Some(want), "{asked}");
+        }
+        for asked in [
+            "How can I get in touch with the driver of my parcel?",
+            "How do I request early access to my salary?",
+            "How does the diagnostic work?",
+        ] {
+            assert_eq!(expansion(asked, &site), None, "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_price_question_with_a_general_qualifier_is_rewritten_with_it() {
+        let site = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        for tail in [
+            "for a small team",
+            "for a company",
+            "for our company",
+            "per user",
+            "per month",
+            "per user per month",
+            "for 50 people",
+        ] {
+            assert_eq!(
+                expansion(&format!("How much does it cost {tail}?"), &site),
+                Some(format!("how does the pricing of Acme work {tail}?")),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_that_is_not_a_known_price_form_is_not_rewritten() {
+        let site = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        for asked in [
+            "How much is it?",
+            "And how much is it, please?",
+            "Wat kost dit?",
+            "What does my ticket cost?",
+            "How much does my ticket cost?",
+            "Wat kost mijn ticket?",
+            "Wat kost het ticket?",
+            "Was kostet mein Ticket?",
+            "Was kostet das Ticket?",
+            "Was kostet das für mein Ticket?",
+            "Combien coûte mon billet ?",
+            "Combien ça coûte de changer mon billet ?",
+            "¿Cuánto cuesta mi billete?",
+            "Ile kosztuje mój bilet?",
+            "Сколько стоит мой билет?",
+            "كم يكلف تذكرتي؟",
+            "כמה עולה הכרטיס שלי?",
+            "我的票多少钱？",
+        ] {
+            assert_eq!(expansion(asked, &site), None, "{asked}");
+        }
+    }
+
+    /// Everything the previous English forms rewrote is still rewritten, except "how much is it?", which points at an
+    /// earlier topic.
+    #[test]
+    fn a_price_question_rewritten_before_is_still_rewritten() {
+        let site = SiteName {
+            host: "example.test".into(),
+            brand: Some("Acme".into()),
+        };
+        let before = [
+            "how much does it cost",
+            "what does it cost",
+            "what is the price?",
+            "what are the prices?",
+            "what is the cost?",
+        ];
+        let around = [
+            ("", ""),
+            ("Hi there, ", ""),
+            ("Good morning, ", ""),
+            ("So ", ""),
+            ("Hello! I like this. ", ""),
+            ("We are a bakery with two shops, ", ""),
+            ("", " Thanks!"),
+        ];
+        for form in before {
+            for (open, close) in around {
+                let asked = format!("{open}{form}{close}");
+                let got = expansion(&asked, &site).unwrap_or_default();
+                assert!(got.contains("the pricing of Acme work"), "{asked} -> {got}");
+            }
+        }
+        for form in ["How much does it cost", "What does it cost"] {
+            for tail in [
+                ", please?",
+                " for a large team?",
+                " for a startup?",
+                " for a team of 10?",
+                " for 1,000 users?",
+                " for my school?",
+                " per month per user?",
+                " monthly?",
+                " to get started?",
+                " if we are with three people?",
+                " per ticket?",
+                " to sell tickets?",
+                " in order to get started?",
+                ", can I pay by invoice?",
+                ", is there a refund?",
+                " per booking?",
+            ] {
+                let asked = format!("{form}{tail}");
+                let got = expansion(&asked, &site).unwrap_or_default();
+                assert!(got.contains("the pricing of Acme work"), "{asked} -> {got}");
+            }
+        }
+        // what surrounds the form stays in the question
+        assert_eq!(
+            expansion("How much does it cost for 1,000 users?", &site).as_deref(),
+            Some("how does the pricing of Acme work for 1,000 users?")
+        );
     }
 
     #[test]

@@ -891,3 +891,31 @@ async fn a_question_with_no_site_reference_is_not_retried() {
     assert_eq!(used, "How do I reset my password?");
     assert_eq!(w.queries().len(), 1);
 }
+
+#[tokio::test]
+async fn an_answer_to_the_asked_price_wording_is_kept_over_a_better_scoring_rewrite() {
+    let w = world().await;
+    w.tenant_leaf("faq").await;
+    w.kind("faq.x", Some("faq"), &[]).await;
+    // the tenant's own FAQ has this exact question
+    lock(&w.fake.rag).hits = vec![hit_at(0.80)];
+    lock(&w.fake.rag).hits_by_query = vec![(
+        "how does the pricing of Acme work?".to_string(),
+        vec![hit_at(0.95)],
+    )];
+    let design = site_design(&w);
+    let (_answer, used) = agent_api::knowledge::query::search_for_question(
+        &w.e.state,
+        w.tenant,
+        &w.job,
+        &design,
+        STAGE,
+        "faq.x",
+        "How much does it cost?",
+        Some(3),
+    )
+    .await
+    .expect("search");
+    assert_eq!(used, "How much does it cost?");
+    assert_eq!(w.queries().len(), 1);
+}
