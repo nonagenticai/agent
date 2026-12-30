@@ -211,7 +211,7 @@ export interface EvalRunOptions {
 
 /**
  * What one search stage runs on for this tenant: the provider + model bound to its slot. Every tenant uses its own
- * registration on Services; a slot with no registration reads the platform model strata serves. Read here, changed
+ * registration on Services: signups bring their own models and are promised no platform model. Read here, changed
  * on Services, where a change is saved to the draft of every job and goes live per job on publish (D69).
  */
 export interface ModelBinding {
@@ -225,7 +225,7 @@ export interface ModelBinding {
 	region: string | null;
 	/** The slot version the binding was read from. */
 	version: number;
-	/** true = the platform's model strata serves this tenant (no provider of its own registered). */
+	/** true = no provider of its own registered, and strata still answers with a deployment default. */
 	platform: boolean;
 }
 

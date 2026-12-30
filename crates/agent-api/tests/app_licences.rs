@@ -3,8 +3,8 @@
 //! rejects an echo for another tenant / app / bundle, and fails closed unconfigured; provisioning ensures the bundle,
 //! mints, smokes as the tenant and records STATUS only (no token column); nothing is ever revoked.
 //! Real Postgres 18 plus in-process fakes: licences admin (fakes::upstream: ensure), the Keycloak token + bundle-token
-//! minter (common::minter) and the strata smoke targets (here), which accept exactly one token. Inference-router has
-//! no platform provider URL since BYO services, so provisioning skips it as NotConfigured.
+//! minter (common::minter) and the strata smoke targets (here), which accept exactly one token. Inference-router is
+//! never provisioned: signups are BYO only (owner ruling 2026-12-30).
 use crate::common;
 
 use std::collections::HashMap;
@@ -351,11 +351,7 @@ async fn provisioning_ensures_the_bundle_mints_smokes_and_records_status_only() 
         .expect("provisioned");
     assert_eq!(
         done.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-        [
-            Provisioned::NotConfigured,
-            Provisioned::Stored,
-            Provisioned::Stored
-        ],
+        [Provisioned::Stored, Provisioned::Stored],
         "{done:?}"
     );
     // the bundle was ensured once, by the licences-admin client, before any mint
@@ -469,11 +465,7 @@ async fn a_rerun_mints_and_ensures_nothing_more() {
         .unwrap();
     assert_eq!(
         again.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-        [
-            Provisioned::NotConfigured,
-            Provisioned::AlreadyStored,
-            Provisioned::AlreadyStored
-        ],
+        [Provisioned::AlreadyStored, Provisioned::AlreadyStored],
         "{again:?}"
     );
     assert_eq!(f.minter.mint_count(), 2, "no second mint");
@@ -528,7 +520,7 @@ async fn a_bundle_the_tenant_does_not_hold_is_a_visible_retry() {
 }
 
 #[tokio::test]
-async fn a_forbidden_ensure_is_terminal_and_a_refusal_is_a_visible_retry_before_any_mint() {
+async fn a_forbidden_ensure_is_terminal_and_recorded_before_any_mint() {
     let f = fx(true).await;
     lock(&f.up.mock).ensure_status = 403;
     let err = provision_tenant(&f.e.state, f.tenant, &actor())
@@ -540,7 +532,7 @@ async fn a_forbidden_ensure_is_terminal_and_a_refusal_is_a_visible_retry_before_
     assert_eq!(
         rows.len(),
         2,
-        "the refusal is recorded on every pending app (inference-router is skipped as NotConfigured since BYO services): {rows:?}"
+        "the refusal is recorded on every pending app: {rows:?}"
     );
     for (app, licence, _, provisioned, last_error) in &rows {
         assert!(licence.is_none() && !*provisioned, "{app}");
@@ -548,18 +540,6 @@ async fn a_forbidden_ensure_is_terminal_and_a_refusal_is_a_visible_retry_before_
         assert!(text.starts_with("bundle_ensure_forbidden"), "{app}: {text}");
         assert!(text.contains("agent-licenses-admin"), "{app}: {text}");
     }
-    lock(&f.up.mock).ensure_status = 0;
-    lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
-    let err = provision_tenant(&f.e.state, f.tenant, &actor())
-        .await
-        .unwrap()
-        .expect_err("refused");
-    assert_eq!((err.code, err.retry), ("bundle_ensure_refused", true));
-    assert!(
-        err.message.contains("strata-rag") && err.message.contains("no_plan"),
-        "{}",
-        err.message
-    );
     assert_eq!(
         f.minter.mint_count(),
         0,
@@ -705,4 +685,182 @@ async fn a_timed_out_ensure_is_retried_with_a_bounded_state_and_audited() {
     .await
     .unwrap();
     assert_eq!(audited, 2, "first failure and giving up only");
+}
+
+/// Point the tenant's reconcile at the app-licence backfill: it holds its own tenant licence.
+async fn licensed(f: &Fx) {
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-test' WHERE id = $1")
+        .bind(f.tenant)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+}
+
+async fn on_the_work_list(f: &Fx) -> bool {
+    sqlx::query_scalar("SELECT $1 IN (SELECT tenant_id FROM agent_app_licence_work(1000))")
+        .bind(f.tenant)
+        .fetch_one(&f.e.owner)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_signup_gets_no_inference_router_licence_minted_or_recorded() {
+    let f = fx(true).await;
+    provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect("provisioned");
+    let minted: Vec<String> = f
+        .minter
+        .lock()
+        .mints
+        .iter()
+        .map(|(_, app, _, _)| app.clone())
+        .collect();
+    assert_eq!(minted, ["strata-rag", "strata-ingest"]);
+    let rows = status_rows(&f).await;
+    assert!(rows.iter().all(|r| r.0 != "inference-router"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_refused_gpu_app_holds_nothing_back() {
+    let f = fx(true).await;
+    lock(&f.up.mock).ensure_refused = vec![("inference-router".into(), "no_plan".into())];
+    let done = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect("a refusal of an app the signup does not need is not a failure");
+    assert_eq!(
+        done,
+        [
+            (App::StrataRag, Provisioned::Stored),
+            (App::StrataIngest, Provisioned::Stored)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_app_is_settled_as_not_granted_and_the_others_are_provisioned() {
+    use agent_api::signup::provisioning::reconcile;
+
+    let f = fx(true).await;
+    licensed(&f).await;
+    assert!(on_the_work_list(&f).await);
+    lock(&f.up.mock).ensure_refused = vec![("strata-rag".into(), "no_plan".into())];
+    let done = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect("a refusal is an answer, not a failure");
+    assert_eq!(
+        done,
+        [
+            (App::StrataRag, Provisioned::NotGranted),
+            (App::StrataIngest, Provisioned::Stored)
+        ]
+    );
+    assert_eq!(
+        f.minter.mint_count(),
+        1,
+        "nothing minted for the refused app"
+    );
+    let rows = status_rows(&f).await;
+    let rag = rows.iter().find(|r| r.0 == "strata-rag").unwrap();
+    assert!(rag.1.is_none() && !rag.3, "{rows:?}");
+    assert_eq!(rag.4.as_deref(), Some("not_granted: no_plan"));
+    // Settled: the backfill does not come back for it.
+    assert!(!on_the_work_list(&f).await);
+    let r = reconcile(&f.e.state).await.unwrap();
+    assert_eq!((r.app_licences, r.failed), (0, 0), "{r:?}");
+    assert_eq!(lock(&f.up.mock).ensure_calls.len(), 1, "not asked again");
+}
+
+#[tokio::test]
+async fn an_ensure_conflict_without_refusals_an_outage_and_a_lost_race_stay_retryable() {
+    let f = fx(true).await;
+    for (status, error) in [
+        (409, "ensure_in_progress"),
+        (401, "unauthorized"),
+        (503, "down"),
+    ] {
+        {
+            let mut g = lock(&f.up.mock);
+            g.ensure_status = status;
+            g.ensure_error = Some(error.into());
+        }
+        let err = provision_tenant(&f.e.state, f.tenant, &actor())
+            .await
+            .unwrap()
+            .expect_err("not an answer about an app");
+        assert_eq!(
+            (err.code, err.retry),
+            ("bundle_ensure_failed", true),
+            "{status}"
+        );
+        assert!(err.message.contains(error), "{}", err.message);
+    }
+    {
+        let mut g = lock(&f.up.mock);
+        g.ensure_status = 0;
+        g.ensure_error = None;
+        g.ensure_refused = vec![("strata-rag".into(), "lost_race".into())];
+    }
+    let err = provision_tenant(&f.e.state, f.tenant, &actor())
+        .await
+        .unwrap()
+        .expect_err("a lost race is transient");
+    assert_eq!((err.code, err.retry), ("bundle_ensure_failed", true));
+    assert_eq!(f.minter.mint_count(), 0);
+}
+
+#[tokio::test]
+async fn the_backfill_neither_revokes_nor_hands_out_an_inference_router_licence() {
+    use agent_api::signup::provisioning::reconcile;
+
+    let f = fx(true).await;
+    licensed(&f).await;
+    let without = Uuid::now_v7();
+    insert_tenant(&f.e.owner, without, "Initech").await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-test-2' WHERE id = $1")
+        .bind(without)
+        .execute(&f.e.owner)
+        .await
+        .unwrap();
+    for t in [f.tenant, without] {
+        common::app_licences_held(&f.e.owner, t).await;
+    }
+    // `f.tenant` was given an inference-router licence before signups became BYO only.
+    sqlx::query(
+        "INSERT INTO tenant_app_licence (tenant_id, app_key, licence_id, token_id, provisioned_at) \
+         VALUES ($1, 'inference-router', 'lic-ir', 'tok-ir', now())",
+    )
+    .bind(f.tenant)
+    .execute(&f.e.owner)
+    .await
+    .unwrap();
+    f.minter.grant(f.tenant, "inference-router", GOOD);
+
+    reconcile(&f.e.state).await.unwrap();
+
+    assert!(
+        lock(&f.up.mock).ensure_calls.is_empty(),
+        "neither is asked for"
+    );
+    assert!(lock(&f.up.mock).revoked.is_empty(), "nothing is revoked");
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT tenant_id, licence_id FROM tenant_app_licence WHERE app_key = 'inference-router'",
+    )
+    .fetch_all(&f.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(f.tenant, Some("lic-ir".to_string()))]);
+    // The holder's token is still minted on demand; the other tenant has none.
+    assert_eq!(read(&f, App::InferenceRouter).await.unwrap().expose(), GOOD);
+    let mut tx = begin_scoped(&f.e.state.db, without).await.unwrap();
+    assert!(
+        token(&f.e.state, &mut tx, without, App::InferenceRouter)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

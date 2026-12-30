@@ -135,8 +135,9 @@ async fn fx(accept: &str, static_rag: bool) -> Fx {
     let (url, seen) = target(accept).await;
     let tenant = Uuid::now_v7();
     let bm = minter::start();
-    for app in agent_api::tenants::app_licence::ALL {
-        bm.grant(tenant, app.key(), T1);
+    // The estate-router lane belongs to a tenant that HOLDS an inference-router licence (never a signup's).
+    for app in ["inference-router", "strata-rag", "strata-ingest"] {
+        bm.grant(tenant, app, T1);
     }
     let e = common::env_with(|v: &mut HashMap<String, String>| {
         minter::env(&bm, v);

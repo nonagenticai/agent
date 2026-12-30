@@ -59,11 +59,12 @@ received this message.";
 pub const TURN_FAILED: &str = "Sorry, I could not process your last message: the assistant is unavailable right \
 now. Please send it again.";
 
-/// The reply code and text of a TEST-env turn whose `qualify` use cannot be served by the router itself (the model
-/// built no client: e.g. a BYO binding that is not callable): the `message` event carries `code`, the stored line the
-/// text. Prod keeps [`TURN_FAILED`].
+/// The reply code and text of a TEST-env turn that has no model to run on: the tenant registered no provider for a
+/// service the turn needs (503 `unconfigured`), left out its token (422 `token_required`), or its binding is not
+/// callable. Tenants are BYO only; there is no platform model behind it. The `message` event carries `code`, the
+/// stored line the text. Prod keeps [`TURN_FAILED`].
 pub const QUALIFY_UNBOUND_CODE: &str = "qualify_unbound";
-pub const QUALIFY_UNBOUND_TEXT: &str = "This job has no language model connected yet. An administrator can connect one under Integrations \u{2192} Language models.";
+pub const QUALIFY_UNBOUND_TEXT: &str = "This job has no language model connected yet. An administrator can add your own provider (address and token) under Services.";
 
 /// The scoped key `chat:{conv}{suffix}`.
 pub fn chat_key(bus: &Bus, conversation_id: &str, suffix: &str) -> String {

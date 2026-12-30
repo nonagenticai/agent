@@ -59,9 +59,10 @@ use crate::tenants::lifecycle;
 
 /// The steps, in run order (`ord` = index + 1). The first [`GATING`] decide whether the signup is approved.
 ///
-/// `app_licences` (the tenant's own inference-router / strata-rag / strata-ingest licences, crate::tenants::app_licence)
-/// runs LAST on purpose: a slow or unready licences bundle must not hold back the tenant licence and the one invite
-/// email (a step that does not land stops the chain), and the tick finishes it on its own.
+/// `app_licences` (the tenant's own strata-rag / strata-ingest licences, crate::tenants::app_licence; never
+/// inference-router: a signup is BYO only and registers its own model endpoints on Services) runs LAST on purpose: a
+/// slow or unready licences bundle must not hold back the tenant licence and the one invite email (a step that does
+/// not land stops the chain), and the tick finishes it on its own.
 pub const STEPS: [&str; 6] = [
     "keycloak_user",
     "tenant",
@@ -1591,10 +1592,11 @@ pub async fn reconcile(st: &AppState) -> ApiResult<Reconciled> {
     Ok(r)
 }
 
-/// The app-licence BACKFILL (tenants that predate `tenant_app_licence`, and any whose signup step did not land):
-/// at most [`APP_LICENCE_BATCH`] tenants per pass from `agent_app_licence_work`, each with its own persisted backoff
-/// (`licence_work_backoff`, kind `app_licence`, the reconciler's limits), failures audited like the other kinds when
-/// their backoff state changes and counted in the `agent_licence_work_backoff` gauges. Never fails the pass.
+/// The app-licence BACKFILL (tenants that predate `tenant_app_licence`, and any whose signup step did not land). It
+/// covers strata-rag and strata-ingest only: it neither hands out nor revokes an inference-router licence, and an app
+/// licences refused (`refused_at`) is settled. It takes at most [`APP_LICENCE_BATCH`] tenants per pass from
+/// `agent_app_licence_work`, each with its own persisted backoff (`licence_work_backoff`, kind `app_licence`, the
+/// reconciler's limits), failures audited like the other kinds when their backoff state changes and counted in the `agent_licence_work_backoff` gauges. Never fails the pass.
 async fn backfill_app_licences(st: &AppState, actor: &Actor, r: &mut Reconciled) {
     let work: ApiResult<Vec<Uuid>> = async {
         let mut tx = begin_platform(&st.db).await?;

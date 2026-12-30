@@ -17,6 +17,16 @@
 //! refused first, then one cheap authenticated call must succeed) and records the STATUS row (ids only, migration 0216).
 //! The bundle licence is shared, so nothing is ever revoked here; tokens are short-lived.
 //!
+//! BYO ONLY (owner ruling 2026-12-30): a signup gets no access to the platform's GPU services. The tenant registers
+//! its own LLM, embedding, reranker and OCR endpoints on Services, so `inference-router` is NOT provisioned: it is not
+//! in [`ALL`], and neither the signup step nor the backfill asks for it, records it or takes it away. A tenant that
+//! already holds an inference-router licence, or that an operator grants one in licences, keeps using it: the token is
+//! minted on demand ([`App::InferenceRouter`], crate::providers::llm) without looking at `tenant_app_licence`.
+//!
+//! An app licences REFUSES to cover ([`Provisioned::NotGranted`]) is an app this tenant does not have: recorded once
+//! (`refused_at`, migration 0313) and settled, never retried, and it does not hold the other apps back. Outages,
+//! timeouts and authentication failures stay retryable errors.
+//!
 //! ⛔ The token is never logged or stored; [`AppToken`] has no `Display` and no `Serialize`.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -43,6 +53,8 @@ const CACHE_ENTRIES: usize = 1024;
 /// A platform app a tenant holds its own licence for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum App {
+    /// The model gateway. NOT in [`ALL`]: signups are BYO only, so it is never provisioned; the token is minted on
+    /// demand for a tenant that holds a licence for it.
     InferenceRouter,
     StrataRag,
     StrataIngest,
@@ -59,8 +71,8 @@ pub enum App {
     Agent,
 }
 
-/// Every app, in provisioning order (the three the provisioning smoke covers).
-pub const ALL: [App; 3] = [App::InferenceRouter, App::StrataRag, App::StrataIngest];
+/// Every provisioned app, in provisioning order. None of them may be a GPU service (BYO only, see the module doc).
+pub const ALL: [App; 2] = [App::StrataRag, App::StrataIngest];
 
 impl App {
     /// The licences app key, and `tenant_app_licence.app_key`.
@@ -626,6 +638,8 @@ pub enum Provisioned {
     AlreadyStored,
     /// The app's upstream is not configured here (no strata URL): nothing minted, nothing recorded.
     NotConfigured,
+    /// Licences refused to cover the app: the tenant does not have it. Recorded, nothing minted, not retried.
+    NotGranted,
 }
 
 impl Provisioned {
@@ -634,19 +648,17 @@ impl Provisioned {
             Provisioned::Stored => "stored",
             Provisioned::AlreadyStored => "already_stored",
             Provisioned::NotConfigured => "not_configured",
+            Provisioned::NotGranted => "not_granted",
         }
     }
 }
 
 /// The URL the smoke authenticates against, or `None` when the app's upstream is not configured (or its URL is not
-/// a usable http(s) base). The router has a default URL, so it is always configured; strata is configured by
-/// `STRATA_*_URL`.
+/// a usable http(s) base). Strata is configured by `STRATA_*_URL`.
 fn smoke_url(st: &AppState, app: App) -> Option<reqwest::Url> {
     let endpoint =
         |raw: &str, segments: &[&str]| BaseUrl::parse(raw).ok().map(|base| base.endpoint(segments));
     match app {
-        // BYO services removed the platform inference-router provider configuration.
-        App::InferenceRouter => None,
         // strata_rag src/api/mod.rs:39-40 `GET /api/stores` (list the tenant's stores).
         App::StrataRag => st
             .cfg
@@ -662,7 +674,7 @@ fn smoke_url(st: &AppState, app: App) -> Option<reqwest::Url> {
             .as_deref()
             .and_then(|u| endpoint(u, &["api", "ingest", "jobs"])),
         // Never provisioned or smoked (not in ALL).
-        App::Mcp | App::Conveyor | App::Agent => None,
+        App::InferenceRouter | App::Mcp | App::Conveyor | App::Agent => None,
     }
 }
 
@@ -707,31 +719,10 @@ async fn smoke_request(
         }
         _ => (st.http.clone(), url.clone()),
     };
-    let mut req = match app {
-        App::InferenceRouter => client.post(url).json(&serde_json::json!({
-            "model": "default",
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-        })),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
-            client.get(url)
-        }
-    };
-    req = req
+    let req = client
+        .get(url)
         .bearer_auth(bearer)
         .header("x-tenant-id", tenant.to_string());
-    if matches!(app, App::InferenceRouter) {
-        // The router bills this call to the tenant, and needs the caller identity to attribute it:
-        // without X-App-Id / X-Project-Id the smoke is an unattributed service call (measured
-        // 2026-11-26: the BillingProjectAttributionCoverageRegressed rows). The negative control
-        // carries them too; the licence gate refuses it before they are read.
-        for (k, v) in crate::providers::llm::router_identity_headers(
-            tenant,
-            st.cfg.internal_providers.service_actor_id,
-        ) {
-            req = req.header(k, v);
-        }
-    }
     let res = req.send().await.map_err(|e| {
         ProvisionError::retry(
             "app_smoke_unreachable",
@@ -753,13 +744,7 @@ async fn smoke(
 ) -> Result<(), ProvisionError> {
     let bogus = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let control = smoke_request(st, app, url, &bogus, tenant).await?;
-    let refused = match app {
-        App::InferenceRouter => matches!(control, 401 | 403),
-        App::StrataRag | App::StrataIngest | App::Mcp | App::Conveyor | App::Agent => {
-            control == 401
-        }
-    };
-    if !refused {
+    if control != 401 {
         return Err(ProvisionError::retry(
             "app_not_enforcing",
             format!(
@@ -803,6 +788,27 @@ async fn record_failure(st: &AppState, tenant: Uuid, app: App, err: &ProvisionEr
     if let Err(e) = r {
         tracing::warn!(%tenant, app = app.key(), error = %e, "app_licence_status_failed");
     }
+}
+
+/// Record that licences refused `app` for `tenant`: settled (`refused_at`), so the backfill leaves the tenant alone.
+/// A row that is provisioned already is not touched.
+async fn record_refusal(st: &AppState, tenant: Uuid, app: App, reason: &str) -> ApiResult<()> {
+    let text: String = format!("not_granted: {reason}").chars().take(400).collect();
+    let mut tx = begin_scoped(&st.db, tenant).await?;
+    sqlx::query(
+        "INSERT INTO tenant_app_licence (tenant_id, app_key, last_error, refused_at) \
+         SELECT id, $2, $3, now() FROM tenants WHERE id = $1 AND status = 'active' \
+         ON CONFLICT (tenant_id, app_key) DO UPDATE \
+            SET last_error = EXCLUDED.last_error, refused_at = EXCLUDED.refused_at \
+          WHERE tenant_app_licence.provisioned_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(app.key())
+    .bind(text)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Provision `app` for `tenant` unless it is provisioned already: mint (nothing stored), smoke as the tenant, record
@@ -852,7 +858,7 @@ pub async fn provision_app(
          SELECT id, $2, $3, NULLIF($4, ''), now(), now(), NULL FROM tenants WHERE id = $1 AND status = 'active' \
          ON CONFLICT (tenant_id, app_key) DO UPDATE SET licence_id = EXCLUDED.licence_id, \
              token_id = EXCLUDED.token_id, provisioned_at = COALESCE(tenant_app_licence.provisioned_at, now()), \
-             last_smoke_at = now(), last_error = NULL",
+             last_smoke_at = now(), last_error = NULL, refused_at = NULL",
     )
     .bind(tenant)
     .bind(app.key())
@@ -912,46 +918,67 @@ fn ensure_failure(e: crate::service_token::UpstreamError) -> ProvisionError {
     }
 }
 
+/// Licences' refusal reason for a race it lost while inserting: the only refusal that is transient.
+const LOST_RACE: &str = "lost_race";
+
 /// Ensure the bundle for `tenant` through the licences-admin client (the minter's own client may not call ensure):
-/// creates the closure apps' dependency licences, idempotent. A 403 is terminal `bundle_ensure_forbidden` (see
-/// [`ensure_failure`]); an app licences refuses to cover (`refused`) is `bundle_ensure_refused`, naming app and
-/// reason; any other failure stays retryable.
-async fn ensure_bundle(st: &AppState, tenant: Uuid, needed: &[App]) -> Result<(), ProvisionError> {
+/// creates the closure apps' dependency licences, idempotent. Answers the `needed` apps licences refused to cover,
+/// with its reason: the tenant does not have those. A 403 is terminal `bundle_ensure_forbidden` (see
+/// [`ensure_failure`]); any other failure, and a `lost_race` on a needed app, stays retryable.
+async fn ensure_bundle(
+    st: &AppState,
+    tenant: Uuid,
+    needed: &[App],
+) -> Result<Vec<(App, String)>, ProvisionError> {
     let Some(bundle) = st.bundle_minter.bundle() else {
         return Err(ProvisionError::retry(
             "bundle_minter_not_configured",
             "BUNDLE_MINTER_* is not configured",
         ));
     };
-    match st
+    let done = st
         .identity
         .licences
         .ensure_bundle(tenant, bundle, &crate::licenses_admin::ENSURE_PLANS)
         .await
-    {
-        Ok(done) => {
-            let hits: Vec<String> = done
-                .refused
-                .iter()
-                .filter(|(app, _)| needed.iter().any(|n| n.key() == app))
-                .map(|(app, reason)| format!("{app}: {reason}"))
-                .collect();
-            if hits.is_empty() {
-                Ok(())
-            } else {
-                Err(ProvisionError::retry(
-                    "bundle_ensure_refused",
-                    format!("licences refused to cover: {}", hits.join(", ")),
-                ))
-            }
-        }
-        Err(e) => Err(ensure_failure(e)),
+        .map_err(ensure_failure)?;
+    for (app, reason) in &done.refused {
+        tracing::info!(%tenant, app = %app, reason = %reason, "app_licence_not_granted");
     }
+    let router = App::InferenceRouter.key();
+    if done.inserted.iter().any(|a| a == router) {
+        // The bundle's dependency closure is licences' own: ensure has no way to leave an app out. A signup must not
+        // hold this one, so say so loudly until licences stops issuing it.
+        tracing::warn!(%tenant, app = router, "bundle_ensure_issued_a_gpu_licence");
+    }
+    settle_refusals(needed, done.refused)
+}
+
+/// The `needed` apps among licences' refusals; a `lost_race` on one of them is retryable instead.
+fn settle_refusals(
+    needed: &[App],
+    refused: Vec<(String, String)>,
+) -> Result<Vec<(App, String)>, ProvisionError> {
+    let mut out = Vec::new();
+    for (key, reason) in refused {
+        let Some(app) = needed.iter().copied().find(|n| n.key() == key) else {
+            continue;
+        };
+        if reason == LOST_RACE {
+            return Err(ProvisionError::retry(
+                "bundle_ensure_failed",
+                format!("licences lost a race while covering {key}"),
+            ));
+        }
+        out.push((app, reason));
+    }
+    Ok(out)
 }
 
 /// Every app of `tenant`, in order, stopping at the first that does not land: the bundle is ensured first (when any
-/// configured app is still to provision). `Ok(apps)` = each app's outcome. A non-active tenant (archived or
-/// suspended) is skipped: nothing is ensured, minted or recorded for it.
+/// configured app is still to provision). An app licences refuses is [`Provisioned::NotGranted`] and the others go on.
+/// `Ok(apps)` = each app's outcome. A non-active tenant (archived or suspended) is skipped: nothing is ensured, minted
+/// or recorded for it.
 pub async fn provision_tenant(
     st: &AppState,
     tenant: Uuid,
@@ -977,17 +1004,26 @@ pub async fn provision_tenant(
         .into_iter()
         .filter(|a| smoke_url(st, *a).is_some() && !done_apps.iter().any(|d| d == a.key()))
         .collect();
-    if !pending.is_empty()
-        && let Err(e) = ensure_bundle(st, tenant, &pending).await
-    {
-        tracing::warn!(%tenant, code = e.code, message = %e.message, "app_licence_bundle_ensure_failed");
-        for app in &pending {
-            record_failure(st, tenant, *app, &e).await;
+    let mut refused: Vec<(App, String)> = Vec::new();
+    if !pending.is_empty() {
+        match ensure_bundle(st, tenant, &pending).await {
+            Ok(r) => refused = r,
+            Err(e) => {
+                tracing::warn!(%tenant, code = e.code, message = %e.message, "app_licence_bundle_ensure_failed");
+                for app in &pending {
+                    record_failure(st, tenant, *app, &e).await;
+                }
+                return Ok(Err(e));
+            }
         }
-        return Ok(Err(e));
     }
     let mut done = Vec::with_capacity(ALL.len());
     for app in ALL {
+        if let Some((_, reason)) = refused.iter().find(|(a, _)| *a == app) {
+            record_refusal(st, tenant, app, reason).await?;
+            done.push((app, Provisioned::NotGranted));
+            continue;
+        }
         match provision_app(st, tenant, app, actor).await? {
             Ok(p) => done.push((app, p)),
             Err(e) => return Ok(Err(e)),
@@ -1001,9 +1037,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_the_licences_app_keys() {
+    fn keys_are_the_licences_app_keys_and_no_gpu_app_is_provisioned() {
         let keys: Vec<_> = ALL.iter().map(|a| a.key()).collect();
-        assert_eq!(keys, ["inference-router", "strata-rag", "strata-ingest"]);
+        assert_eq!(keys, ["strata-rag", "strata-ingest"]);
+        assert_eq!(App::InferenceRouter.key(), "inference-router");
+    }
+
+    #[test]
+    fn a_refusal_settles_only_the_needed_apps_and_a_lost_race_is_retried() {
+        let r = |app: &str, reason: &str| (app.to_string(), reason.to_string());
+        let got = settle_refusals(
+            &ALL,
+            vec![r("inference-router", "no_plan"), r("strata-rag", "no_plan")],
+        )
+        .expect("a refusal is an answer");
+        assert_eq!(got, [(App::StrataRag, "no_plan".to_string())]);
+        let unneeded = settle_refusals(&ALL, vec![r("inference-router", LOST_RACE)]).unwrap();
+        assert!(unneeded.is_empty(), "{unneeded:?}");
+        let e = settle_refusals(&ALL, vec![r("strata-ingest", LOST_RACE)]).unwrap_err();
+        assert_eq!((e.code, e.retry), ("bundle_ensure_failed", true));
     }
 
     #[test]
