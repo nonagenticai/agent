@@ -3371,7 +3371,7 @@ async fn strata_remains_a_standard_dependency_with_an_optional_tenant_override()
 }
 
 #[tokio::test]
-async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
+async fn slot_sync_skips_a_router_format_chat_without_outbox_row() {
     let (e, tenant, admin, _observer) = world().await;
     let body = json!({
         "destination_url": "https://api.nonagentic.ai/inference-router",
@@ -3392,8 +3392,88 @@ async fn slot_sync_skips_platform_internal_destination_without_outbox_row() {
     .unwrap();
     assert_eq!(
         rows, 0,
-        "platform-internal destination must not queue a strata slot push"
+        "strata speaks no inference_router chat, so nothing is queued"
     );
+}
+
+/// The estate gateway is an ordinary provider: its registrations validate and each save queues a push that
+/// names the registration's own stored token.
+#[tokio::test]
+async fn slot_sync_queues_the_url_as_strata_writes_it() {
+    let (e, tenant, admin, _observer) = world().await;
+    let url = "https://API.nonagentic.ai:443/embedding/v1";
+    let body = json!({"destination_url": url, "model": "m-1", "token": "gateway-secret"});
+    let (s, b) = call(&e, "PUT", "/api/services/embedding", &admin, body).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM provision_outbox \
+          WHERE tenant_id = $1 AND target = 'strata_rag' AND op = 'connections_put' AND status = 'pending'",
+    )
+    .bind(tenant)
+    .fetch_one(&e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        payload["slots"][0]["base_url"], "https://api.nonagentic.ai/embedding/v1",
+        "{payload}"
+    );
+}
+
+#[tokio::test]
+async fn slot_sync_queues_estate_gateway_registrations() {
+    let (e, tenant, admin, _observer) = world().await;
+    for (service, target, slot, url) in [
+        (
+            "embedding",
+            "strata_rag",
+            "embed",
+            "https://api.nonagentic.ai/embedding/v1",
+        ),
+        (
+            "reranker",
+            "strata_rag",
+            "rerank",
+            "https://api.nonagentic.ai/embedding/v1",
+        ),
+        (
+            "ocr",
+            "strata_ingest",
+            "ocr",
+            "https://api.nonagentic.ai/ocr/v1",
+        ),
+    ] {
+        let body = json!({"destination_url": url, "model": "m-1", "token": "gateway-secret"});
+        let (s, b) = call(&e, "PUT", &format!("/api/services/{service}"), &admin, body).await;
+        assert_eq!(s, StatusCode::OK, "{service}: {b}");
+        assert_eq!(b["destination_url"], url, "{b}");
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM tenant_service_endpoint WHERE tenant_id = $1 AND service = $2",
+        )
+        .bind(tenant)
+        .bind(service)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+        let payload: Value = sqlx::query_scalar(
+            "SELECT payload FROM provision_outbox \
+              WHERE tenant_id = $1 AND target = $2 AND op = 'connections_put' AND status = 'pending'",
+        )
+        .bind(tenant)
+        .bind(target)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap();
+        let entry = payload["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["slot"] == slot)
+            .unwrap_or_else(|| panic!("{service} is not queued: {payload}"));
+        assert_eq!(entry["configured"], true, "{entry}");
+        assert_eq!(entry["base_url"], url, "{entry}");
+        assert_eq!(entry["key_ref"], json!(id), "{entry}");
+        assert!(!payload.to_string().contains("gateway-secret"), "{payload}");
+    }
 }
 
 type SeenRouter = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
@@ -4143,7 +4223,7 @@ async fn tenant_models_treats_blocked_slot_rows_as_default() {
         "embedding",
         Some("acme"),
         "openai_embeddings",
-        "https://api.nonagentic.ai/v1",
+        "https://10.0.0.5/v1",
         "embed-model",
         "embed-secret",
     )

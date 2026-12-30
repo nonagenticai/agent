@@ -1168,9 +1168,25 @@ fn slot_kind(service: &str, api_format: Option<&str>) -> &'static str {
     }
 }
 
+/// The estate's own GPU gateway. strata accepts exactly this host over https (its `trusted_provider_hosts`),
+/// although it resolves to a tailnet address inside the cluster.
+const PLATFORM_GATEWAY_HOST: &str = "api.nonagentic.ai";
+
+/// Whether `url` is an ordinary provider at the estate gateway: https, exactly [`PLATFORM_GATEWAY_HOST`], the
+/// default port and no userinfo. A trailing root dot is another host name and does not match.
+fn is_platform_gateway_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(PLATFORM_GATEWAY_HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 /// Why a slot service's destination must not be pushed to strata (`provider_host_not_allowed`): strata only
-/// accepts a public host. Platform-internal destinations (`api.nonagentic.ai`, `*.internal`, `*.cluster.local`,
-/// private/tailnet IP literals) are skipped explicitly instead of failing the outbox row and alerting operators.
+/// accepts a public host, plus the estate gateway ([`is_platform_gateway_url`]), whose tailnet address is
+/// therefore never resolved here. Other internal destinations (the gateway host over http or on another port,
+/// `*.internal`, `*.cluster.local`, private/tailnet IP literals) are skipped explicitly instead of failing the
+/// outbox row and alerting operators.
 /// A public-looking hostname is resolved with the destination-policy resolver and every answer must be public;
 /// an empty or any non-public answer skips the row as `non_public_destination`. A DNS lookup failure is
 /// transient and retryable: it is not a skip, so it never cancels a pending push or enqueues a removal.
@@ -1197,9 +1213,12 @@ where
 {
     let raw = url?.trim();
     let parsed = Url::parse(raw).ok()?;
+    if is_platform_gateway_url(&parsed) {
+        return None;
+    }
     let raw_host = crate::netguard::bare_host(&parsed);
     let host = raw_host.trim_end_matches('.');
-    if host == "api.nonagentic.ai" {
+    if host == PLATFORM_GATEWAY_HOST {
         return Some("platform_internal_destination");
     }
     if host == "internal"
@@ -1416,6 +1435,79 @@ async fn sync_slot(
         .await?;
     }
     Ok(())
+}
+
+/// Queue the push of every estate-gateway registration that was saved while slot sync still skipped that host:
+/// such a save queued nothing, so nothing else ever sends it. A save queues a push naming the row's URL and version,
+/// so a row whose push was already queued is left alone and a later pass queues nothing twice (a failed or dead push
+/// keeps its own retry). The registration's stored token goes with it, and the working-model change
+/// the skipped save did not record is recorded now. `rows` and `blocks` are read and resolved outside `c`'s
+/// transaction; each row is locked and re-checked here. Returns how many were queued.
+pub async fn queue_unsent_gateway_rows(
+    c: &mut PgConnection,
+    tenant: Uuid,
+    rows: &[EndpointRow],
+    blocks: &SlotBlocks,
+) -> ApiResult<usize> {
+    let mut queued = 0;
+    for seen in rows {
+        let Some(slot) = slot_for_service(&seen.service) else {
+            continue;
+        };
+        let at_gateway = seen
+            .destination_url
+            .as_deref()
+            .and_then(|u| Url::parse(u.trim()).ok())
+            .is_some_and(|u| is_platform_gateway_url(&u));
+        if !at_gateway
+            || seen.model.is_none()
+            || seen.token_sealed.is_none()
+            || blocks.get(&seen.service).copied().flatten().is_some()
+        {
+            continue;
+        }
+        let Some(row) = row_for_update(&mut *c, tenant, &seen.service).await? else {
+            continue;
+        };
+        if row.version != seen.version {
+            // A save landed since `rows` was read; it queued its own push.
+            continue;
+        }
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM provision_outbox o, jsonb_array_elements(o.payload->'slots') e \
+                  WHERE o.tenant_id = $1 AND o.target = $2 AND o.op = 'connections_put' \
+                    AND e->>'slot' = $3 AND e->>'base_url' = $4 \
+                    AND e->>'version' = $5::integer::text)",
+        )
+        .bind(tenant)
+        .bind(crate::providers::slots::target_of(slot).as_str())
+        .bind(slot.as_str())
+        .bind(
+            row.destination_url
+                .as_deref()
+                .map(crate::providers::slots::canonical_base_url),
+        )
+        .bind(row.version)
+        .fetch_one(&mut *c)
+        .await?;
+        if known {
+            continue;
+        }
+        sync_slot(&mut *c, tenant, &row, true, false, None).await?;
+        crate::knowledge::model_changes::on_slot_saved(
+            &mut *c,
+            tenant,
+            slot,
+            None,
+            row.model.as_deref(),
+            crate::providers::slots::PUBLISHER,
+        )
+        .await?;
+        tracing::info!(%tenant, service = %row.service, "slot_sync_gateway_row_queued");
+        queued += 1;
+    }
+    Ok(queued)
 }
 
 /// Whether strata can hold an older public registration for `slot` (a prior public save, an unsent or
@@ -2278,11 +2370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slot_sync_skips_platform_internal_and_non_public_destinations() {
-        assert_eq!(
-            slot_sync_skip_reason(Some("https://api.nonagentic.ai/inference-router")).await,
-            Some("platform_internal_destination")
-        );
+    async fn slot_sync_skips_internal_and_non_public_destinations() {
         assert_eq!(
             slot_sync_skip_reason(Some("https://inference-router.internal/v1")).await,
             Some("internal_destination")
@@ -2360,6 +2448,85 @@ mod tests {
             .await,
             None,
             "a DNS lookup failure is transient and never a permanent skip"
+        );
+    }
+
+    /// The estate gateway is an ordinary provider: it is pushed although it resolves to a tailnet address, and
+    /// only as https on the default port with exactly that host.
+    #[tokio::test]
+    async fn slot_sync_pushes_the_estate_gateway_and_no_lookalike() {
+        let tailnet = ["10.0.0.9"];
+        for (service, format, url) in [
+            (
+                "embedding",
+                "openai_embeddings",
+                "https://api.nonagentic.ai/embedding/v1",
+            ),
+            (
+                "reranker",
+                "cohere_rerank",
+                "https://api.nonagentic.ai/embedding/v1",
+            ),
+            ("ocr", "/v1/ocr", "https://api.nonagentic.ai/ocr/v1"),
+            (
+                "llm_medium",
+                "openai_chat",
+                "https://API.nonagentic.ai:443/inference-router/v1",
+            ),
+        ] {
+            assert_eq!(
+                slot_sync_block_reason_with(service, Some(format), Some(url), resolve_to(&tailnet))
+                    .await,
+                None,
+                "{service} at {url}"
+            );
+        }
+        for (url, reason) in [
+            (
+                "http://api.nonagentic.ai/embedding/v1",
+                "platform_internal_destination",
+            ),
+            (
+                "https://api.nonagentic.ai:8443/embedding/v1",
+                "platform_internal_destination",
+            ),
+            (
+                "https://api.nonagentic.ai./embedding/v1",
+                "platform_internal_destination",
+            ),
+            (
+                "https://user:pw@api.nonagentic.ai/embedding/v1",
+                "platform_internal_destination",
+            ),
+            (
+                "https://evil.api.nonagentic.ai/embedding/v1",
+                "non_public_destination",
+            ),
+            (
+                "https://api.nonagentic.ai.evil.example/embedding/v1",
+                "non_public_destination",
+            ),
+            (
+                "https://xapi.nonagentic.ai/embedding/v1",
+                "non_public_destination",
+            ),
+            ("https://api.internal/embedding/v1", "internal_destination"),
+        ] {
+            assert_eq!(
+                slot_sync_skip_reason_with(Some(url), resolve_to(&tailnet)).await,
+                Some(reason),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            slot_sync_block_reason_with(
+                "llm_medium",
+                Some("inference_router"),
+                Some("https://api.nonagentic.ai/inference-router"),
+                resolve_to(&tailnet),
+            )
+            .await,
+            Some("unsupported_chat_format")
         );
     }
 

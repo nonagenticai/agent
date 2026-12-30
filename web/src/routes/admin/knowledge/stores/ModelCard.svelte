@@ -26,7 +26,7 @@
 	const bound = (b: ModelBinding, extra: string | null): string =>
 		!b.configured || !b.model
 			? `Not bound: searches that need the ${b.slot} slot fail`
-			: [b.model, kindLabel(b.kind), extra, b.region, b.platform ? 'platform model' : null]
+			: [b.model, kindLabel(b.kind), extra, b.region, b.platform ? 'not your own provider' : null]
 					.filter(Boolean)
 					.join(' · ');
 </script>
@@ -54,7 +54,7 @@
 		</div>
 		<p class="note" data-testid="t7-models-note">
 			{#if m.embedding.platform}
-				The platform's search models, under your licence; bind your own on Services to replace them.
+				No provider of your own is registered yet. Add your embedding and reranker endpoints on Services.
 			{:else}
 				Your own providers, with your tokens.
 			{/if}

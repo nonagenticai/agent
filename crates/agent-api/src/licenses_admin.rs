@@ -491,7 +491,9 @@ impl LicensesAdmin {
     /// Ensure `bundle_key` for `tenant` (licences `POST /internal/tenants/{id}/bundles/{key}/ensure`, role
     /// `bundle-provisioner` / `license-admin` / `license-manager`): creates the dependency licences of the bundle's
     /// closure apps (held by service subjects), insert-or-adopt, so it is idempotent. `refused` names the apps
-    /// licences would not cover. A 403 is an `UpstreamError` with `status == Some(403)` (the role is missing).
+    /// licences would not cover: licences answers those with HTTP 409 and this same body (every other app was still
+    /// ensured), which is an answer, not a failure. A 409 without `refused` (`ensure_in_progress`, ...) is an
+    /// `UpstreamError` like any other status. A 403 is an `UpstreamError` with `status == Some(403)` (the role is missing).
     pub async fn ensure_bundle(
         &self,
         tenant: Uuid,
@@ -518,47 +520,70 @@ impl LicensesAdmin {
             )
             .await?;
         let status = resp.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let ensured = Ensured::from_body(&body);
+            if !ensured.refused.is_empty() {
+                return Ok(ensured);
+            }
+            return Err(ensure_error(status, &body));
+        }
         if !status.is_success() {
-            let refusal = resp
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|b| refusal_code(&b));
-            let message = match refusal {
-                Some(code) => format!("{what} failed: HTTP {status}: {code}"),
-                None => format!("{what} failed: HTTP {status}"),
-            };
-            return Err(UpstreamError::new(Some(status.as_u16()), message));
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            return Err(ensure_error(status, &body));
         }
         let body: Value = Self::ok_json(resp, what).await?;
+        Ok(Ensured::from_body(&body))
+    }
+}
+
+/// A failed ensure as an error naming the status and licences' refusal code, when it gave one.
+fn ensure_error(status: reqwest::StatusCode, body: &Value) -> UpstreamError {
+    let message = match refusal_code(body) {
+        Some(code) => format!("licences bundle ensure failed: HTTP {status}: {code}"),
+        None => format!("licences bundle ensure failed: HTTP {status}"),
+    };
+    UpstreamError::new(Some(status.as_u16()), message)
+}
+
+/// What a bundle ensure answered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ensured {
+    /// The apps licences refused to cover, as (app, reason).
+    pub refused: Vec<(String, String)>,
+    /// The apps licences issued a NEW licence for in this call (decision `insert`).
+    pub inserted: Vec<String>,
+}
+
+impl Ensured {
+    fn from_body(body: &Value) -> Self {
+        let text = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string()
+        };
         let refused = body
             .get("refused")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .map(|r| {
-                        (
-                            r.get("app")
-                                .and_then(Value::as_str)
-                                .unwrap_or("?")
-                                .to_string(),
-                            r.get("reason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("?")
-                                .to_string(),
-                        )
-                    })
+                    .map(|r| (text(r, "app"), text(r, "reason")))
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Ensured { refused })
+        let inserted = body
+            .get("apps")
+            .and_then(Value::as_object)
+            .map(|apps| {
+                apps.iter()
+                    .filter(|(_, a)| a.get("decision").and_then(Value::as_str) == Some("insert"))
+                    .map(|(app, _)| app.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { refused, inserted }
     }
-}
-
-/// What a bundle ensure answered: the apps licences refused to cover, as (app, reason).
-#[derive(Clone, Debug, Default)]
-pub struct Ensured {
-    pub refused: Vec<(String, String)>,
 }
 
 /// The plan codes a bundle is ensured with.
@@ -595,6 +620,27 @@ mod tests {
         assert_eq!(registry_name("Zürich", id), "z-rich-1e2f3a4b");
         let long = registry_name(&"a".repeat(100), id);
         assert_eq!(long, format!("{}-1e2f3a4b", "a".repeat(40)));
+    }
+
+    #[test]
+    fn an_ensure_answer_names_the_refused_and_the_newly_issued_apps() {
+        let e = Ensured::from_body(&json!({
+            "apps": {
+                "strata-rag": {"decision": "insert", "license_id": "l1"},
+                "strata-ingest": {"decision": "exists", "license_id": "l2"},
+            },
+            "refused": [{"app": "inference-router", "reason": "no_plan"}],
+        }));
+        assert_eq!(
+            e.refused,
+            [("inference-router".to_string(), "no_plan".to_string())]
+        );
+        assert_eq!(e.inserted, ["strata-rag"]);
+        // a whole-request error body carries neither
+        assert_eq!(
+            Ensured::from_body(&json!({"detail": {"error": "ensure_in_progress"}})),
+            Ensured::default()
+        );
     }
 
     #[test]

@@ -145,7 +145,15 @@ pub async fn run_with(st: AppState, ctx: TurnCtx, mut token: String, gates: Gate
                         conversation = %ctx.conversation_id,
                         "turn_failed"
                     );
-                    if let Err(e) = reply(&st, &bus, &ctx, TURN_FAILED, false).await {
+                    // A staff test chat is told that a provider is missing; a customer channel keeps the neutral text.
+                    let no_provider =
+                        ctx.env == Env::Test && matches!(code, "unconfigured" | "token_required");
+                    let (text, code) = if no_provider {
+                        (QUALIFY_UNBOUND_TEXT, Some(QUALIFY_UNBOUND_CODE))
+                    } else {
+                        (TURN_FAILED, None)
+                    };
+                    if let Err(e) = reply_coded(&st, &bus, &ctx, text, false, code).await {
                         tracing::warn!(code = e.status_and_code().1, "turn_failed_notice_failed");
                         // The ids are taken and nothing answered them: put them back so the sweeper runs the turn
                         // again, then drop the lock (the sweep skips a locked conversation).

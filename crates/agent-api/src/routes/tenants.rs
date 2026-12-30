@@ -287,10 +287,10 @@ async fn get_licence(
     let tenant = tenant_id(&p.tenant_id)?;
     let (mut tx, row) = scoped(&st, tenant).await?;
     let stored = crate::licensing::verdict::read(&mut tx, tenant).await?;
-    // The tenant's per-app licence status rows (inference-router, strata-rag, strata-ingest): ids and the last
-    // provisioning/smoke error so an operator sees why an app licence is missing (never a token; none is stored).
+    // The tenant's per-app licence status rows (strata-rag, strata-ingest; an inference-router row only on a tenant that
+    // was given one before signups became BYO only): ids, `refused_at` and the last provisioning/smoke error so an operator sees why an app licence is missing (never a token; none is stored).
     let rows = sqlx::query(
-        "SELECT app_key, licence_id, token_id, provisioned_at, last_smoke_at, last_error \
+        "SELECT app_key, licence_id, token_id, provisioned_at, last_smoke_at, refused_at, last_error \
            FROM tenant_app_licence WHERE tenant_id = $1 ORDER BY app_key",
     )
     .bind(tenant)
@@ -305,6 +305,7 @@ async fn get_licence(
                 "token_id": r.get::<Option<String>, _>("token_id"),
                 "provisioned_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("provisioned_at"),
                 "last_smoke_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_smoke_at"),
+                "refused_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("refused_at"),
                 "last_error": r.get::<Option<String>, _>("last_error"),
             })
         })
