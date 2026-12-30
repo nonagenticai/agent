@@ -343,6 +343,7 @@ impl Interaction {
         // or customer-asked handover suppresses it, ARMS the conversation's one request. Nothing is sent now (no
         // prompt line, no `csat` frame): the prompt goes out when the customer's next message acknowledges.
         if case.status == "resolved"
+            && reply::settles(r)
             && csat::askable(&text)
             && store::conversation(tx, conv)
                 .await?

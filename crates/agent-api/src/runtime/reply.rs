@@ -750,9 +750,7 @@ pub fn not_eligible_by_code(code: Option<&str>) -> Option<&'static str> {
         "ineligible:PAY-04" => {
             "This charge is still pending, not settled yet. It usually drops off by itself."
         }
-        "ineligible:DIS-02" => {
-            "I can't do that automatically; a colleague will take care of it personally."
-        }
+        "ineligible:DIS-02" => "I can't do that automatically. You can ask for a colleague here.",
         "ineligible:ARR-01" => {
             "Your payment arrangement doesn't allow this change. A colleague can explain the options."
         }
@@ -859,6 +857,37 @@ pub fn is_platform_template(r: &Resolution) -> bool {
         // compose(): an assistant case's final answer is the model's; every other resolved reply is a template
         CaseOutcome::Resolved => assistant_answer(f).is_none(),
         _ => true,
+    }
+}
+
+/// Whether the reply [`compose`] gives `r` settles what the customer asked, so a rating may be asked after it
+/// (`crate::conversations::csat`): a grounded or assistant answer, a status that was read, a request that was done.
+/// Not when nothing was found, when the case only looked, and not after a complaint, a dispute or a delivery problem,
+/// which someone still has to act on. Decided by the case's outcome, never by the words of the reply.
+pub fn settles(r: &Resolution) -> bool {
+    let f = &r.facts;
+    if r.outcome != CaseOutcome::Resolved {
+        return false;
+    }
+    if f.contains_key("faq") {
+        return faq_answer(f).is_some();
+    }
+    if assistant_answer(f).is_some() {
+        return true;
+    }
+    match r.request_type.as_str() {
+        "order_status" if !fact(f, "order", "status").is_empty() => true,
+        "delivery_status" | "return" | "warranty_claim" | "payment_error" => true,
+        "delivery_problem" if !fact(f, "delivery", "status").is_empty() => true,
+        "track_parcel" => track_parcel(f) != NO_TRACKING,
+        "refunds" | "refund_status" => {
+            !matches!(refund_status(f).as_str(), NO_PAYMENT | RETURN_REJECTED)
+        }
+        "faq" | "delivery_problem" | "payment_errors" | "pending_charge" | "complaint_intake" => {
+            false
+        }
+        s if !r.wrote && names_a_status(s) => read_status(f).is_some(),
+        _ => r.wrote,
     }
 }
 
@@ -1013,12 +1042,9 @@ pub fn compose(r: &Resolution) -> String {
             "payment_errors" | "pending_charge" if r.wrote => {
                 "I've opened a dispute for this charge.".into()
             }
-            "complaint_intake" if r.wrote => {
-                "Your complaint is registered. A colleague will contact you.".into()
-            }
-            "data_rights" if r.wrote => {
-                "I've passed your request to our privacy team. They will contact you.".into()
-            }
+            // no colleague is promised here: a case that queued a handover item ends `handover`, never `resolved`
+            "complaint_intake" if r.wrote => "Your complaint is registered.".into(),
+            "data_rights" if r.wrote => "Your request is registered.".into(),
             // A status procedure (`ticket_status`, `order_status`, …) resolved by READING the customer's own
             // record: say what that record says. No id is printed (owner ruling 2026-10-26), and with no status
             // read the generic CHECKED line stays the honest answer.
@@ -1496,13 +1522,9 @@ mod tests {
             (
                 "complaint_intake",
                 json!({}),
-                "Your complaint is registered. A colleague will contact you.",
+                "Your complaint is registered.",
             ),
-            (
-                "data_rights",
-                json!({}),
-                "I've passed your request to our privacy team. They will contact you.",
-            ),
+            ("data_rights", json!({}), "Your request is registered."),
         ];
         for (t, facts, want) in cases {
             let r = res(
@@ -1842,6 +1864,84 @@ mod tests {
             failure_cause(Some("tool_failed")),
             failure_cause(Some("not_offered"))
         );
+    }
+
+    /// CHAT-RATE-1: a rating follows the outcome, not the words. The replies that no longer say "colleague" (nothing
+    /// found, only looked, a dispute, a reported problem, a complaint) are still not rated.
+    #[test]
+    fn only_a_settled_request_may_be_rated() {
+        let settled = |t: &str, wrote: bool, facts: Value| {
+            let r = res(
+                json!({"case_id": "CS-1", "request_type": t, "outcome": "resolved",
+                               "wrote": wrote, "facts": facts}),
+            );
+            (settles(&r), compose(&r))
+        };
+        let cited = json!({"faq": {"answer": "Yes.", "citations": ["c-1"], "grounded": true}});
+        for (t, wrote, facts) in [
+            ("faq", false, cited),
+            ("anything", false, json!({"assistant": {"answer": "Sent."}})),
+            (
+                "order_status",
+                false,
+                json!({"order": {"status": "shipped"}}),
+            ),
+            (
+                "ticket_status",
+                false,
+                json!({"ticket": {"status": "open"}}),
+            ),
+            ("refunds", false, json!({"payments": {"status": "paid"}})),
+            ("cancel_order", true, json!({})),
+            ("data_rights", true, json!({})),
+            ("change_plan", true, json!({})),
+        ] {
+            let (ok, text) = settled(t, wrote, facts);
+            assert!(ok, "{t}: {text}");
+        }
+        for (t, wrote, facts, text) in [
+            ("faq", false, json!({"faq": {}}), FAQ_FALLBACK),
+            ("change_plan", false, json!({}), CHECKED),
+            ("ticket_status", false, json!({}), CHECKED),
+            ("refunds", false, json!({}), NO_PAYMENT),
+            ("track_parcel", false, json!({}), NO_TRACKING),
+            (
+                "payment_errors",
+                true,
+                json!({}),
+                "I've opened a dispute for this charge.",
+            ),
+            (
+                "pending_charge",
+                true,
+                json!({}),
+                "I've opened a dispute for this charge.",
+            ),
+            (
+                "delivery_problem",
+                true,
+                json!({}),
+                "I've reported the problem with your delivery.",
+            ),
+            (
+                "complaint_intake",
+                true,
+                json!({}),
+                "Your complaint is registered.",
+            ),
+        ] {
+            assert_eq!(settled(t, wrote, facts), (false, text.to_owned()), "{t}");
+        }
+        for outcome in [
+            "not_eligible",
+            "failed",
+            "handover",
+            "confirmation_required",
+        ] {
+            assert!(!settles(&res(
+                json!({"case_id": "CS-1", "outcome": outcome})
+            )));
+        }
     }
 
     /// CHAT-ETA-2: the replies that hand over are in the customer's language and promise no time of their own.
