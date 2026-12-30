@@ -38,7 +38,7 @@ async fn worker_thread(c: &Ctx) -> Uuid {
 
 /// The worker notify runs off the inbound request (spawned): wait until its thread ref is stored.
 async fn wait_worker_ref(c: &Ctx) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let refs = c
             .texts("SELECT external_id FROM channel_conversation_refs WHERE side = 'worker'")
             .await;
@@ -211,7 +211,7 @@ async fn owner_of(c: &Ctx, conversation_id: &str) -> ownership::OwnerState {
 
 /// Wait until the worker thread of item `item` is stored (the notify runs off the request).
 async fn wait_thread(c: &Ctx, item: &str) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let refs = c
             .texts(&format!(
                 "SELECT external_id FROM channel_conversation_refs WHERE side = 'worker' AND item_id = '{item}'"

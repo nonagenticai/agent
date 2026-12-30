@@ -1022,7 +1022,7 @@ impl ReleaseApproved for Recorder {
 }
 
 async fn wait_for(log: &Log, n: usize) -> Vec<String> {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let got = log.lock().unwrap().clone();
         if got.len() >= n {
             return got;

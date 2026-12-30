@@ -64,7 +64,7 @@ async fn queued(c: &Ctx, wc: &str) -> (String, String) {
 
 /// Wait until the worker thread ref of `item` on `channel` is stored.
 async fn wait_worker_ref(c: &Ctx, item: &str, channel: &str) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM channel_conversation_refs \
               WHERE item_id = $1 AND side = 'worker' AND channel = $2",

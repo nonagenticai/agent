@@ -213,7 +213,7 @@ async fn asking_for_a_person_queues_once_with_one_notice() {
     );
     assert_eq!(c.texts("SELECT status FROM agent_case").await, ["handover"]);
     // the worker notify runs off the inbound request (spawned): wait for the thread it stores
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         if !c
             .texts("SELECT external_id FROM channel_conversation_refs WHERE side = 'worker'")
             .await

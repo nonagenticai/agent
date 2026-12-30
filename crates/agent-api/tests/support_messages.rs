@@ -445,7 +445,7 @@ async fn a_note_is_never_in_the_worker_handover_excerpt() {
     );
     // the worker notify runs off the inbound request (spawned)
     let mut notified = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         notified = c.edge.notified();
         if !notified.is_empty() {
             break;

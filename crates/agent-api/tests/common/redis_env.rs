@@ -217,11 +217,11 @@ pub fn fast() -> ConsumeOptions {
     }
 }
 
-/// Poll `f` every 50 ms until it holds; panic after 5 s.
+/// Poll `f` every 50 ms until it holds; panic after 30 s (a loaded CI runner, issue #309).
 pub async fn eventually(f: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !f() {
-        assert!(Instant::now() < deadline, "condition not met within 5 s");
+        assert!(Instant::now() < deadline, "condition not met within 30 s");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

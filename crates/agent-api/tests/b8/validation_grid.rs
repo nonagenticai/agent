@@ -169,7 +169,7 @@ async fn grid_rows(x: &Fx) -> Vec<(String, String, String)> {
 /// Wait until the job has at least `rows` grid runs and none is active. The approve hook inserts its row on a task
 /// spawned after the approve's response, so "nothing active" alone is also true before that row exists.
 async fn settle(x: &Fx, rows: usize) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         let r = grid_rows(x).await;
         if r.len() >= rows && r.iter().all(|(_, _, s)| s != "queued" && s != "running") {
             return;

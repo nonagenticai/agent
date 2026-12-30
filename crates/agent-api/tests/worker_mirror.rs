@@ -50,7 +50,7 @@ async fn queued(c: &Ctx, wc: &str) -> (String, String) {
 
 /// Wait until the handover's Telegram worker thread ref is stored (the notify runs off the inbound request).
 async fn wait_telegram_thread(c: &Ctx) {
-    for _ in 0..200 {
+    for _ in 0..common::DETACHED_POLLS {
         if !c
             .texts("SELECT external_id FROM channel_conversation_refs WHERE side = 'worker' AND channel = 'telegram'")
             .await
