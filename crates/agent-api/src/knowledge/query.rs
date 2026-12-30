@@ -66,6 +66,11 @@ impl SiteName {
             None => self.host.clone(),
         }
     }
+
+    /// The brand alone, else the host.
+    pub fn short(&self) -> &str {
+        self.brand.as_deref().unwrap_or(&self.host)
+    }
 }
 
 /// The phrases that name the site itself, in the languages the public sites publish (English, Dutch, German,
@@ -359,9 +364,14 @@ pub const QUESTION_TRIGGERS: &[&str] = &[
     "你们是谁",
 ];
 
+/// The rewrite of a generic price question (see [`QUESTION_FORMS`]); [`PRICE_QUESTION`] for a form that ends in `?`.
+const PRICE_FORM: &str = "how does the pricing of {brand} work";
+const PRICE_QUESTION: &str = "how does the pricing of {brand} work?";
+
 /// Question forms whose subject is the site ("who are you?", "Wer seid ihr?", "¿Qué hacen?", "Czym się
 /// zajmujecie?") where replacing only a pronoun would not read as a question about the site: the whole form is
-/// replaced by a third-person form naming the site (`{site}` is [`SiteName::phrase`]).
+/// replaced by a third-person form naming the site (`{site}` is [`SiteName::phrase`], `{brand}` is
+/// [`SiteName::short`]).
 pub const QUESTION_FORMS: &[(&str, &str)] = &[
     // Dutch
     ("wie zijn jullie", "wie is {site}"),
@@ -436,12 +446,15 @@ pub const QUESTION_FORMS: &[(&str, &str)] = &[
     ("你们做什么", "{site} 做什么"),
     ("你们是谁", "{site} 是谁"),
     // English generic forms that ask about the site/product as "it" or "them"
-    ("how much does it cost", "how much does {site} cost"),
-    ("how much is it?", "how much is {site}?"),
-    ("what does it cost", "what does {site} cost"),
-    ("what is the price?", "what is the price of {site}?"),
-    ("what are the prices?", "what are the prices of {site}?"),
-    ("what is the cost?", "what is the cost of {site}?"),
+    // Price questions all ask how the pricing works, naming the brand alone (issue #313). Measured live 2026-12-30:
+    // "how much does Merqi (merqi.nl) cost?" scores 0.10 against merqi.nl's own pricing page, "how does the pricing
+    // of Merqi work?" 0.957; on raisemytickets.com 0.681 and 0.991.
+    ("how much does it cost", PRICE_FORM),
+    ("how much is it?", PRICE_QUESTION),
+    ("what does it cost", PRICE_FORM),
+    ("what is the price?", PRICE_QUESTION),
+    ("what are the prices?", PRICE_QUESTION),
+    ("what is the cost?", PRICE_QUESTION),
     ("what does it do", "what does {site} do"),
     ("what can it do", "what can {site} do"),
     ("what does it offer", "what does {site} offer"),
@@ -674,7 +687,10 @@ pub fn expansion(text: &str, site: &SiteName) -> Option<String> {
     let mut forms: Vec<&(&str, &str)> = QUESTION_FORMS.iter().collect();
     forms.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     for form in forms {
-        let with = form.1.replace("{site}", &name);
+        let with = form
+            .1
+            .replace("{site}", &name)
+            .replace("{brand}", site.short());
         out = replace_word_ci(&out, form.0, &with);
     }
     for p in longest_first(SITE_PHRASES.to_vec()) {
@@ -930,10 +946,6 @@ mod tests {
         };
         let name = site.phrase();
         for (asked, want) in [
-            ("How much does it cost?", "how much does {n} cost?"),
-            ("What does it cost?", "what does {n} cost?"),
-            ("How much is it?", "how much is {n}?"),
-            ("What is the price?", "what is the price of {n}?"),
             ("What does it do?", "what does {n} do?"),
             ("What can it do?", "what can {n} do?"),
             ("What does it offer?", "what does {n} offer?"),
@@ -962,6 +974,37 @@ mod tests {
                 "{asked}"
             );
         }
+    }
+
+    #[test]
+    fn a_generic_price_question_asks_how_the_pricing_works() {
+        let merqi = SiteName {
+            host: "merqi.nl".into(),
+            brand: Some("Merqi".into()),
+        };
+        for asked in [
+            "How much does it cost?",
+            "What does it cost?",
+            "How much is it?",
+            "What is the price?",
+            "What are the prices?",
+            "What is the cost?",
+        ] {
+            assert_eq!(
+                expansion(asked, &merqi).as_deref(),
+                Some("how does the pricing of Merqi work?"),
+                "{asked}"
+            );
+        }
+        // what follows the form stays, and a site with no brand is named by its host
+        let host_only = SiteName {
+            host: "merqi.nl".into(),
+            brand: None,
+        };
+        assert_eq!(
+            expansion("How much does it cost for a small team?", &host_only).as_deref(),
+            Some("how does the pricing of merqi.nl work for a small team?")
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::generations;
+use super::ground;
 use super::packs::resolve;
 use super::packs::template as template_packs;
 use super::stores::{self, LeafSetAnswer, PackLeaves, StoreRow};
@@ -224,7 +225,9 @@ pub fn hit_language(
 /// stays when its document language's primary tag matches the locale. When no tenant hit matches the locale (a job
 /// serves several languages while its tenant documents exist only in another one, e.g. a web chat session whose
 /// default locale is the job's primary served language), the tenant hits are left in rather than dropping all
-/// tenant knowledge and answering from the platform pack alone.
+/// tenant knowledge and answering from the platform pack alone. Only a hit at or above [`ground::MIN_HIT_SCORE`]
+/// counts as a match: the callers apply that floor afterwards, so a weaker one would drop the hits that answer the
+/// question and then be dropped itself (issue #313).
 pub fn filter_hits_by_language(
     hits: &mut Vec<rag::Hit>,
     locale: &str,
@@ -244,9 +247,11 @@ pub fn filter_hits_by_language(
             }
         }
     };
-    let has_matching_tenant = hits
-        .iter()
-        .any(|h| matches!(h.layer, rag::Layer::Tenant) && keeps(h));
+    let has_matching_tenant = hits.iter().any(|h| {
+        matches!(h.layer, rag::Layer::Tenant)
+            && ground::score_of(h) >= ground::MIN_HIT_SCORE
+            && keeps(h)
+    });
     if !has_matching_tenant {
         return;
     }
@@ -1879,5 +1884,41 @@ mod tests {
         filter_hits_by_language(&mut hits, "de", &uploads, &sources);
         let ids: Vec<u128> = hits.iter().map(|h| h.chunk_id.as_u128()).collect();
         assert_eq!(ids, [1, 2]);
+    }
+
+    /// Tenant hits of one English and one German source: `(id, language, rerank score)`.
+    fn filtered_for_en(scored: &[(u128, &str, f64)]) -> Vec<u128> {
+        let (en, de) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let sources: HashMap<Uuid, String> =
+            HashMap::from([(en, "en".to_owned()), (de, "de".to_owned())]);
+        let mut hits: Vec<rag::Hit> = scored
+            .iter()
+            .map(|(id, lang, score)| {
+                serde_json::from_value(json!({
+                    "chunk_id": Uuid::from_u128(*id), "document_id": Uuid::from_u128(1000 + id),
+                    "text": "text", "source": "s", "title": "t", "scores": {"rerank": score},
+                    "source_id": if *lang == "en" { en } else { de }.to_string(),
+                }))
+                .unwrap()
+            })
+            .collect();
+        filter_hits_by_language(&mut hits, "en", &HashMap::new(), &sources);
+        ground::floor_and_rank(hits, 5)
+            .iter()
+            .map(|h| h.chunk_id.as_u128())
+            .collect()
+    }
+
+    /// The live merqi.nl scores of "Was bietet Merqi (merqi.nl) an?" in a session whose locale is `en`.
+    #[test]
+    fn a_weak_hit_in_the_locale_does_not_drop_a_grounded_hit_in_another_language() {
+        let kept = filtered_for_en(&[(10, "de", 0.743), (11, "en", 0.311), (12, "en", 0.288)]);
+        assert_eq!(kept, [10]);
+    }
+
+    #[test]
+    fn a_grounded_hit_in_the_locale_is_still_preferred() {
+        let kept = filtered_for_en(&[(10, "de", 0.774), (11, "en", 0.599)]);
+        assert_eq!(kept, [11]);
     }
 }
