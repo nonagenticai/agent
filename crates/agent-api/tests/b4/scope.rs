@@ -178,9 +178,7 @@ async fn boot_reconciles_the_registry_from_the_database() {
     let mut v = common::base_env(&e.state.cfg.migrate_database_url);
     v.extend(vars.clone());
     let cfg = agent_api::config::Config::from_lookup(|k| v.get(k).cloned()).unwrap();
-    let st = agent_api::state::build_for_tests(cfg, common::TEST_SECRET)
-        .await
-        .unwrap();
+    let st = common::state_waited(cfg).await.unwrap();
     let rebuilt = st.redis.as_ref().unwrap();
     assert_eq!(
         members_of(rebuilt, t).await,

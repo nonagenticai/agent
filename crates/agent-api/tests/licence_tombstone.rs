@@ -342,7 +342,7 @@ async fn agent_app_cannot_update_or_delete_tombstones_nor_read_reissues() {
 #[tokio::test]
 async fn backfill_copies_audited_revokes() {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     let mut before = sqlx::migrate!("./migrations");
     before.migrations = Cow::Owned(before.iter().filter(|m| m.version < 96).cloned().collect());
     before.run(&owner).await.expect("migrate below 0096");

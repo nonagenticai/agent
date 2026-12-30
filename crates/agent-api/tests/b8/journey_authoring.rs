@@ -238,9 +238,7 @@ async fn finished_test_database_is_removed_after_last_environment() {
     let e = common::env().await;
     let options = e.owner.connect_options();
     let name = options.get_database().unwrap().to_owned();
-    let control = sqlx::PgPool::connect_with(options.as_ref().clone().database("postgres"))
-        .await
-        .unwrap();
+    let control = common::server_admin().await;
     let other = common::TestEnv::new(e.state.clone(), e.app.clone(), e.owner.clone());
     drop(e);
     sqlx::query("SELECT 1")

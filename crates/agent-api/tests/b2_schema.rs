@@ -645,7 +645,7 @@ async fn tenant_isolation_on_draft_ledger() {
 #[tokio::test]
 async fn migrations_in_build_order() {
     let url = common::fresh_database().await;
-    let owner = PgPool::connect(&url).await.expect("owner pool");
+    let owner = common::owner_pool(&url).await;
     let migrator = sqlx::migrate!("./migrations");
     let embedded: Vec<i64> = migrator.iter().map(|m| m.version).collect();
     assert!(

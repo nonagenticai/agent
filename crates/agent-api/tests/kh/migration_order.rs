@@ -36,7 +36,7 @@ const OBJECTS: [&str; 14] = [
 
 async fn fresh() -> PgPool {
     let url = common::fresh_database().await;
-    PgPool::connect(&url).await.expect("owner pool")
+    common::owner_pool(&url).await
 }
 
 /// `table`'s CHECK constraints as `name: definition`, sorted.
