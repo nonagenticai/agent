@@ -24,15 +24,16 @@ use crate::knowledge::analytics::ReplyGrounding;
 
 /// What the customer reads for a resolved case of no known type when no write step ran (live CS-53: never a
 /// "done" or an email it did not do).
-pub const CHECKED: &str =
-    "I've checked this for you. If anything else is needed, a colleague will follow up.";
+pub const CHECKED: &str = "I've checked this for you. If you need anything else, let me know here.";
 
 /// What the customer reads for a refund-status case whose payment read found no payment.
-pub const NO_PAYMENT: &str = "I couldn't find a payment for this order. If anything else is needed, a colleague will follow up.";
+pub const NO_PAYMENT: &str =
+    "I couldn't find a payment for this order. If you need anything else, let me know here.";
 
 /// What the customer reads when the knowledge answer cites no source (an ungrounded answer escalates before a
 /// reply in the runtime, spec 12 A9; this covers a resolution that still carries one).
-pub const FAQ_FALLBACK: &str = "I couldn't find an answer. A colleague will follow up here.";
+pub const FAQ_FALLBACK: &str =
+    "I couldn't find an answer. You can rephrase your question or ask for a colleague.";
 
 /// The floor of every customer-visible answer: an empty turn is the can't-help message, never `""`. A published
 /// binding whose release carries no knowledge must still say something (PUB-2, 2026-12-01).
@@ -1008,11 +1009,9 @@ pub fn compose(r: &Resolution) -> String {
             "cancel_order" if r.wrote => cancelled(f),
             "refund_request" if r.wrote => refund_issued(f),
             "redirect" if r.wrote => redirected(f),
-            "delivery_problem" if r.wrote => {
-                "I've reported the problem with your delivery and passed it to a colleague.".into()
-            }
+            "delivery_problem" if r.wrote => "I've reported the problem with your delivery.".into(),
             "payment_errors" | "pending_charge" if r.wrote => {
-                "I've opened a dispute for this charge. A colleague will follow up.".into()
+                "I've opened a dispute for this charge.".into()
             }
             "complaint_intake" if r.wrote => {
                 "Your complaint is registered. A colleague will contact you.".into()
@@ -1482,17 +1481,17 @@ mod tests {
             (
                 "delivery_problem",
                 json!({}),
-                "I've reported the problem with your delivery and passed it to a colleague.",
+                "I've reported the problem with your delivery.",
             ),
             (
                 "payment_errors",
                 json!({}),
-                "I've opened a dispute for this charge. A colleague will follow up.",
+                "I've opened a dispute for this charge.",
             ),
             (
                 "pending_charge",
                 json!({}),
-                "I've opened a dispute for this charge. A colleague will follow up.",
+                "I've opened a dispute for this charge.",
             ),
             (
                 "complaint_intake",

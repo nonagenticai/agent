@@ -190,7 +190,7 @@ pub fn unclear(spaces: &SpaceCatalog) -> String {
         })
         .collect();
     if names.is_empty() {
-        "I can't take requests here yet. A colleague will follow up here.".into()
+        "I can't take requests here yet.".into()
     } else {
         format!("I can help with: {}. What do you need?", names.join(", "))
     }
