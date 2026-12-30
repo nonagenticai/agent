@@ -272,7 +272,10 @@ comparing or reporting it, never from a copied value.
   resync is switched off by policy D82 (`SOURCE_SCHEDULE_ENABLED`). After a site content change,
   POST `/api/jobs/website_chat/sources/{id}/resync` for each source and then GET
   `/api/jobs/website_chat/sources/{id}/runs` (the runs read refreshes the run from strata_ingest)
-  until every run is `completed`; confirm `/api/jobs/website_chat/knowledge/coverage` reports
+  until every run is `completed`. A deploy pipeline holding `KNOWLEDGE_REFRESH_KEY` uses the same two steps without a
+  person: POST `/api/internal/knowledge/sources/{id}/resync`, then GET
+  `/api/internal/knowledge/sources/{id}/runs/{run}` (#314), which answers the run, its ingest jobs and every document
+  of the run with its `added_at`. Then confirm `/api/jobs/website_chat/knowledge/coverage` reports
   `gaps: 0`. A source row can remain `running` after an agent-api restart while its ingest jobs
   have already finished; the runs read finalises it.
 - **Surface templates:** per-job overlay object `surface_template`, key regex

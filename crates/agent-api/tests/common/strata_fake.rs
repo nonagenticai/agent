@@ -1153,6 +1153,7 @@ fn rag(
                     "id": d["id"], "store_id": d["store_id"], "source": d["source"],
                     "title": d["title"], "token_count": d["token_count"],
                     "chunk_count": d["chunk_count"], "truncated": false,
+                    "created_at": d["created_at"],
                     "passages": passages,
                 }),
             )

@@ -56,7 +56,7 @@ const PARALLEL: usize = 8;
 const ORPHAN_AFTER_SECS: i64 = 60;
 /// Longest run error message kept.
 const MESSAGE_CHARS: usize = 500;
-/// Documents a run detail lists (strata's page maximum).
+/// Documents of one source a run detail reads in its list call (strata's page maximum).
 const DETAIL_DOCUMENTS: i64 = 500;
 
 /// The file types strata_ingest reads (`pipeline::detect` at `ce9590e`), by extension. Any other file of a re-sync
@@ -1305,8 +1305,76 @@ async fn delete_earlier(
 // ---------------------------------------------------------------------------------------------------------------
 // Run detail
 
-/// `sourceRun`: the run (refreshed), its ingest jobs as UI `IngestJob`s and the documents it produced as UI
-/// `KnowledgeDocument`s (`language` = the source's, D68). strata_ingest not answering: the jobs are left out.
+/// One document of a run, as strata_rag holds it.
+struct RunDocument {
+    id: Uuid,
+    source: String,
+    title: Option<String>,
+    tokens: i64,
+    chunks: i64,
+    added_at: Option<String>,
+}
+
+/// The documents `ids` of a run, by title. The source's own come from one list call. strata_rag dedups on `(store,
+/// content_hash)` and a shared document keeps the `source_id` of whoever wrote it first, so the ids that call does
+/// not return are read one by one. A document strata_rag no longer has is left out; any other failure is an error,
+/// never a shorter list.
+async fn run_documents(
+    st: &AppState,
+    p: &strata::Plane<'_>,
+    store: StrataStoreId,
+    source_id: Uuid,
+    ids: &[String],
+) -> ApiResult<Vec<RunDocument>> {
+    let mut wanted: BTreeSet<Uuid> = ids.iter().filter_map(|d| Uuid::parse_str(d).ok()).collect();
+    let q = DocumentsQuery {
+        limit: Some(DETAIL_DOCUMENTS),
+        cursor: None,
+        source_id: Some(sources::strata_source_id(source_id)),
+    };
+    let mut docs: Vec<RunDocument> = rag::documents(&st.http, p, store, &q)
+        .await?
+        .items
+        .into_iter()
+        .filter(|d| wanted.remove(&d.id))
+        .map(|d| RunDocument {
+            id: d.id,
+            source: d.source,
+            title: d.title,
+            tokens: d.token_count,
+            chunks: d.chunk_count,
+            added_at: Some(d.created_at),
+        })
+        .collect();
+    let shared: Vec<Uuid> = wanted.into_iter().collect();
+    for chunk in shared.chunks(PARALLEL) {
+        let got = join_all(
+            chunk
+                .iter()
+                .map(|id| rag::document_detail(&st.http, p, *id)),
+        )
+        .await;
+        for r in got {
+            match r {
+                Ok(d) => docs.push(RunDocument {
+                    id: d.id,
+                    source: d.source,
+                    title: d.title,
+                    tokens: d.token_count,
+                    chunks: d.chunk_count,
+                    added_at: d.created_at,
+                }),
+                Err(e) if e.code() == "not_found" => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    docs.sort_by_key(|d| d.title.clone().unwrap_or_else(|| d.source.clone()));
+    Ok(docs)
+}
+
+/// `sourceRun`: the run (refreshed), its ingest jobs as UI `IngestJob`s and the documents it produced or
+/// reused as UI `KnowledgeDocument`s (`language` = the source's, D68). strata_ingest not answering: the jobs are left out.
 pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<Value> {
     let src = source(st, ctx, source_id).await?;
     let run = refresh(st, ctx, source_id, id).await?;
@@ -1349,30 +1417,18 @@ pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> A
         && let Some(store) = src.strata()
     {
         let p = strata::plane(st, tenant, Service::Rag).await?;
-        let q = DocumentsQuery {
-            limit: Some(DETAIL_DOCUMENTS),
-            cursor: None,
-            source_id: Some(sources::strata_source_id(source_id)),
-        };
-        let page = rag::documents(&st.http, &p, store, &q).await?;
-        let mine: HashSet<&str> = run.document_ids.iter().map(String::as_str).collect();
-        let mut docs: Vec<&rag::Document> = page
-            .items
-            .iter()
-            .filter(|d| mine.contains(d.id.to_string().as_str()))
-            .collect();
-        docs.sort_by_key(|d| d.title.clone().unwrap_or_else(|| d.source.clone()));
-        documents = docs
+        documents = run_documents(st, &p, store, source_id, &run.document_ids)
+            .await?
             .into_iter()
             .map(|d| {
                 json!({
                     "id": d.id,
                     "store_id": src.target_store_id,
-                    "title": d.title.clone().unwrap_or_else(|| d.source.clone()),
+                    "title": d.title.unwrap_or_else(|| d.source.clone()),
                     "source": d.source,
-                    "tokens": d.token_count,
-                    "chunks": d.chunk_count,
-                    "added_at": d.created_at,
+                    "tokens": d.tokens,
+                    "chunks": d.chunks,
+                    "added_at": d.added_at,
                     "ingest_job_id": job_of.get(&d.id.to_string()),
                     "language": src.language,
                 })

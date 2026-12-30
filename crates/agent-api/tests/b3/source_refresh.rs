@@ -6,13 +6,16 @@
 //!   `service:agent-api-source-refresh`, audit `source.resync {trigger: "publish"}`.
 //! - An unknown source is 404 `source_not_found`; a source already running is 409 `run_in_progress`; a disabled one
 //!   is 409 `source_disabled` — the same refusals the interactive route gives.
+//! - `GET /api/internal/knowledge/sources/{id}/runs/{run}` (#314): the same key reads the run it started, brought up to
+//!   date, with every document of the run and its `added_at`; 404 `source_not_found` / `run_not_found`, and never the
+//!   run of another tenant through one's own source.
 //!
 //! Real Postgres and the in-process strata fakes (`common::strata_fake`), as the rest of B3.
 use std::collections::HashMap;
 
 use crate::common;
 use crate::common::strata_fake::{self, StrataFake, lock};
-use crate::common::{TestEnv, insert_tenant, insert_user, json, person, send};
+use crate::common::{TestEnv, get, insert_tenant, insert_user, json, person, send};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,18 +34,39 @@ struct W {
     fake: StrataFake,
     tenant: Uuid,
     leaf: Uuid,
+    /// The strata id of `leaf`.
+    sid: Uuid,
+    /// A second tenant of the same strata, empty until a test places it.
+    other: Uuid,
 }
 
 async fn world(refresh_key: bool) -> W {
     let fake = strata_fake::start().await;
     let tenant = Uuid::new_v4();
+    let other = Uuid::new_v4();
     let e = common::env_with(|v| {
-        fake.env(&[tenant], v);
+        fake.env(&[tenant, other], v);
         if refresh_key {
             with_keys(v);
         }
     })
     .await;
+    let (leaf, sid) = place(&e, &fake, tenant).await;
+    // a knowledge_manager is needed only to CREATE the source; the trigger itself carries no person
+    let sub = format!("u-km-{}", Uuid::new_v4().simple());
+    insert_user(&e.owner, &sub, tenant, "knowledge_manager").await;
+    W {
+        e,
+        fake,
+        tenant,
+        leaf,
+        sid,
+        other,
+    }
+}
+
+/// Tenant `tenant` with job [`JOB`] and one leaf store: `(agent id, strata id)` of the store.
+async fn place(e: &TestEnv, fake: &StrataFake, tenant: Uuid) -> (Uuid, Uuid) {
     insert_tenant(&e.owner, tenant, &format!("T8 {tenant}")).await;
     sqlx::query(
         "INSERT INTO jobs (tenant_id, key, label, pins, languages, created_by) \
@@ -65,15 +89,7 @@ async fn world(refresh_key: bool) -> W {
     .execute(&e.owner)
     .await
     .unwrap();
-    // a knowledge_manager is needed only to CREATE the source; the trigger itself carries no person
-    let sub = format!("u-km-{}", Uuid::new_v4().simple());
-    insert_user(&e.owner, &sub, tenant, "knowledge_manager").await;
-    W {
-        e,
-        fake,
-        tenant,
-        leaf,
-    }
+    (leaf, sid)
 }
 
 fn code(b: &Value) -> &str {
@@ -87,13 +103,17 @@ fn uri(id: &str) -> String {
 impl W {
     /// Creates a website source (as a person; the trigger path itself takes no person).
     async fn source(&self, name: &str, enabled: bool) -> String {
+        self.source_of(self.tenant, self.leaf, name, enabled).await
+    }
+
+    async fn source_of(&self, tenant: Uuid, leaf: Uuid, name: &str, enabled: bool) -> String {
         let sub = format!("u-km-{}", Uuid::new_v4().simple());
-        insert_user(&self.e.owner, &sub, self.tenant, "knowledge_manager").await;
+        insert_user(&self.e.owner, &sub, tenant, "knowledge_manager").await;
         let tok = person(&sub, &[]);
         let body = json!({
             "name": name, "type": "website",
             "config": {"urls": ["https://help.example.nl/returns"]},
-            "mapping": [], "target_store_id": self.leaf, "schedule": null, "enabled": enabled
+            "mapping": [], "target_store_id": leaf, "schedule": null, "enabled": enabled
         });
         let (s, b) = send(
             &self.e.app,
@@ -116,6 +136,39 @@ impl W {
             json("POST", &uri(id), Some(bearer), Value::Null),
         )
         .await
+    }
+
+    /// The read of run `run` of source `id`.
+    async fn run(&self, bearer: Option<&str>, id: &str, run: &str) -> (StatusCode, Value) {
+        let uri = format!("/api/internal/knowledge/sources/{id}/runs/{run}");
+        send(&self.e.app, get(&uri, bearer)).await
+    }
+
+    /// strata_ingest finished `run`'s one job with `docs`.
+    fn finish(&self, run: &Value, docs: &[&str]) {
+        let job = run["ingest_job_ids"][0].as_str().unwrap();
+        let mut g = lock(&self.fake.ingest);
+        let (_, j) = g
+            .jobs
+            .iter_mut()
+            .find(|(_, j)| j["id"].as_str() == Some(job))
+            .expect("the job is in the fake");
+        j["status"] = json!("completed");
+        j["document_ids"] = json!(docs);
+    }
+
+    /// A document strata_rag holds in the leaf, first written by source `source`.
+    fn doc(&self, source: &str, page: &str, added_at: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        lock(&self.fake.rag).documents.push((
+            self.tenant,
+            json!({
+                "id": id, "store_id": self.sid, "source": page, "title": page, "content_hash": id,
+                "token_count": 100, "chunk_count": 2, "source_id": source, "source_run": null,
+                "metadata": {}, "created_at": added_at
+            }),
+        ));
+        id
     }
 
     async fn scalar_i64(&self, sql: &'static str, id: &str) -> i64 {
@@ -238,6 +291,125 @@ async fn disabled_source_409_source_disabled() {
     assert_eq!(
         (s, code(&b)),
         (StatusCode::CONFLICT, "source_disabled"),
+        "{b}"
+    );
+}
+
+/// CHAT-RUN-1: the run is brought up to date by the read, and a document another source wrote first is in it.
+#[tokio::test]
+async fn the_key_reads_the_run_it_started_with_every_document() {
+    let w = world(true).await;
+    let id = w.source("Help centre", true).await;
+    let (_, run) = w.trigger(KEY, &id).await;
+    let rid = run["id"].as_str().unwrap();
+    let (s, b) = w.run(Some(KEY), &id, rid).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["run"]["status"], "running");
+    assert_eq!(b["documents"], json!([]), "a list from the first read on");
+
+    let own = w.doc(
+        &id,
+        "https://help.example.nl/returns",
+        "2026-12-30T10:00:00Z",
+    );
+    let shared = w.doc(
+        &Uuid::new_v4().to_string(),
+        "https://help.example.nl/shipping",
+        "2026-12-01T10:00:00Z",
+    );
+    w.doc(
+        &id,
+        "https://help.example.nl/older-run",
+        "2026-11-01T10:00:00Z",
+    );
+    let gone = Uuid::new_v4().to_string();
+    w.finish(&run, &[&own, &shared, &gone]);
+    let (s, b) = w.run(Some(KEY), &id, rid).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["run"]["id"], run["id"]);
+    assert_eq!(b["run"]["status"], "completed", "finished by the read: {b}");
+    assert_eq!(b["ingest_jobs"].as_array().map(Vec::len), Some(1), "{b}");
+    let docs: Vec<(&str, &str, &str)> = b["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap(),
+                d["source"].as_str().unwrap(),
+                d["added_at"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        docs,
+        [
+            (
+                own.as_str(),
+                "https://help.example.nl/returns",
+                "2026-12-30T10:00:00Z"
+            ),
+            (
+                shared.as_str(),
+                "https://help.example.nl/shipping",
+                "2026-12-01T10:00:00Z"
+            ),
+        ],
+        "the run's own documents, whoever wrote them first, and only those strata still has"
+    );
+}
+
+/// CHAT-RUN-2: the read has the trigger's own guard, and its 404s name what is missing.
+#[tokio::test]
+async fn the_run_read_is_guarded_and_names_what_is_missing() {
+    let w = world(true).await;
+    let id = w.source("Help centre", true).await;
+    let (_, run) = w.trigger(KEY, &id).await;
+    let rid = run["id"].as_str().unwrap();
+    for bearer in [None, Some(WRONG)] {
+        let (s, b) = w.run(bearer, &id, rid).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            "{b}"
+        );
+    }
+    let unknown = Uuid::new_v4().to_string();
+    let (s, b) = w.run(Some(KEY), &unknown, rid).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_FOUND, "source_not_found"),
+        "{b}"
+    );
+    let (s, b) = w.run(Some(KEY), &id, &unknown).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_FOUND, "run_not_found"),
+        "{b}"
+    );
+
+    let closed = world(false).await;
+    let (s, b) = closed.run(Some(KEY), &unknown, &unknown).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::SERVICE_UNAVAILABLE, "refresh_not_configured"),
+        "{b}"
+    );
+}
+
+/// CHAT-RUN-3: a run is only ever read through the source it belongs to, in that source's tenant.
+#[tokio::test]
+async fn another_tenants_run_is_not_read_through_ones_own_source() {
+    let w = world(true).await;
+    let mine = w.source("Help centre", true).await;
+    let (leaf, _) = place(&w.e, &w.fake, w.other).await;
+    let theirs = w.source_of(w.other, leaf, "Help centre", true).await;
+    let (s, run) = w.trigger(KEY, &theirs).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{run}");
+    let (s, b) = w.run(Some(KEY), &mine, run["id"].as_str().unwrap()).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_FOUND, "run_not_found"),
         "{b}"
     );
 }
