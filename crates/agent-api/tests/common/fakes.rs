@@ -473,14 +473,22 @@ async fn ensure_bundle(
     }
     let g = lock(&m);
     match g.ensure_status {
-        0 | 200 => Json(json!({
-            "tenant_id": id,
-            "bundle": key,
-            "budget_currency": "EUR",
-            "apps": {},
-            "refused": g.ensure_refused.iter().map(|(a, r)| json!({"app": a, "reason": r})).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+        // As licences answers it: the same body with 200, or 409 when any app was refused (the others are ensured).
+        0 | 200 => (
+            if g.ensure_refused.is_empty() {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            },
+            Json(json!({
+                "tenant_id": id,
+                "bundle": key,
+                "budget_currency": "EUR",
+                "apps": {},
+                "refused": g.ensure_refused.iter().map(|(a, r)| json!({"app": a, "reason": r})).collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
         s => {
             let error = g
                 .ensure_error

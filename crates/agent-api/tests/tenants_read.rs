@@ -507,6 +507,7 @@ async fn licence_read_surfaces_app_licence_status_and_errors() {
     let rag = apps.iter().find(|r| r["app_key"] == "strata-rag").unwrap();
     assert!(rag["licence_id"].is_null());
     assert!(rag["provisioned_at"].is_null());
+    assert!(rag["refused_at"].is_null());
     assert_eq!(
         rag["last_error"], "bundle_ensure_failed: licences bundle ensure failed: timed out",
         "{body}"
@@ -569,7 +570,7 @@ async fn footprint_history_filters_lifecycle_actions() {
     assert_eq!(body["bundle"]["key"], "agent");
     assert_eq!(
         body["bundle"]["apps"],
-        json!(["inference-router", "strata-rag", "strata-ingest"])
+        json!(["strata-rag", "strata-ingest"])
     );
     let (s, body) = send(
         &e.app,
@@ -866,8 +867,5 @@ async fn portfolio_and_footprint_use_live_read_models() {
         "{fp}"
     );
     assert_eq!(fp["bundle"]["key"], "agent");
-    assert_eq!(
-        fp["bundle"]["apps"],
-        json!(["inference-router", "strata-rag", "strata-ingest"])
-    );
+    assert_eq!(fp["bundle"]["apps"], json!(["strata-rag", "strata-ingest"]));
 }

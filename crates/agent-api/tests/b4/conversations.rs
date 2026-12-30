@@ -1200,8 +1200,8 @@ async fn bound_tenant_qualifies_through_its_service_row() {
     );
 }
 
-/// A tenant with no `llm_small` service row is never served by a platform key; a test chat gets the neutral
-/// failure text and no model call.
+/// A tenant with no `llm_small` service row is never served by a platform key; a test chat is told to add a provider
+/// and no model is called.
 #[tokio::test]
 async fn unbound_qualify_of_an_unbound_tenant_fails_without_a_model_call() {
     let fx = setup_tenant("b4live-unprovisioned", false).await;
@@ -1216,7 +1216,7 @@ async fn unbound_qualify_of_an_unbound_tenant_fails_without_a_model_call() {
     .fetch_one(&fx.e.owner)
     .await
     .unwrap();
-    assert_eq!(text, agent_api::turn::TURN_FAILED);
+    assert_eq!(text, agent_api::turn::QUALIFY_UNBOUND_TEXT);
     assert_eq!(fx.llm.calls(), 0, "the model saw no request at all");
     let cases: i64 = sqlx::query_scalar(CASES)
         .bind(&conv)
@@ -1299,7 +1299,7 @@ async fn chat_profile_tells_the_tester_what_a_test_needs() {
 }
 
 #[tokio::test]
-async fn a_test_turn_of_an_unbound_tenant_replies_the_failure_text() {
+async fn a_test_turn_of_a_tenant_without_a_provider_says_to_add_one() {
     let fx = setup_tenant("tbp-unbound-turn", false).await;
     let conv = start(&fx, "test", "C-1").await;
     let (s, b) = say(&fx, &conv, "Where is my order?").await;
@@ -1308,8 +1308,8 @@ async fn a_test_turn_of_an_unbound_tenant_replies_the_failure_text() {
     let lines = agent_lines(&fx, &conv).await;
     assert_eq!(
         lines,
-        [agent_api::turn::TURN_FAILED.to_string()],
-        "never a question for an id"
+        [agent_api::turn::QUALIFY_UNBOUND_TEXT.to_string()],
+        "one answer naming what is missing: no platform model, no retry, never a question for an id"
     );
     assert_eq!(fx.llm.calls(), 0);
 }

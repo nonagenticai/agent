@@ -456,7 +456,7 @@ async fn bindings(
         out.push(Binding {
             slot,
             kind,
-            base_url: base_url.to_string(),
+            base_url: crate::providers::slots::canonical_base_url(base_url),
             model: model.to_string(),
             dims,
             key,
@@ -1462,7 +1462,7 @@ mod tests {
     #[tokio::test]
     async fn bindings_skip_platform_internal_destinations() {
         for (service, url) in [
-            ("embedding", "https://api.nonagentic.ai/inference-router"),
+            ("embedding", "https://api.nonagentic.ai:8443/embedding/v1"),
             ("reranker", "https://cache.local/v1"),
             ("llm_medium", "https://10.0.0.5/v1"),
         ] {
@@ -1481,6 +1481,11 @@ mod tests {
             binding_fields_with(&public, blocked_for(&public).await).unwrap();
         assert_eq!(slot, Slot::Embed);
         assert_eq!((base_url, model), ("https://provider.example/v1", "e-1"));
+        let gateway = "https://api.nonagentic.ai/embedding/v1";
+        let estate = endpoint("embedding", Some(gateway), Some("e-2"));
+        let (slot, base_url, model, _) =
+            binding_fields_with(&estate, blocked_for(&estate).await).unwrap();
+        assert_eq!((slot, base_url, model), (Slot::Embed, gateway, "e-2"));
         let docling = endpoint("docling", Some("https://provider.example/v1"), Some("m"));
         assert!(binding_fields_with(&docling, blocked_for(&docling).await).is_none());
         let no_model = endpoint("embedding", Some("https://provider.example/v1"), None);

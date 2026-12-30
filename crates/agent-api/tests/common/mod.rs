@@ -857,13 +857,13 @@ pub async fn insert_tenant(db: &PgPool, id: uuid::Uuid, name: &str) {
 /// the owner ruled fail closed, so a tenant that is not platform-owned gets no agent turn without a verdict row that
 /// is `active` and at most `verdict::MAX_AGE_SECONDS` old. Fixtures whose tenants run turns call this; a test that
 /// wants the gate to refuse deletes or overwrites the row.
-/// `tenant` holds all three of its app licences (inference-router, strata-rag, strata-ingest; 0216), so the
-/// app-licence backfill skips it.
+/// `tenant` holds both of its app licences (strata-rag, strata-ingest; 0216, 0313), so the app-licence backfill
+/// skips it.
 pub async fn app_licences_held(db: &PgPool, tenant: uuid::Uuid) {
     sqlx::query(
         "INSERT INTO tenant_app_licence (tenant_id, app_key, licence_id, token_id, provisioned_at) \
          SELECT $1, k, 'lic-' || k, 'tok-' || k, now() \
-           FROM unnest(ARRAY['inference-router', 'strata-rag', 'strata-ingest']) AS k \
+           FROM unnest(ARRAY['strata-rag', 'strata-ingest']) AS k \
          ON CONFLICT (tenant_id, app_key) DO UPDATE SET provisioned_at = now()",
     )
     .bind(tenant)

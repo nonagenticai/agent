@@ -215,7 +215,7 @@ tenant, job, procedure or demo data; the journey is the tenant admin's.
   template `demo_retail@1` (`POST /api/platform/connector-templates` with ops, then `.../publish`; T1 replays the fixtures; no web
   page creates one: printed as a product gap); (1) a customer signs up through the intake door and `sa` approves it
   (`POST /api/signup-approvals/{id}/approve`): the tenant, its tenant_admin identity and seat are made, and provisioning MINTS the
-  tenant's inference-router / strata-rag / strata-ingest bundle tokens from the fake licences (`BUNDLE_MINTER_*` in api and
+  tenant's strata-rag / strata-ingest bundle tokens (never inference-router: signups are BYO only) from the fake licences (`BUNDLE_MINTER_*` in api and
   daemon env; kc-fake-idp.mjs serves `POST /internal/tenants/{id}/bundles/{key}/ensure` and `.../bundle-token`; the fake LLM and
   fake strata verify them via `ps-bundle.mjs`, and refuse a bogus token as the product's smoke requires); `ta` sets the company
   profile and creates a job; (2) bind platform knowledge, upload own documents, author a procedure; (3) connect `demo_retail`
