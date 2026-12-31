@@ -7,7 +7,7 @@
 	import { fmt } from '$lib/format';
 	import type { Paged } from '$lib/api/types/core';
 	import type { Source, SourceMapping, SourceRun } from '$lib/api/types/tenant';
-	import { pagesSummary, RUN_LABELS, resyncToast, structured } from '$lib/tenant/sources';
+	import { leftSummary, pagesSummary, RUN_LABELS, resyncToast, structured } from '$lib/tenant/sources';
 	import { checkUploads, errorText, replaceSummary } from '$lib/tenant/ingest-files';
 	import { when } from '$lib/tenant/ui';
 	import Chip from '$lib/ui/Chip.svelte';
@@ -93,7 +93,9 @@
 		<span class="muted runs-hint">
 			{isFile
 				? 'Each re-sync uploads the full set of files: one ingest job per file; when every file is ingested, their documents replace the previous run’s.'
-				: 'Each run hands one ingest job to strata_ingest; its documents replace the previous run’s in the store.'}
+				: source.config.mode === 'crawl' || source.config.mode === 'sitemap'
+					? 'Each run reads the site again. Pages that are gone are removed; when many are missing at once, nothing is removed until you approve it.'
+					: 'Each run hands one ingest job to strata_ingest; its documents replace the previous run’s in the store.'}
 		</span>
 		<button
 			class="btn primary"
@@ -156,7 +158,15 @@
 							<td class="details">
 								{#if r.pages}<span class="cell-sub">{pagesSummary(r.pages)}</span>{/if}
 								{#if r.error}<span class="cell-sub err-text">{errorText(r.error)}</span>{/if}
-								{#if r.replace_report}<span class="cell-sub">{replaceSummary(r.replace_report)}</span>{/if}
+								{#if r.replace_report}<span class="cell-sub">
+										{r.pages
+											? `${fmt.n(r.replace_report.deleted)} removed`
+											: replaceSummary(r.replace_report)}
+									</span>{/if}
+								{#if leftSummary(r.pages)}<Chip
+										text={leftSummary(r.pages)}
+										variant={r.pages?.held ? 'warn' : 'muted'}
+									/>{/if}
 								{#each r.ingest_job_ids.slice(0, 3) as id (id)}<a
 										class="cell-sub"
 										href={`/admin/knowledge/jobs?id=${encodeURIComponent(id)}`}
@@ -180,7 +190,15 @@
 
 <Drawer bind:open={detailOpen} title={detailRun ? `Run ${when(detailRun.started_at)}` : 'Run'}>
 	{#if detailRun && detailOpen}
-		<RunDetail sourceId={source.id} runId={detailRun.id} />
+		<RunDetail
+			sourceId={source.id}
+			runId={detailRun.id}
+			{canWrite}
+			onchange={() => {
+				void runs.refresh();
+				onchange();
+			}}
+		/>
 	{/if}
 </Drawer>
 

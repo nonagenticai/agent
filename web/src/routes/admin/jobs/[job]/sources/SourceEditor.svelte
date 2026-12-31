@@ -17,6 +17,9 @@
 		SourceSample,
 	} from '$lib/api/types/tenant';
 	import {
+		type AuthType,
+		authChoices,
+		authOf,
 		draftDirty,
 		draftErrors,
 		draftOf,
@@ -89,7 +92,7 @@
 		purge = false;
 		previewFile = null;
 	});
-	const errors = $derived(draftErrors(draft));
+	const errors = $derived(draftErrors(draft, source));
 	$effect(() => {
 		dirty =
 			(source ? draftDirty(draft, source) : JSON.stringify(draft) !== JSON.stringify(draftOf(null))) ||
@@ -99,7 +102,7 @@
 				? draft.mapping.filter((m) => m.source_field.trim())
 				: null;
 	});
-	const uses = $derived(structured(draft.type) && draft.authType !== 'none');
+	const uses = $derived(authOf(draft) !== 'none');
 	const fields = $derived(preview?.columns ?? sample?.fields ?? []);
 	const why = $derived(canWrite ? '' : writeHint('knowledge_manager'));
 	const storeOptions = $derived(leafStores(stores));
@@ -273,6 +276,36 @@
 				</label>
 			{/if}
 		{/if}
+		{#snippet authentication(label: string)}
+			<label class="field">
+				<span class="label">{label}</span>
+				<Select
+					class="input"
+					value={authOf(draft)}
+					options={authChoices(draft.type).map(([a]) => a)}
+					labelOf={(v) => authChoices(draft.type).find(([a]) => a === v)?.[1] ?? v}
+					onchange={(v) => (draft.authType = v as AuthType)}
+				/>
+			</label>
+		{/snippet}
+		{#if draft.type === 'website'}
+			{@render authentication('Login')}
+			{#if uses}
+				<label class="field span">
+					<span class="label">Text on signed-in pages</span><input
+						class="input"
+						bind:value={draft.marker}
+						maxlength="200"
+						placeholder="Sign out"
+						aria-describedby="marker-hint"
+					/><span class="cell-sub" id="marker-hint">
+						Text that every page shows only when you are signed in, such as “Sign out”. A page without it is
+						treated as a login page and is not read, so an expired login does not replace your pages with
+						login screens.
+					</span>
+				</label>
+			{/if}
+		{/if}
 		{#if structured(draft.type)}
 			<label class="field span">
 				<span class="label">{draft.type === 'api' ? 'Endpoint URL' : 'Table URL'}</span><input
@@ -281,15 +314,7 @@
 					placeholder="https://api.lumenloom.example/v1/promotions"
 				/>
 			</label>
-			<label class="field">
-				<span class="label">Authentication</span>
-				<Select
-					class="input"
-					bind:value={draft.authType}
-					options={['none', 'bearer', 'header'] as ('none' | 'bearer' | 'header')[]}
-					labelOf={(v) => (v === 'none' ? 'None' : v === 'bearer' ? 'Bearer token' : 'API key header')}
-				/>
-			</label>
+			{@render authentication('Authentication')}
 			{#if draft.authType === 'header'}
 				<label class="field">
 					<span class="label">Header name</span><input
@@ -334,7 +359,7 @@
 					bind:value={draft.secret}
 					placeholder={source?.has_credentials
 						? 'Leave empty to keep the stored secret'
-						: 'Paste the token or key'}
+						: authChoices(draft.type).find(([a]) => a === draft.authType)?.[2]}
 				/>
 			</label>
 			{#if source?.has_credentials}
