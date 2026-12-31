@@ -330,6 +330,11 @@ async fn forwards_to_each_products_inbound_path_with_secret_and_x_headers() {
             .header("content-type", "application/json")
             .header("x-telegram-bot-api-secret-token", "test-secret")
             .header("x-second-auth", "two")
+            .header("x-forwarded-for", "203.0.113.7, 10.0.0.1")
+            .header("x-real-ip", "203.0.113.8")
+            .header("cf-connecting-ip", "198.51.100.9")
+            .header("true-client-ip", "203.0.113.6")
+            .header("forwarded", "for=203.0.113.5")
             .header("authorization", "Bearer dropped")
             .body(body.clone())
             .send()
@@ -351,6 +356,18 @@ async fn forwards_to_each_products_inbound_path_with_secret_and_x_headers() {
             Some("test-secret")
         );
         assert_eq!(got.header("x-second-auth"), Some("two"));
+        for spoofed in [
+            "cf-connecting-ip",
+            "x-real-ip",
+            "x-forwarded-for",
+            "true-client-ip",
+            "forwarded",
+        ] {
+            assert!(
+                got.header(spoofed).is_none(),
+                "{product:?}: spoofed client-IP header {spoofed} must not reach the product"
+            );
+        }
         assert!(
             got.header("authorization").is_none(),
             "non-X auth headers are not forwarded"
@@ -707,6 +724,24 @@ async fn trusted_cidrs_allow_list_is_enforced_only_when_configured() {
     let r = post_update(&c, &base, BIND_A, &update(3)).await;
     assert_eq!(r.status(), 403);
     assert_eq!(cap.lock().unwrap().len(), 1);
+
+    // X-Forwarded-For / X-Real-IP cannot spoof the allow-list: only CF-Connecting-IP from a trusted peer counts
+    let r = c
+        .post(format!("{base}/api/telegram/webhook/{BIND_A}"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "test-secret")
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-real-ip", "203.0.113.9")
+        .body(update(4))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        cap.lock().unwrap().len(),
+        1,
+        "spoofed X-Forwarded-For / X-Real-IP is not forwarded"
+    );
 
     // empty allow-list (default): off, the peer is accepted
     let base = spawn_ingress(state(

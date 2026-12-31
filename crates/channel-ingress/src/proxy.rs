@@ -48,17 +48,33 @@ pub fn upstream_url(route: &Route, kind: &str, binding_id: &str) -> String {
 }
 
 /// The headers forwarded to a product: `Content-Type` and every `X-*` header (which includes
-/// `X-Telegram-Bot-Api-Secret-Token` and any other provider auth header). Transport headers, `Host`,
-/// `Content-Length` and `Authorization` are not forwarded (the products authenticate by the provider secret header).
+/// `X-Telegram-Bot-Api-Secret-Token` and any other provider auth header), except the client-IP headers a caller
+/// may have shaped. Transport headers, `Host`, `Content-Length` and `Authorization` are not forwarded (the
+/// products authenticate by the provider secret header).
+///
+/// Client-IP headers (`CF-Connecting-IP`, `X-Real-IP`, `X-Forwarded-For`, `True-Client-IP`, `Forwarded`) are
+/// stripped: products read them as the visitor's address (e.g. agent-api's `site_channel::raw_ip`), and a caller
+/// must not be able to spoof what the product records. The ingress's verified client IP is deliberately not
+/// rewritten into them; a product that needs the verified address gets it through an explicit contract, not a
+/// header any caller can shadow.
 pub fn forward_headers(src: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in src {
         let keep = name == header::CONTENT_TYPE || name.as_str().starts_with("x-");
-        if keep && !is_hop_by_hop(name.as_str()) {
+        if keep && !is_hop_by_hop(name.as_str()) && !is_client_ip_header(name.as_str()) {
             out.append(name.clone(), value.clone());
         }
     }
     out
+}
+
+/// A header that names the caller's IP (as opposed to a provider auth header such as
+/// `X-Telegram-Bot-Api-Secret-Token`). Never forwarded across the ingress.
+fn is_client_ip_header(name: &str) -> bool {
+    matches!(
+        name,
+        "cf-connecting-ip" | "x-real-ip" | "x-forwarded-for" | "true-client-ip" | "forwarded"
+    )
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -283,6 +299,14 @@ mod tests {
             HeaderValue::from_static("test-secret"),
         );
         src.insert("x-other-auth", HeaderValue::from_static("other"));
+        src.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.9"));
+        src.insert("x-real-ip", HeaderValue::from_static("203.0.113.8"));
+        src.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, 10.0.0.1"),
+        );
+        src.insert("true-client-ip", HeaderValue::from_static("203.0.113.6"));
+        src.insert("forwarded", HeaderValue::from_static("for=203.0.113.5"));
         src.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer nope"),
@@ -297,6 +321,18 @@ mod tests {
             "test-secret"
         );
         assert_eq!(out.get("x-other-auth").unwrap(), "other");
+        for stripped in [
+            "cf-connecting-ip",
+            "x-real-ip",
+            "x-forwarded-for",
+            "true-client-ip",
+            "forwarded",
+        ] {
+            assert!(
+                out.get(stripped).is_none(),
+                "client-IP header {stripped} must not be forwarded"
+            );
+        }
         assert!(out.get(header::AUTHORIZATION).is_none());
         assert!(out.get(header::HOST).is_none());
         assert!(out.get(header::CONTENT_LENGTH).is_none());

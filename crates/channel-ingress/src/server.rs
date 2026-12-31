@@ -84,28 +84,39 @@ async fn readyz(State(st): State<AppState>) -> axum::Json<serde_json::Value> {
     }))
 }
 
-/// The caller's IP: `CF-Connecting-IP` (set by Cloudflare in front of the ingress), else `X-Real-IP`, else the first
-/// `X-Forwarded-For` entry, else the socket peer. Proxy headers are trustworthy only while the ingress is reachable
-/// only through that proxy (or the default-off `INGRESS_TRUSTED_CIDRS` is unused).
-pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    for name in ["cf-connecting-ip", "x-real-ip"] {
-        if let Some(ip) = headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+/// The peers allowed to set `CF-Connecting-IP`: loopback, RFC1918, link-local, IPv6 unique-local, and the
+/// 100.64/10 shared range (the cluster, tailnet and cloudflared path). Mirrors agent-api's web chat guard
+/// (`crates/agent-api/src/channels/webchat.rs`): a public peer is a client talking to the ingress directly, so its
+/// header is a claim, not an observation.
+fn trusted_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
-    if let Some(ip) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+}
+
+/// The caller's IP for the allow-list and the per-IP rate-limit key: `CF-Connecting-IP` (set by Cloudflare, which
+/// overwrites a client's own) only when the socket peer is a trusted proxy, else the socket peer itself.
+/// `X-Forwarded-For` and `X-Real-IP` are never trusted: from an untrusted peer they would let a client spoof the
+/// allow-list or rotate its rate-limit key; even behind the proxy Cloudflare owns `CF-Connecting-IP`, not them.
+/// `to_canonical` folds an IPv4-mapped `::ffff:a.b.c.d` peer into its IPv4 address for both trust and the key.
+pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    let peer = peer.ip().to_canonical();
+    if trusted_proxy(peer)
+        && let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
     {
-        return ip;
+        return ip.to_canonical();
     }
-    peer.ip()
+    peer
 }
 
 async fn webhook(
@@ -212,34 +223,71 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse::<IpAddr>().unwrap()
+    }
+
     #[test]
-    fn client_ip_prefers_cloudflare_then_real_ip_then_forwarded_then_peer() {
-        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+    fn client_ip_honours_cloudflare_only_behind_a_trusted_proxy() {
+        let public: SocketAddr = "192.0.2.9:4000".parse().unwrap();
+        let private: SocketAddr = "10.1.2.3:4000".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let shared: SocketAddr = "100.70.1.2:4000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:10.0.0.5]:4000".parse().unwrap();
         let mut h = HeaderMap::new();
-        assert_eq!(client_ip(&h, peer), "127.0.0.1".parse::<IpAddr>().unwrap());
+        // X-Forwarded-For and X-Real-IP are never trusted, not even from a trusted peer
         h.insert(
             "x-forwarded-for",
             HeaderValue::from_static("198.51.100.2, 203.0.113.1"),
         );
-        assert_eq!(
-            client_ip(&h, peer),
-            "198.51.100.2".parse::<IpAddr>().unwrap()
-        );
         h.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
-        assert_eq!(
-            client_ip(&h, peer),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
-        );
-        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
-        assert_eq!(
-            client_ip(&h, peer),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
-        );
-        // an unparseable CF header falls through rather than refusing the request
+        assert_eq!(client_ip(&h, public), ip("192.0.2.9"));
+        assert_eq!(client_ip(&h, private), ip("10.1.2.3"));
+        assert_eq!(client_ip(&h, loopback), ip("127.0.0.1"));
+        // CF-Connecting-IP is trusted from the proxy path only: a public peer cannot spoof it
+        h.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.4"));
+        assert_eq!(client_ip(&h, public), ip("192.0.2.9"));
+        assert_eq!(client_ip(&h, private), ip("198.51.100.4"));
+        assert_eq!(client_ip(&h, loopback), ip("198.51.100.4"));
+        assert_eq!(client_ip(&h, shared), ip("198.51.100.4"));
+        assert_eq!(client_ip(&h, mapped), ip("198.51.100.4"));
+        // an unparseable CF header falls back to the peer rather than refusing the request
         h.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
-        assert_eq!(
-            client_ip(&h, peer),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(client_ip(&h, private), ip("10.1.2.3"));
+        h.insert("cf-connecting-ip", HeaderValue::from_static("2001:db8::1"));
+        assert_eq!(client_ip(&h, private), ip("2001:db8::1"));
+        // a mapped IPv4 loopback peer is canonicalised and trusts the header too
+        let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:4000".parse().unwrap();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.4"));
+        assert_eq!(client_ip(&h, mapped_loopback), ip("198.51.100.4"));
+    }
+
+    #[test]
+    fn trusted_proxies_are_the_private_and_platform_ranges() {
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.4.2",
+            "192.168.1.2",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(trusted_proxy(ip(addr)), "{addr}");
+        }
+        for addr in [
+            "192.0.2.9",
+            "203.0.113.1",
+            "198.51.100.1",
+            "8.8.8.8",
+            "100.63.0.1",
+            "100.128.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(!trusted_proxy(ip(addr)), "{addr}");
+        }
     }
 }

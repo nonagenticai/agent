@@ -95,10 +95,12 @@ registry also owns per-binding kind expansion (Slack, WhatsApp, email), per-tena
 ## Forwarding
 
 `POST` with the raw request body; headers forwarded are `Content-Type` and every `X-*` request header (this includes
-`X-Telegram-Bot-Api-Secret-Token` and any other provider auth header). `Host`, `Content-Length`, `Authorization`,
-`User-Agent` and hop-by-hop headers are not forwarded. The client is `reqwest` (HTTP/1.1 + HTTP/2, streaming response
-body relayed for 2xx), connects within 5 s, follows no redirects, ignores proxies, and bounds one call by
-`INGRESS_UPSTREAM_TIMEOUT_S` (default 30).
+`X-Telegram-Bot-Api-Secret-Token` and any other provider auth header), **except client-IP headers**: `CF-Connecting-IP`,
+`X-Real-IP`, `X-Forwarded-For`, `True-Client-IP` and `Forwarded` are stripped before forwarding, so a caller cannot
+spoof the client address a product records (e.g. agent-api's `site_channel::raw_ip`). `Host`, `Content-Length`,
+`Authorization`, `User-Agent` and hop-by-hop headers are not forwarded. The client is `reqwest` (HTTP/1.1 + HTTP/2,
+streaming response body relayed for 2xx), connects within 5 s, follows no redirects, ignores proxies, and bounds one
+call by `INGRESS_UPSTREAM_TIMEOUT_S` (default 30).
 
 | `product` | Inbound path appended to `target_url` | Product verifies |
 |---|---|---|
@@ -131,10 +133,12 @@ not recorded in the edge dedupe, so the retry is forwarded again.
 1. **Kind**: only `telegram`; any other `/api/{kind}/webhook/{id}` is `404` (`{"ok":false,"error_code":404,…}`).
 2. **Optional IP allow-list** (`INGRESS_TRUSTED_CIDRS`, comma/whitespace separated IPv4/IPv6 CIDRs; empty = off).
    Default is **off** because Cloudflare fronts the host: the socket peer is the tunnel/proxy, not Telegram. When
-   configured, the client IP is taken from `CF-Connecting-IP`, else `X-Real-IP`, else the first `X-Forwarded-For`
-   entry, else the socket peer; a missing or non-matching IP is `403`. Only enable it when those headers are
-   trustworthy (ingress reachable only through the proxy) or on a direct path. Example Telegram ranges: `149.154.160.0/20`,
-   `91.108.4.0/22`.
+   configured, the client IP is `CF-Connecting-IP` **only when the socket peer is a trusted proxy** (loopback,
+   RFC1918, link-local, IPv6 unique-local, or `100.64/10` — the in-cluster/cloudflared path, the same guard as
+   agent-api's web chat), else the socket peer itself. `X-Forwarded-For` and `X-Real-IP` are ignored: from an
+   untrusted peer they would spoof the allow-list or rotate the rate-limit key, and Cloudflare owns
+   `CF-Connecting-IP`, not those. A missing or non-matching IP is `403`. Example Telegram ranges:
+   `149.154.160.0/20`, `91.108.4.0/22`.
 3. **Per-IP token bucket** (`INGRESS_RATE_PER_IP_BURST` default 120, `INGRESS_RATE_PER_IP_PER_SEC` default 60):
    exhausted → `429` with `Retry-After` and Telegram's `{"ok":false,"error_code":429,"description":"Too Many Requests:
    retry after N","parameters":{"retry_after":N}}` body. The IP key is the same client IP as above.
