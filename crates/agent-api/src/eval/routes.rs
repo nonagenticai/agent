@@ -542,7 +542,8 @@ async fn import_cases(
             ),
         ));
     }
-    let mut prepared: Vec<NewCase> = Vec::with_capacity(input.cases.len());
+    // No pre-allocation from the request length: the Vec grows as the bounded loop above pushes.
+    let mut prepared: Vec<NewCase> = Vec::new();
     for case in input.cases {
         let tags = case.tags.unwrap_or_default();
         let source = case.source.unwrap_or_else(|| "handwritten".to_owned());
@@ -577,7 +578,7 @@ async fn import_cases(
                 .into(),
         ));
     }
-    let mut views: Vec<store::CaseView> = Vec::with_capacity(prepared.len());
+    let mut views: Vec<store::CaseView> = Vec::new();
     for new in &prepared {
         let row = store::insert_case(&mut tx, inst.id, new).await?;
         views.push(row.view());
