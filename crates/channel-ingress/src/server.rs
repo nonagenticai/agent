@@ -280,8 +280,9 @@ mod tests {
             ip("fd00::1"),
             ip("fe80::1"),
         ];
+        // No value in the panic message: the address is not logged (CodeQL cleartext-logging).
         for addr in trusted {
-            assert!(trusted_proxy(addr), "{addr}");
+            assert!(trusted_proxy(addr));
         }
         let public = [
             ip("192.0.2.9"),
@@ -293,7 +294,7 @@ mod tests {
             ip("2001:db8::1"),
         ];
         for addr in public {
-            assert!(!trusted_proxy(addr), "{addr}");
+            assert!(!trusted_proxy(addr));
         }
     }
 }
