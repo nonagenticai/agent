@@ -46,11 +46,14 @@ const run = (over: Partial<SourceRun> = {}): SourceRun => ({
 	replace_report: { deleted: 0, already_gone: 0, kept_shared: 0, failed: [] },
 	...over,
 });
-const page = (id: string): LeftPage => ({
+const page = (id: string, over: Partial<LeftPage> = {}): LeftPage => ({
 	id,
 	title: `Page ${id}`,
 	source: `https://help.example.nl/${id}`,
 	added_at: '2026-12-01T10:00:00Z',
+	why: 'not_delivered',
+	store: null,
+	...over,
 });
 const detail = (left: LeftPage[], over: Partial<SourceRun> = {}): SourceRunDetail => ({
 	run: run(over),
@@ -82,7 +85,7 @@ describe('left pages of a run', () => {
 		const onchange = await show(true);
 		const box = within(screen.getByTestId('left-pages'));
 		expect(box.getByText('Removals waiting for your approval')).toBeTruthy();
-		expect(box.getByText(/missed 3 of the 4 pages/)).toBeTruthy();
+		expect(box.getByText(/^3 of the 4 pages/)).toBeTruthy();
 		await fireEvent.click(box.getByLabelText('Page b'));
 		await fireEvent.click(box.getByLabelText('Page d'));
 		await fireEvent.click(box.getByRole('button', { name: 'Remove 2 pages…' }));
@@ -116,14 +119,39 @@ describe('left pages of a run', () => {
 		expect(screen.getByTestId('removed-pages').textContent).toContain('1 page removed');
 	});
 
-	it('words held, kept and the outcome', () => {
+	it('sends a long selection in parts', async () => {
+		const many = Array.from({ length: 1001 }, (_, i) => page(`p${i}`));
+		api.sourceRun.mockResolvedValue(detail(many));
+		api.removeSourcePages.mockResolvedValue({ deleted: 500, already_gone: 0, kept_shared: 0, failed: [] });
+		await show(true);
+		const box = within(screen.getByTestId('left-pages'));
+		await fireEvent.click(box.getByLabelText('Select all'));
+		await fireEvent.click(box.getByText('Remove 1001 pages…'));
+		await fireEvent.click(box.getByText('Remove 1001 pages'));
+		await settle();
+		expect(api.removeSourcePages.mock.calls.map((c) => c[2].length)).toEqual([500, 500, 1]);
+	});
+
+	it('words why pages wait, and the outcome', () => {
 		const base = { total: 1, by_status: {} };
-		expect(leftNotices(null)).toEqual([]);
-		expect(leftSummary(base)).toBe('');
-		const kept = { ...base, kept: { unclaimed: 1, other_walks: 1 } };
-		expect(leftNotices(kept)[0]!.text).toMatch(/^2 pages were not found/);
-		expect(leftSummary(kept)).toBe('Some pages were kept to be safe');
-		expect(leftSummary(run().pages)).toBe('Removals waiting for approval');
+		expect(leftNotices(null, [])).toEqual([]);
+		expect(leftSummary(run({ pages: base }))).toBe('');
+		const capped = leftNotices({ ...base, complete: false }, [page('a')]);
+		expect(capped[0]!.text).toContain('not have been looked at');
+		const titles = leftNotices(base, [
+			page('a', { why: 'untracked' }),
+			page('b', { why: 'other_store', store: 'Old' }),
+			page('c', { why: 'other_store', store: 'Old' }),
+			page('d', { why: 'earlier_crawl' }),
+		]).map((x) => x.title);
+		expect(titles).toEqual([
+			'1 page from before pages were tracked',
+			'1 page from an earlier crawl',
+			'2 pages in the previous store',
+		]);
+		const report = { deleted: 0, already_gone: 0, kept_shared: 0, failed: [], to_review: 2 };
+		expect(leftSummary(run({ pages: null, replace_report: report }))).toBe('2 pages to review');
+		expect(leftSummary(run())).toBe('Removals waiting for approval');
 		expect(removedToast({ deleted: 1, already_gone: 0, kept_shared: 1, failed: ['x'] })).toBe(
 			'1 page removed. 1 kept: another source or an upload uses the same text. 1 could not be removed; try again.',
 		);

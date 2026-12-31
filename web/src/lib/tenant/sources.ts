@@ -2,6 +2,7 @@
 // onto the U1 fixture types: mapping targets come from the job's effective ontology (`MappingTarget`).
 import type {
 	KnowledgeStore,
+	LeftPage,
 	MappingTarget,
 	ReplaceReport,
 	RunPages,
@@ -293,34 +294,67 @@ export interface LeftNotice {
 	text: string;
 }
 
-/** What strata_ingest held back or kept in a run, in plain words. */
-export function leftNotices(p: RunPages | null): LeftNotice[] {
+/** Why pages wait for a person, in plain words: what the run held back, what it did not see, and where pages come from. */
+export function leftNotices(p: RunPages | null, pages: LeftPage[]): LeftNotice[] {
 	const out: LeftNotice[] = [];
+	const n = (why: LeftPage['why']) => pages.filter((x) => x.why === why).length;
+	const some = (c: number) => (c === 1 ? '1 page' : `${c} pages`);
 	if (p?.held)
 		out.push({
 			kind: 'gap',
 			title: 'Removals waiting for your approval',
 			text:
-				`This run missed ${p.held.to_remove} of the ${p.held.known} pages it knew. That many at once can mean ` +
-				'the site had a problem, so nothing was removed. Select the pages that are really gone and remove them.',
+				`${p.held.to_remove} of the ${p.held.known} pages this source had are gone from the site according to this run. ` +
+				'That many at once can mean the site had a problem, so nothing was removed. Remove the pages that are really gone.',
 		});
-	const kept = p?.kept ? p.kept.unclaimed + p.kept.other_walks : 0;
-	if (kept > 0)
+	if (p?.complete === false && n('not_delivered'))
 		out.push({
 			kind: 'info',
-			title: 'Pages kept to be safe',
+			title: 'This run did not see the whole site',
 			text:
-				`${kept} page${kept === 1 ? ' was' : 's were'} not found by this run, but came from another list of pages ` +
-				'or from earlier settings of this source. They are no longer updated. Remove them here if they are not needed.',
+				'It reached its page limit, or a page could not be opened. Pages in this list may simply not have been ' +
+				'looked at: do not take them for deleted.',
+		});
+	if (n('untracked'))
+		out.push({
+			kind: 'info',
+			title: `${some(n('untracked'))} from before pages were tracked`,
+			text: 'They were added by an older version, so no re-sync updates or removes them.',
+		});
+	if (n('earlier_crawl'))
+		out.push({
+			kind: 'info',
+			title: `${some(n('earlier_crawl'))} from an earlier crawl`,
+			text: 'This source now reads a list of pages. These are not on it, and no re-sync updates or removes them.',
+		});
+	if (n('other_store'))
+		out.push({
+			kind: 'gap',
+			title: `${some(n('other_store'))} in the previous store`,
+			text:
+				'This source now writes to another store. The old copies are still used in answers wherever that store is ' +
+				'used, and no re-sync updates or removes them.',
 		});
 	return out;
 }
 
 /** The runs list's one line about pages that need a look; '' when there are none. */
-export function leftSummary(p: RunPages | null): string {
-	if (p?.held) return 'Removals waiting for approval';
-	return leftNotices(p).length ? 'Some pages were kept to be safe' : '';
+export function leftSummary(r: Pick<SourceRun, 'pages' | 'replace_report'>): string {
+	if (r.pages?.held) return 'Removals waiting for approval';
+	const n = r.replace_report?.to_review ?? 0;
+	return n ? `${n} page${n === 1 ? '' : 's'} to review` : '';
 }
+
+/** Most pages one removal request takes. */
+export const REMOVE_BATCH = 500;
+
+/** Two removal reports as one. */
+export const addReports = (a: ReplaceReport, b: ReplaceReport): ReplaceReport => ({
+	deleted: a.deleted + b.deleted,
+	already_gone: a.already_gone + b.already_gone,
+	kept_shared: a.kept_shared + b.kept_shared,
+	failed: [...a.failed, ...b.failed],
+});
 
 /** The toast after a person removed left pages. */
 export function removedToast(r: ReplaceReport): string {

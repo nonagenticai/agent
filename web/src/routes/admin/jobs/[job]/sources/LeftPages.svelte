@@ -1,11 +1,11 @@
 <script lang="ts">
-	// The pages a crawl or sitemap run did not find again but left in the knowledge: a held-back large removal, or
-	// pages strata_ingest could not be sure about. A knowledge manager picks the ones that are really gone; exactly
-	// those are removed, never what a later crawl finds.
+	// Pages still in the knowledge that no re-sync removes by itself: a held-back large removal, pages the run did not
+	// see, pages from an earlier crawl or in the previous store. A knowledge manager picks the ones to remove; exactly
+	// those go, never what a later crawl finds.
 	import { api, guard } from '$lib/app.svelte';
 	import { writeHint } from '$lib/auth/roles';
 	import type { LeftPage, ReplaceReport, SourceRun } from '$lib/api/types/tenant';
-	import { leftNotices, removedToast } from '$lib/tenant/sources';
+	import { addReports, leftNotices, REMOVE_BATCH, removedToast } from '$lib/tenant/sources';
 	import { when } from '$lib/tenant/ui';
 	import Callout from '$lib/ui/Callout.svelte';
 
@@ -29,7 +29,7 @@
 	// a reload may drop pages from the list: never send one that is not shown
 	const chosen = $derived(pages.filter((p) => picked.includes(p.id)).map((p) => p.id));
 	const all = $derived(chosen.length === pages.length);
-	const notices = $derived(leftNotices(run.pages));
+	const notices = $derived(leftNotices(run.pages, pages));
 	const count = (n: number) => `${n} page${n === 1 ? '' : 's'}`;
 
 	async function remove() {
@@ -37,10 +37,14 @@
 		const box: { report: ReplaceReport | null } = { report: null };
 		const ok = await guard(
 			async () => {
-				box.report = await api().removeSourcePages(sourceId, run.id, chosen);
+				const ids = [...chosen];
+				for (let i = 0; i < ids.length; i += REMOVE_BATCH) {
+					const r = await api().removeSourcePages(sourceId, run.id, ids.slice(i, i + REMOVE_BATCH));
+					box.report = box.report ? addReports(box.report, r) : r;
+				}
 			},
 			() => (box.report ? removedToast(box.report) : 'Pages removed.'),
-			'Not removed',
+			'Not all pages were removed',
 		);
 		busy = false;
 		asking = false;
@@ -51,13 +55,13 @@
 </script>
 
 <section class="left" data-testid="left-pages">
-	<h4>Pages not found again <span class="muted">({pages.length})</span></h4>
+	<h4>Pages to review <span class="muted">({pages.length})</span></h4>
 	{#each notices as n (n.title)}
 		<Callout kind={n.kind} title={n.title}><span>{n.text}</span></Callout>
 	{/each}
 	<p class="muted">
-		These pages are still in the knowledge and are still used in answers. A page can be missing because it was
-		deleted, but also because the site did not answer. Open a page to check it before you remove it.
+		These pages are still in the knowledge and are still used in answers, but this run did not deliver them.
+		That does not prove they are gone from the site. Open a page to check it before you remove it.
 	</p>
 	<label class="check">
 		<input
@@ -82,7 +86,7 @@
 					>
 						{p.source}
 					</a>{:else}<span class="cell-sub mono">{p.source}</span>{/if}
-				<span class="cell-sub">added {when(p.added_at)}</span>
+				<span class="cell-sub">added {when(p.added_at)}{p.store ? ` · in store ${p.store}` : ''}</span>
 			</li>
 		{/each}
 	</ul>
@@ -90,7 +94,7 @@
 		<div class="callout err" role="alertdialog" aria-label="Remove pages">
 			<strong>Remove {count(chosen.length)} from the knowledge?</strong>
 			<span>
-				The agent stops using them at once. A page that still exists comes back with the next re-sync.
+				The agent stops using them at once. A page the source still reads comes back with the next re-sync.
 			</span>
 			<span>
 				<button class="btn sm danger" type="button" disabled={busy} onclick={remove}>

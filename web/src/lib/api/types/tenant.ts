@@ -974,6 +974,8 @@ export interface ReplaceReport {
 	kept_shared: number;
 	/** Document ids that could not be deleted; retried on the next completed run. */
 	failed: string[];
+	/** Pages that wait for a person (`SourceRunDetail.left_pages`); absent when none. */
+	to_review?: number;
 }
 
 /** A crawl's or sitemap's pages. */
@@ -984,15 +986,24 @@ export interface RunPages {
 	held?: { known: number; to_remove: number };
 	/** Pages left in place: no crawl (`unclaimed`) or only another crawl of the source (`other_walks`) found them before. */
 	kept?: { unclaimed: number; other_walks: number };
+	/** False: the run did not see the whole site (a page limit, or a page that could not be opened). */
+	complete?: boolean;
 }
 
-/** A page still in the knowledge that the source's newest crawl or sitemap run did not deliver. */
+/** Why a page waits for a person: the run did not deliver it, strata_ingest does not know it, it came from an earlier
+ * crawl of a source that now lists URLs, or it is in the store the source used before. */
+export type LeftWhy = 'not_delivered' | 'untracked' | 'earlier_crawl' | 'other_store';
+
+/** A page still in the knowledge that a person may remove. */
 export interface LeftPage {
 	/** The strata_rag document id. */
 	id: string;
 	title: string;
 	source: string;
 	added_at: Iso;
+	why: LeftWhy;
+	/** `other_store`: that store's label. */
+	store: string | null;
 }
 
 export interface SourceRun {
@@ -1020,7 +1031,7 @@ export interface SourceRunDetail {
 	run: SourceRun;
 	ingest_jobs: IngestJob[];
 	documents: KnowledgeDocument[];
-	/** Newest crawl or sitemap run only; else empty. */
+	/** Pages that wait for a person, on the source's newest run that saw its pages; else empty. */
 	left_pages: LeftPage[];
 }
 

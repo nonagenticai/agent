@@ -287,7 +287,8 @@ export type TenantApi = {
 	sourceRun(sourceId: string, runId: string): Promise<SourceRunDetail>;
 	/**
 	 * `POST /api/jobs/{job}/sources/{id}/runs/{run}/remove-pages` (knowledge_manager) — removes exactly these
-	 * `left_pages` of the source's newest run. 409 run_in_progress, run_superseded, pages_changed.
+	 * `left_pages` of the run (at most 1000). 409 run_in_progress, pages_being_removed, run_superseded,
+	 * pages_changed.
 	 */
 	removeSourcePages(sourceId: string, runId: string, documentIds: string[]): Promise<ReplaceReport>;
 	/**
