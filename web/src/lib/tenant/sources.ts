@@ -309,7 +309,7 @@ const BLOCKED: Record<LeftBlocked, LeftNotice> = {
 	failed: {
 		kind: 'gap',
 		title: 'The last removal did not finish',
-		text: 'Select its pages below and remove them again to finish it, or re-sync the source.',
+		text: 'Select its pages below and remove them again to finish it. If an upload or another source uses one of them by now, re-sync the source instead and review its pages on the new run.',
 	},
 	unavailable: {
 		kind: 'gap',

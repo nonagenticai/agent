@@ -2060,7 +2060,8 @@ async fn left_at_the_end(
 /// knowledge: `{deleted, already_gone, kept_shared, failed}`. The picked set is checked against what is left NOW, and
 /// nothing outside it is touched: 409 `run_in_progress` while a re-sync runs (it may be delivering these pages again),
 /// `pages_being_removed` while another removal runs, `run_superseded` when a newer run saw the pages, `pages_changed`
-/// when one of them is no longer under review, `removal_unavailable` when one cannot be removed now. The pages
+/// when one of them is no longer under review, `removal_unavailable` when one cannot be removed now, `removal_shared`
+/// when this would finish a failed removal and another source or an upload uses one of its pages by now. The pages
 /// strata_ingest keeps track of are removed by strata_ingest, which then forgets them; those it does not know, those in
 /// the previous store and those from an earlier crawl of a source that lists URLs now are deleted here. A page another
 /// source or an upload shares is kept. The source is claimed for the duration, so no re-sync starts halfway. What is
@@ -2147,21 +2148,36 @@ async fn plan(
             .into(),
         ));
     }
-    let ids: Vec<String> = picked.iter().map(Uuid::to_string).collect();
+    // a failed approval is finished whole: a picked page of it takes the others along
+    let resumed: BTreeSet<Uuid> = if picked.iter().any(|d| left[d].why.by_ingest()) {
+        review.resume.iter().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let ids: Vec<String> = picked.union(&resumed).map(Uuid::to_string).collect();
     let elsewhere = held_elsewhere(st, ctx, src.id, &ids).await?;
     // uploads into the current store and into the store a page was left in
     let uploaded = held_by_uploads(st, ctx, None).await?;
-    let (shared, targets): (Vec<Uuid>, Vec<Uuid>) = picked.into_iter().partition(|d| {
+    let in_use = |d: &Uuid| {
         let d = d.to_string();
         elsewhere.contains(&d) || uploaded.contains(&d)
-    });
+    };
+    // strata_rag gives a later upload with the same text the crawled page's document, and strata_ingest cannot leave
+    // one page out of an approval it already has
+    if resumed.iter().any(in_use) {
+        return Err(ApiError::Conflict(
+            "removal_shared",
+            "An upload or another source now uses a page of the removal that did not finish, so it cannot be finished. \
+             Nothing more was removed. Re-sync the source, then review its pages on the new run."
+                .into(),
+        ));
+    }
+    let (shared, targets): (Vec<Uuid>, Vec<Uuid>) = picked.into_iter().partition(in_use);
     let (mut by_ingest, here): (Vec<Uuid>, Vec<Uuid>) =
         targets.into_iter().partition(|d| left[d].why.by_ingest());
-    if !by_ingest.is_empty() {
-        for d in &review.resume {
-            if !by_ingest.contains(d) {
-                by_ingest.push(*d);
-            }
+    for d in resumed {
+        if !by_ingest.contains(&d) {
+            by_ingest.push(d);
         }
     }
     drop(left);

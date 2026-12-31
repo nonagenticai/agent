@@ -1190,6 +1190,55 @@ async fn a_failed_removal_is_resumed() {
 }
 
 #[tokio::test]
+async fn a_failed_removal_is_not_resumed_once_something_else_uses_its_page() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b, c) = (doc_id(), doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b, &c], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 2, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b, &c], kept, json!({"removed": 0}))
+        .await;
+    lock(&w.fake.ingest).removals_fail = 3;
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b, &c]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(w.run_detail(&id, &run).await["left_blocked"], "failed");
+    // the text of c came in again elsewhere meanwhile: strata_rag gave it c's document
+    let other = w.create(w.website("Other site")).await;
+    w.completed_run(&other, &[&c]).await;
+    let sent = || {
+        let all = w.fake.ingest_requests();
+        all.iter()
+            .filter(|r| {
+                r.method == "POST" && (r.path.ends_with("/removals") || r.path.ends_with("/retry"))
+            })
+            .count()
+    };
+    let before = sent();
+    // picking b alone would take c along, and picking c must not report it as kept while the approval stays open
+    let picks: [&[&str]; 3] = [&[&b], &[&c], &[&b, &c]];
+    for picked in picks {
+        let (s, e) = w.remove_pages(&w.km, &id, &run, picked).await;
+        assert_eq!(
+            (s, code(&e)),
+            (StatusCode::CONFLICT, "removal_shared"),
+            "{e}"
+        );
+    }
+    assert_eq!(sent(), before, "strata_ingest is not asked to go on");
+    assert!(w.has_doc(&a) && w.has_doc(&b) && w.has_doc(&c));
+    let begun: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE action = 'source.pages_removal' AND resource_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(begun, 1, "only the removal that failed");
+}
+
+#[tokio::test]
 async fn a_page_ingest_did_not_really_remove_is_not_called_removed() {
     let w = world().await;
     let id = w.create(crawl_of(&w, "Help centre")).await;
