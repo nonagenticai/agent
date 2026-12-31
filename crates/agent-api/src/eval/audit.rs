@@ -223,11 +223,8 @@ pub fn checklist(
     );
 
     let guard = judge_guard_control(instrument, metrics);
-    let guard_item = item(
-        "judge_guard",
-        guard["status"].as_str().unwrap_or("n/a"),
-        guard,
-    );
+    let guard_status = guard["status"].as_str().unwrap_or("n/a").to_owned();
+    let guard_item = item("judge_guard", &guard_status, guard);
 
     let digest = item(
         "digest_matches",

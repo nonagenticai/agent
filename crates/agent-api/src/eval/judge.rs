@@ -202,11 +202,12 @@ fn judge_messages(req: &JudgeRequest<'_>) -> Result<(&'static str, String), Grad
     let candidate = grade::as_text(req.output);
     match req.grader_kind {
         "pairwise" => {
-            let reference = req.expected.as_ref().map(grade::as_text).ok_or_else(|| {
-                GradingError::MissingAnswerKey {
-                    key: req.metric_key.to_owned(),
-                }
-            })?;
+            let reference =
+                req.expected
+                    .map(grade::as_text)
+                    .ok_or_else(|| GradingError::MissingAnswerKey {
+                        key: req.metric_key.to_owned(),
+                    })?;
             let rubric = req.rubric.map(str::trim).unwrap_or("");
             let user = if rubric.is_empty() {
                 pairwise_user_message(req.input, &reference, &candidate)
