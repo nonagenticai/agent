@@ -257,15 +257,6 @@ pub fn check_judge_not_subject(
     Ok(())
 }
 
-/// Read the answer key as text, or fail as [`GradingError::MissingAnswerKey`].
-fn key_text(key: &str, expected: Option<&Value>) -> Result<String, GradingError> {
-    expected
-        .map(as_text)
-        .ok_or_else(|| GradingError::MissingAnswerKey {
-            key: key.to_owned(),
-        })
-}
-
 /// Collect every string inside `value` (object keys excluded).
 fn strings_of(value: &Value, out: &mut Vec<String>) {
     match value {
@@ -334,7 +325,23 @@ pub fn grade_deterministic(
 
     match check {
         "exact" | "contains" | "label" => {
-            let wanted = normalise(&key_text(key, expected)?);
+            // A `field` grader compares the output at that path: when the answer key is an object map, the
+            // expected value is the key at the same path (or `value`), as in the `field`/`handover` arm.
+            let key_value = match (field.map(str::trim).filter(|f| !f.is_empty()), expected) {
+                (Some(path), Some(Value::Object(map))) => map
+                    .get(path)
+                    .or_else(|| map.get("value"))
+                    .ok_or_else(|| GradingError::MissingAnswerKey {
+                        key: format!("{key}.{path}"),
+                    })?,
+                (_, Some(value)) => value,
+                (_, None) => {
+                    return Err(GradingError::MissingAnswerKey {
+                        key: key.to_owned(),
+                    });
+                }
+            };
+            let wanted = normalise(&as_text(key_value));
             let found = normalise(&as_text(at()?));
             let matched = match check {
                 "exact" | "label" => found == wanted,
@@ -639,6 +646,29 @@ mod tests {
         )
         .expect("graded");
         assert_eq!(ok.score, 1.0);
+    }
+
+    #[test]
+    fn a_fielded_contains_reads_the_answer_key_object_at_that_field() {
+        let grader = json!({"check": "contains", "field": "reply"});
+        let key = json!({"reply": "Your order is", "handover": false});
+        let output = json!({"reply": "Your order is RET-01 and on its way.", "handover": false});
+        let ok =
+            grade_deterministic("reply_contains", &grader, Some(&key), &output).expect("graded");
+        assert_eq!(ok.score, 1.0);
+        let missing = grade_deterministic(
+            "reply_contains",
+            &json!({"check": "contains", "field": "reply"}),
+            Some(&json!({"handover": false})),
+            &output,
+        )
+        .expect_err("refused");
+        assert_eq!(
+            missing,
+            GradingError::MissingAnswerKey {
+                key: "reply_contains.reply".to_owned()
+            }
+        );
     }
 
     #[test]

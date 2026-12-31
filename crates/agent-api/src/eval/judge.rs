@@ -36,8 +36,9 @@ pub const RUBRIC_PROMPT_VERSION: &str = "agent-eval-judge-rubric-v1";
 pub const PAIRWISE_PROMPT_VERSION: &str = "agent-eval-judge-pairwise-v1";
 /// The judge's token budget: enough for a two-sentence verdict and a short reason.
 pub const JUDGE_MAX_TOKENS: u32 = 1024;
-/// The judge's sampling temperature.
-pub const JUDGE_TEMPERATURE: f64 = 0.0;
+/// The judge's sampling temperature: deterministic, sent on the wire as the integer `0` (the judge wire
+/// contract asserts `temperature: 0`, not `0.0`).
+pub const JUDGE_TEMPERATURE: u32 = 0;
 
 /// The rubric judge's system prompt: score the candidate answer against the metric's rubric only.
 pub const RUBRIC_PROMPT: &str = "You are grading one answer against a rubric. You are not the assistant that produced it, and you are not one of the people who wrote the rubric.
@@ -466,7 +467,7 @@ mod tests {
         }
         let temperature = JUDGE_TEMPERATURE;
         let max_tokens = JUDGE_MAX_TOKENS;
-        assert_eq!(temperature, 0.0);
+        assert_eq!(temperature, 0);
         assert!((1..=4096).contains(&max_tokens));
     }
 

@@ -300,7 +300,7 @@ pub async fn start(
             "fail",
             "The oracle control (the answer key graded by a deterministic metric) scored below 1.0."
                 .to_owned(),
-            controls["oracle"]["failures"].clone(),
+            json!({ "failures": controls["oracle"]["failures"] }),
         ));
     }
     if status_of(&controls["null"]) == "fail" {
@@ -309,7 +309,7 @@ pub async fn start(
             "fail",
             "The null control (an empty answer graded by a deterministic metric) scored above 0."
                 .to_owned(),
-            controls["null"]["above_zero"].clone(),
+            json!({ "above_zero": controls["null"]["above_zero"] }),
         ));
     }
     if status_of(&controls["judge_guard"]) == "fail" {
@@ -318,7 +318,7 @@ pub async fn start(
             "fail",
             "A judge metric is misconfigured, or the judge-is-not-the-subject guard did not refuse the subject model offered as judge."
                 .to_owned(),
-            controls["judge_guard"]["failures"].clone(),
+            json!({ "failures": controls["judge_guard"]["failures"] }),
         ));
     }
     for check in checklist.as_array().into_iter().flatten() {

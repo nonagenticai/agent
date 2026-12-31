@@ -169,6 +169,15 @@ fn check_len(field: &'static str, code: &'static str, value: &str, max: usize) -
     Ok(())
 }
 
+/// An upper bound on `length(value::text)` in Postgres: jsonb text output puts one space after every `,` and
+/// `:` separator, so the DB CHECK (`length(col::text) <= N`) rejects some JSON that its compact byte length
+/// would admit. Checking this bound in the handler answers 422 instead of failing the CHECK as a 500.
+fn pg_json_len(value: &Value) -> usize {
+    let compact = value.to_string();
+    let separators = compact.bytes().filter(|b| *b == b',' || *b == b':').count();
+    compact.chars().count() + separators
+}
+
 fn variant_ok(variant: &str) -> bool {
     variant == "baseline"
         || variant.strip_prefix('v').is_some_and(|n| {
@@ -247,6 +256,12 @@ async fn create_instrument(
         return Err(bad(
             "invalid_inputs_schema",
             "inputs_schema must be a JSON object.",
+        ));
+    }
+    if pg_json_len(&inputs_schema) > 8192 {
+        return Err(bad(
+            "invalid_inputs_schema",
+            "inputs_schema must be at most 8192 characters of JSON.",
         ));
     }
     let mut tx = j.begin(&st.db).await?;
@@ -364,6 +379,12 @@ async fn update_instrument(
                 "inputs_schema must be a JSON object.",
             ));
         }
+        if pg_json_len(&value) > 8192 {
+            return Err(bad(
+                "invalid_inputs_schema",
+                "inputs_schema must be at most 8192 characters of JSON.",
+            ));
+        }
         row.inputs_schema = value;
     }
     let saved = store::save_instrument(&mut tx, &row).await?;
@@ -414,10 +435,10 @@ fn check_case_fields(
     if !input.is_object() {
         return Err(bad("invalid_input", "input must be a JSON object."));
     }
-    if input.to_string().len() > 16384 {
+    if pg_json_len(input) > 16384 {
         return Err(bad(
             "input_too_large",
-            "input must be at most 16384 bytes of JSON.",
+            "input must be at most 16384 characters of JSON.",
         ));
     }
     if tags.len() > 20
@@ -772,10 +793,10 @@ fn check_metric(row: &MetricRow) -> ApiResult<()> {
     if !row.grader.is_object() {
         return Err(bad("invalid_grader", "grader must be a JSON object."));
     }
-    if row.grader.to_string().len() > 8192 {
+    if pg_json_len(&row.grader) > 8192 {
         return Err(bad(
             "invalid_grader",
-            "grader must be at most 8192 bytes of JSON.",
+            "grader must be at most 8192 characters of JSON.",
         ));
     }
     if let Some(service) = row.grader.get("judge_service").and_then(Value::as_str)
