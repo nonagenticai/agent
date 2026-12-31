@@ -1100,7 +1100,7 @@ async fn a_page_deleted_by_hand_is_approved_so_that_ingest_forgets_it() {
         .documents
         .retain(|(_, d)| d["id"].as_str() != Some(b.as_str()));
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), [b.clone()]);
+    assert_eq!(left_ids(&detail), sorted(&[&b]));
     assert!(detail["left_pages"][0]["added_at"].is_null());
     let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
     assert_eq!(
@@ -1127,7 +1127,7 @@ async fn without_the_ingest_route_pages_are_shown_but_not_removed() {
         .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
         .await;
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), [b.clone()]);
+    assert_eq!(left_ids(&detail), sorted(&[&b]));
     assert_eq!(detail["left_pages"][0]["removable"], false);
     assert_eq!(detail["left_blocked"], "unavailable");
     let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
@@ -1264,7 +1264,7 @@ async fn an_approval_does_not_reach_past_a_newer_run() {
     // that run failed before it saw a page: the list is still the earlier run's
     w.runs(&id).await;
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), [b.clone()]);
+    assert_eq!(left_ids(&detail), sorted(&[&b]));
     // strata_ingest takes no approval past a newer run, whatever became of it
     assert_eq!(detail["left_blocked"], "newer_run");
     let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
@@ -1410,7 +1410,7 @@ async fn a_crawl_changed_to_a_list_of_urls_keeps_its_pages_for_review() {
     let (s, r) = w.remove_pages(&w.km, &id, &run, &[&a, &b]).await;
     assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(2)), "{r}");
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), [c.clone()]);
+    assert_eq!(left_ids(&detail), sorted(&[&c]));
     assert!(detail["run"]["pages"].is_null(), "still not a crawl run");
     assert_eq!(detail["run"]["replace_report"]["to_review"], 1);
 }

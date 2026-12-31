@@ -17,8 +17,8 @@
 //! - Crawl and sitemap runs delete nothing here: strata_ingest removes the pages a complete walk no longer finds,
 //!   holds an unusually large removal back (`pages.held`) and keeps pages it could not verify (`pages.kept`).
 //!   Comparing two crawls' documents here would delete a customer's knowledge after one bad crawl.
-//!   [`settle_ingest_managed`] only records what strata_ingest did. [`remove_pages`] deletes exactly the left pages a
-//!   person picked from the run's detail; strata_ingest's `accept_removals` is not used for that, because it lets a
+//!   [`settle_ingest_managed`] only records what strata_ingest did. [`remove_pages`] has it remove exactly the left pages
+//!   a person picked from the run's detail; its `accept_removals` is not used for that, because it lets a
 //!   NEW walk remove any number of pages, also ones nobody looked at.
 //! - A source that wrote to another store before, or that changed from a crawl to a list of URLs, leaves pages nobody
 //!   else looks at: they are listed for review too, and the runs that wrote them stay open until they are gone.
