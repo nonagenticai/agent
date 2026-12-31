@@ -698,6 +698,7 @@ async fn a_complaint_conversation_is_not_armed() {
     assert_eq!(csat_rows(&fx).await, 0);
 }
 
+/// @verify=CHAT-RATE-1: a rating follows the outcome
 /// CHAT-RATE-1: a dispute, a reported problem and a case that found nothing are not rated, though their replies name
 /// no colleague any more; the same conversation is, once a request is settled.
 #[tokio::test]

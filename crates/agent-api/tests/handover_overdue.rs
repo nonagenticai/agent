@@ -90,6 +90,8 @@ async fn sweep(c: &Ctx) {
     overdue::sweep_once(&c.e.state).await.unwrap();
 }
 
+/// @verify=CHAT-OVERDUE-2: one later repeat
+/// @verify=CHAT-OVERDUE-1: staff are reminded once when a handover becomes overdue
 /// CHAT-OVERDUE-1 / CHAT-OVERDUE-2: one reminder in the item's topic, one repeat, never a third.
 #[tokio::test]
 async fn an_overdue_handover_is_reminded_once_and_repeated_once() {
@@ -130,6 +132,7 @@ async fn an_overdue_handover_is_reminded_once_and_repeated_once() {
     );
 }
 
+/// @verify=CHAT-OVERDUE-3: an answered, closed, test or demo handover is not reminded
 /// CHAT-OVERDUE-3: nothing for an answered or closed item, the test environment or a demo tenant.
 #[tokio::test]
 async fn an_item_nobody_waits_for_is_not_reminded() {
@@ -157,6 +160,7 @@ async fn an_item_nobody_waits_for_is_not_reminded() {
     assert_eq!(c.edge.notes().len(), 1, "the same item, once it counts");
 }
 
+/// @verify=CHAT-OVERDUE-3: an answered, closed, test or demo handover is not reminded
 /// CHAT-OVERDUE-3: a chat in the test environment is nobody's customer.
 #[tokio::test]
 async fn a_test_environment_item_is_not_reminded() {
@@ -166,6 +170,7 @@ async fn a_test_environment_item_is_not_reminded() {
     assert_eq!(item(&c).await["overdue_at"], Value::Null);
 }
 
+/// @verify=CHAT-OVERDUE-5: a staff test chat against the live release is not reminded
 /// CHAT-OVERDUE-5: a staff member's test chat against the live release is neither reminded nor counted, by the
 /// definition the card is marked with; the staff chat of an employees job is a real conversation and is.
 #[tokio::test]
@@ -198,6 +203,7 @@ async fn a_staff_test_chat_in_production_is_not_reminded() {
     assert!(i["overdue_at"].is_string(), "{i}");
 }
 
+/// @verify=CHAT-OVERDUE-6: a job without a handover policy
 /// CHAT-OVERDUE-6: a job without a handover policy gives its items no due time; they are due 4 hours after they were
 /// queued.
 #[tokio::test]
@@ -216,6 +222,7 @@ async fn an_item_without_a_due_time_is_due_after_four_hours() {
     assert_eq!(c.edge.notes().len(), 1);
 }
 
+/// @verify=CHAT-OVERDUE-7: shipping the reminder announces nothing old
 /// CHAT-OVERDUE-7: what was already overdue when 0314 ships is not announced, nor is a staff test chat; an item that
 /// still has time is. The migration is written to run again, so it is.
 #[tokio::test]

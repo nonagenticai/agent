@@ -1603,6 +1603,7 @@ mod tests {
         assert!(!contains_id_pattern(&t) && !t.contains("ORD-1"), "{t}");
     }
 
+    /// @verify=CHAT-TRUE-1: no reply promises a colleague without a handover
     #[test]
     fn templates_per_outcome_and_type() {
         let r = res(
@@ -1656,6 +1657,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-TRUE-1: no reply promises a colleague without a handover
     /// Live CS-53: a read-only case (refund_status@1 ran only `payment.list`) was told "Your … request is done. A
     /// confirmation will follow here." With no write, the generic reply claims neither.
     #[test]
@@ -1749,6 +1751,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-1: no opening hours are set
     /// B4 T16a: a failed case whose own item was queued out of hours says when a colleague follows up, not "by email
     /// today"; the cause stays the customer-safe phrase.
     #[test]
@@ -1865,6 +1868,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-RATE-1: a rating follows the outcome
     /// CHAT-RATE-1: a rating follows the outcome, not the words. The replies that no longer say "colleague" (nothing
     /// found, only looked, a dispute, a reported problem, a complaint) are still not rated.
     #[test]
@@ -1974,6 +1978,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     #[test]
     fn a_handover_queued_out_of_hours_names_the_next_open_time() {
         let step = |mode: &str| {
@@ -2031,6 +2036,7 @@ mod tests {
         assert_eq!(grounding(&none, None), ReplyGrounding::default());
     }
 
+    /// @verify=CHAT-TRUE-1: no reply promises a colleague without a handover
     #[test]
     fn an_empty_turn_is_the_help_message_never_empty() {
         assert_eq!(with_floor(""), FAQ_FALLBACK);

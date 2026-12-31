@@ -313,6 +313,7 @@ async fn snapshot(e: &common::TestEnv, t: Uuid) -> (Vec<Value>, Vec<Value>, Vec<
     (jobs, targets, kinds)
 }
 
+/// @verify=ja-portfolio.1: overlapping jobs are recommended for combining with evidence
 #[tokio::test]
 async fn ja_portfolio_1_overlapping_jobs_combine_recommendation() {
     let e = common::env().await;
@@ -397,6 +398,7 @@ async fn ja_portfolio_1_overlapping_jobs_combine_recommendation() {
     );
 }
 
+/// @verify=ja-portfolio.2: the analysis is read-only across every job of the tenant
 #[tokio::test]
 async fn ja_portfolio_2_analysis_is_read_only() {
     let e = common::env().await;

@@ -390,6 +390,8 @@ async fn gate_unavailable_follows_one_item_per_conversation() {
     assert_eq!(count(&fx, CASES, &a).await, 1);
 }
 
+/// @verify=CHAT-HIDE-2: a refused message is never given to a model later
+/// @verify=WSA-GATE.1: the reply and request gates judge with the measured gate set
 /// CHAT-HIDE-2: only a message the request gate let through is marked as one a later prompt may show again; one it
 /// blocked or handed over is not, whether or not a handover came of it.
 #[tokio::test]

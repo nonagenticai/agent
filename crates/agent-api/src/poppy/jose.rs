@@ -203,6 +203,7 @@ mod tests {
         assert!(decode_jwt(&format!("{header}.{payload}.AAAA")).is_none());
     }
 
+    /// @verify=poppy-client-assertion-once: a valid private_key_jwt client assertion is accepted once and its replay is refused
     #[test]
     fn thumbprints_are_the_rfc_7638_form() {
         use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};

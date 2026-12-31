@@ -3505,6 +3505,7 @@ mod tests {
         assert!(allowed_origin_for(&wc, &headers("https://chat.nonagentic.ai"), &empty).is_some());
     }
 
+    /// @verify=site-agui-token-encoded: a percent-encoded conversation token names the same conversation
     #[test]
     fn raw_param_accepts_percent_encoded_values() {
         let q = "token=abc~2ef.zz%7E1&after_ms=12";

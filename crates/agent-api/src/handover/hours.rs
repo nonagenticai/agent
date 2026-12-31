@@ -369,6 +369,7 @@ mod tests {
         .unwrap()
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     #[test]
     fn open_closed_and_next_open() {
         let h = office();
@@ -394,6 +395,7 @@ mod tests {
         assert_eq!(is_open(None, None, at("2026-10-24 03:00")), OPEN);
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     #[test]
     fn open_minutes_left_counts_to_the_first_gap() {
         let h = office();
@@ -409,6 +411,7 @@ mod tests {
         assert!(open_minutes_left(&always, None, at("2026-10-19 23:59")) >= 7 * 1440);
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     #[test]
     fn holiday_is_closed_all_day_only_with_the_calendar() {
         let cal = super::super::calendar::validate(
@@ -467,6 +470,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     #[test]
     fn texts_name_the_local_time() {
         let when = local_text(at("2026-10-26 09:00"), "Europe/Amsterdam");

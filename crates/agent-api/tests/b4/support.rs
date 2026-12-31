@@ -133,6 +133,29 @@ pub async fn ops(e: &TestEnv, keys: &[&str]) {
     }
 }
 
+/// Author raw catalogue operation rows (`key` → its `OperationAttrs`) on the base layer, then tag it when any was
+/// new: a job layer tagged AFTER this call pins them. Used for operations outside `contracts/opdefs.json` (for
+/// example an MCP-imported `tool.crm_capture_lead` whose inputs carry the website attribution contract). Call it
+/// BEFORE [`new_job`] (the template is authored once per database). Idempotent.
+pub async fn ops_raw(e: &TestEnv, rows: &[(&str, Value)]) {
+    platform::offering(e).await;
+    let base = layer_id(e, "base").await;
+    let mut any = false;
+    for (key, attrs) in rows {
+        any |= add(
+            e,
+            &base,
+            "operation",
+            key,
+            json!({"attrs": attrs, "description": "test catalogue operation."}),
+        )
+        .await;
+    }
+    if any {
+        tag(e, "base").await;
+    }
+}
+
 /// The error taxonomy the console classes outcome codes by (`error_state` rows on the base layer; a job reads the
 /// taxonomy its pinned template compiled, so [`template`] authors it before it tags; a connector's insight reads the
 /// head): `not_found` and `identity_required` are shown to the customer, `timeout` and

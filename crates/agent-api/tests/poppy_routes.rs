@@ -34,6 +34,7 @@ async fn post(app: &axum::Router, path: &str, body: String) -> (StatusCode, Valu
     common::send(app, r).await
 }
 
+/// @verify=poppy-identity-discovery: the discovery documents are served and agree on one issuer and domain
 #[tokio::test]
 async fn the_discovery_documents_are_served_and_agree_on_one_issuer() {
     let e = common::env().await;
@@ -214,6 +215,7 @@ fn now() -> i64 {
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
+/// @verify=poppy-client-assertion-once: a valid private_key_jwt client assertion is accepted once and its replay is refused
 #[tokio::test]
 async fn a_client_assertion_is_accepted_once_and_its_replay_is_refused() {
     let e = common::env().await;
@@ -238,6 +240,7 @@ async fn a_client_assertion_is_accepted_once_and_its_replay_is_refused() {
     );
 }
 
+/// @verify=poppy-client-per-tenant: each Poppy client's Session resolves to its own tenant and job
 #[tokio::test]
 async fn a_session_resolves_its_own_client_tenant_and_job() {
     let e = common::env().await;
@@ -284,6 +287,7 @@ async fn a_session_resolves_its_own_client_tenant_and_job() {
     }
 }
 
+/// @verify=poppy-session-bound-request: a Session JWT is refused when its htm or htu does not match the request
 #[tokio::test]
 async fn a_session_bound_to_another_request_is_refused() {
     let e = common::env().await;
@@ -323,6 +327,7 @@ async fn a_session_bound_to_another_request_is_refused() {
     assert_eq!(err.code, "invalid_session");
 }
 
+/// @verify=poppy-session-root-key-refused: a Session JWT signed directly by a root key is refused
 #[tokio::test]
 async fn a_root_key_signed_session_is_refused() {
     let e = common::env().await;
@@ -356,6 +361,7 @@ async fn a_root_key_signed_session_is_refused() {
     assert_eq!(err.code, "invalid_session");
 }
 
+/// @verify=poppy-client-unmapped-refused: a client with no tenant mapping is refused, and a foreign Poppy-Version is refused
 #[tokio::test]
 async fn an_unmapped_client_is_refused_and_a_foreign_version_is_refused() {
     let e = common::env().await;
@@ -523,6 +529,9 @@ async fn start_conversation(
     body["conversation_id"].as_str().unwrap().to_string()
 }
 
+/// @verify=poppy-conversation-closed: a closed conversation takes no more messages
+/// @verify=poppy-conversation-events: the event log is read from a cursor and every event has an evt_ id
+/// @verify=poppy-conversation-start: a conversation starts with its first message and a replay returns the original answer
 #[tokio::test]
 async fn a_conversation_starts_reads_its_events_and_closes() {
     let e = common::env().await;
@@ -614,6 +623,7 @@ async fn a_conversation_starts_reads_its_events_and_closes() {
     );
 }
 
+/// @verify=poppy-request-id-conflict: a reused request id with another body is refused
 #[tokio::test]
 async fn a_request_id_reused_with_another_body_conflicts() {
     let e = common::env().await;
@@ -644,6 +654,7 @@ async fn a_request_id_reused_with_another_body_conflicts() {
     );
 }
 
+/// @verify=poppy-conversation-foreign: another client cannot read a conversation
 #[tokio::test]
 async fn another_clients_conversation_is_not_found() {
     let e = common::env().await;
@@ -672,6 +683,7 @@ async fn another_clients_conversation_is_not_found() {
     );
 }
 
+/// @verify=poppy-tasks-feedback: tasks name the feedback endpoint and a report is filed
 #[tokio::test]
 async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
     let e = common::env().await;
@@ -736,6 +748,7 @@ async fn tasks_name_the_feedback_endpoint_and_a_report_is_filed() {
     );
 }
 
+/// @verify=poppy-handoff: a handoff queues exactly one person and its request replays
 #[tokio::test]
 async fn a_handoff_queues_exactly_one_item_and_its_request_replays() {
     let e = common::env().await;
@@ -820,6 +833,7 @@ async fn a_handoff_queues_exactly_one_item_and_its_request_replays() {
     assert_eq!(count, 1);
 }
 
+/// @verify=poppy-handoff-cancel: cancelling before a person joins returns the conversation to the agent
 #[tokio::test]
 async fn a_handoff_cancel_before_a_person_joins_returns_it_to_the_agent() {
     let e = common::env().await;
@@ -886,6 +900,7 @@ async fn a_handoff_cancel_before_a_person_joins_returns_it_to_the_agent() {
     assert_eq!(handoff.as_deref(), Some("none"));
 }
 
+/// @verify=poppy-sweep: the hourly sweep drops expired replay rows and old request records
 #[tokio::test]
 async fn the_sweep_drops_expired_replay_rows_and_old_request_records() {
     let e = common::env().await;
@@ -940,6 +955,7 @@ async fn first_event_id(e: &common::TestEnv, conversation: &str) -> String {
     format!("evt_{seq}")
 }
 
+/// @verify=poppy-direct-open: a direct conversation opens linked to its parent
 #[tokio::test]
 async fn a_direct_conversation_opens_linked_to_its_parent() {
     let e = common::env().await;
@@ -1062,6 +1078,7 @@ async fn a_second_open_is_refused_naming_the_first() {
     );
 }
 
+/// @verify=poppy-direct-requested-event: a retry of the same requested event returns the same direct conversation
 #[tokio::test]
 async fn the_same_requested_event_returns_the_same_direct_conversation() {
     let e = common::env().await;
@@ -1128,6 +1145,7 @@ async fn the_same_requested_event_returns_the_same_direct_conversation() {
     assert_eq!(opened, 1, "a retry must not append a second direct_opened");
 }
 
+/// @verify=poppy-direct-close: closing a parent closes its direct conversation on both streams
 #[tokio::test]
 async fn closing_a_parent_closes_its_direct_conversation_on_both_streams() {
     let e = common::env().await;

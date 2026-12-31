@@ -2176,6 +2176,7 @@ mod tests {
             .collect()
     }
 
+    /// @verify=KNOW-LOCALE-FLOOR-1: a weak passage in the session language does not remove the answer
     /// The live scores of a German question about a public site in a session whose locale is `en`.
     #[test]
     fn a_weak_hit_in_the_locale_does_not_drop_a_grounded_hit_in_another_language() {
@@ -2183,6 +2184,7 @@ mod tests {
         assert_eq!(kept, [10]);
     }
 
+    /// @verify=KNOW-LOCALE-FLOOR-2: a usable passage in the session language is still preferred
     #[test]
     fn a_grounded_hit_in_the_locale_is_still_preferred() {
         let kept = filtered_for_en(&[(10, "de", 0.774), (11, "en", 0.599)]);

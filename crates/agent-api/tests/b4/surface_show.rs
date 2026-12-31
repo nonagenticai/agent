@@ -134,6 +134,10 @@ fn call(fx: &Fx, conv: &str, msg: &str, input: Value) -> OpCall {
     .unwrap()
 }
 
+/// @verify=surface-show-persisted: a shown surface survives a reconnect
+/// @verify=surface-show-emitted: the model shows a declared template and the visitor's stream carries it
+/// @verify=site-surface-frame: a surface arrives as its own frame kind
+/// @verify=WSA-SURFACE.1: the assistant shows the contact-card surface
 #[tokio::test]
 async fn a_shown_surface_is_stored_and_published() {
     let (fx, conv, msg) = world("surface-show-emit").await;
@@ -180,6 +184,7 @@ async fn a_shown_surface_is_stored_and_published() {
     );
 }
 
+/// @verify=surface-show-unknown-template: an undeclared template key is refused, never rendered
 #[tokio::test]
 async fn an_undeclared_template_is_refused_and_publishes_nothing() {
     let (fx, conv, msg) = world("surface-show-unknown").await;
@@ -198,6 +203,7 @@ async fn an_undeclared_template_is_refused_and_publishes_nothing() {
     assert!(rx.try_recv().is_err(), "nothing was published");
 }
 
+/// @verify=surface-show-invalid-params: a slot value outside its declared type or set is refused
 #[tokio::test]
 async fn params_outside_the_schema_are_refused() {
     let (fx, conv, msg) = world("surface-show-params").await;
@@ -228,6 +234,7 @@ async fn params_outside_the_schema_are_refused() {
     assert!(rx.try_recv().is_err(), "nothing was published");
 }
 
+/// @verify=surface-show-unsupported-channel: a conversation that is not a web chat is refused
 #[tokio::test]
 async fn a_conversation_that_is_not_a_web_chat_is_refused() {
     let (fx, conv, msg) = world("surface-show-channel").await;
@@ -257,6 +264,7 @@ async fn a_conversation_that_is_not_a_web_chat_is_refused() {
     assert!(rx.try_recv().is_err(), "nothing was published");
 }
 
+/// @verify=site-surface-frame: a surface arrives as its own frame kind
 /// A staff test chat (`conversation.channel = 'staff'`, no customer channel ref) can render a surface too: the frame
 /// lands on its own conversation feed as a `message` event with the same `kind:"surface"` shape and a stable id.
 #[tokio::test]
@@ -552,6 +560,8 @@ async fn a_surface_that_cannot_be_stored_is_not_published() {
     assert!(rx.try_recv().is_err(), "nothing was published");
 }
 
+/// @verify=surface-show-offered: the assistant is offered the job's templates
+/// @verify=WSA-SURFACE.1: the assistant shows the contact-card surface
 /// The assistant's tool offer carries the job's templates, so the model can choose one and fill its slots.
 #[test]
 fn the_tool_offer_names_the_jobs_templates() {
@@ -602,5 +612,109 @@ fn the_tool_offer_names_the_jobs_templates() {
     assert!(
         description.contains("seats integer required"),
         "{description}"
+    );
+}
+
+/// The deployed website `contact_card` template: slots name, email and company; a Card wrapping a Column of
+/// Texts and a Button whose action is `contact_request` with the three values as its typed context
+/// (docs/runbooks/website-assistant.md §2).
+fn contact_card_template() -> Value {
+    json!({
+        "key": "contact_card",
+        "description": "Confirm the visitor's contact details",
+        "slots": {
+            "name": {"type": "string", "required": true},
+            "email": {"type": "string", "required": true},
+            "company": {"type": "string"}
+        },
+        "components": [
+            {"id": "root", "component": "Card", "child": "col"},
+            {"id": "col", "component": "Column",
+             "children": ["title", "name", "email", "company", "submit"]},
+            {"id": "title", "component": "Text", "text": "Your details"},
+            {"id": "name", "component": "Text", "text": {"@path": "/name"}},
+            {"id": "email", "component": "Text", "text": {"@path": "/email"}},
+            {"id": "company", "component": "Text", "text": {"@path": "/company"}},
+            {"id": "submit", "component": "Button", "child": "submit_label",
+             "action": {"event": {"name": "contact_request",
+                                   "context": {"name": {"@path": "/name"},
+                                               "email": {"@path": "/email"},
+                                               "company": {"@path": "/company"}}}}},
+            {"id": "submit_label", "component": "Text", "text": "Contact"}
+        ]
+    })
+}
+
+/// @verify=WSA-SURFACE.1: the assistant shows the contact-card surface
+/// WSA-SURFACE.1: the `contact_card` template on a website_chat (web-chat) conversation: surface.show with
+/// the visitor's name, email and company returns ok, stores the contact_card surface with the params as its
+/// data model and publishes one kind:"surface" frame carrying the contact card for the visitor's stream.
+#[tokio::test]
+async fn the_contact_card_surface_is_shown_on_a_website_chat_turn() {
+    let (fx, conv, msg) = world("wsa-surface-contact-card").await;
+    sqlx::query(
+        "INSERT INTO job_overlay_row (tenant_id, job_id, object, key, kind, item, updated_by) \
+         VALUES ($1, $2, 'surface_template', 'contact_card', 'extension', $3, 'test')",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(contact_card_template())
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let (rn, mut rx) = runner(&fx);
+    let params = json!({"name": "Ada", "email": "ada@example.test", "company": "Example BV"});
+    let res = rn
+        .handle(&call(
+            &fx,
+            &conv,
+            &msg,
+            json!({"template": "contact_card", "params": params.clone()}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.state, OpState::Ok, "{res:?}");
+    assert_eq!(
+        res.output
+            .as_ref()
+            .and_then(|o| o.get("surface_id"))
+            .cloned(),
+        Some(json!("contact_card"))
+    );
+    // the surface is stored before it is published: the contact card with the visitor's values
+    let ops = stored(&fx, &conv, "contact_card")
+        .await
+        .expect("the contact card is stored");
+    let ops = ops.as_array().unwrap();
+    assert_eq!(ops.len(), 1);
+    let create = &ops[0]["createSurface"];
+    assert_eq!(create["surfaceId"], "contact_card");
+    assert_eq!(create["catalogId"], agent_api::interaction::a2ui::CATALOG);
+    assert_eq!(create["dataModel"], params);
+    let components = create["components"].as_array().unwrap();
+    assert!(
+        components.iter().any(|c| c["component"] == "Card"),
+        "{components:?}"
+    );
+    assert!(
+        components.iter().any(
+            |c| c["component"] == "Button" && c["action"]["event"]["name"] == "contact_request"
+        ),
+        "the card's button sends contact_request: {components:?}"
+    );
+    // ... and the visitor's stream carries it as its own kind:"surface" frame
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a frame is published")
+        .expect("the hub is live");
+    assert_eq!(frame.conversation_id.as_deref(), Some(conv.as_str()));
+    assert_eq!(frame.data["kind"], "surface");
+    assert_eq!(
+        frame.data["surface"][0]["createSurface"]["surfaceId"],
+        "contact_card"
+    );
+    assert_eq!(
+        frame.data["surface"][0]["createSurface"]["dataModel"]["email"],
+        "ada@example.test"
     );
 }

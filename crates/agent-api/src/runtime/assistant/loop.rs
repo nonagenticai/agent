@@ -601,6 +601,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-ETA-3: the assistant is told never to say when a person replies
     /// CHAT-ETA-3: no reply time is promised anywhere, so the model is told not to make one up.
     #[test]
     fn the_task_forbids_saying_when_a_person_replies() {
