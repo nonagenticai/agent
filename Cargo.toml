@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/agent-api", "crates/agent-model"]
+members = ["crates/agent-api", "crates/agent-model", "crates/channel-ingress"]
 
 [workspace.package]
 license = "Apache-2.0"
