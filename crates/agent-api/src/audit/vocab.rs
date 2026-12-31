@@ -169,6 +169,7 @@ pub const TENANT: &[&str] = &[
     "service.endpoint.set", // CALGUARD-1 (#271): PUT /api/services/{service} (provider, api_format, model, destination, token_changed; never the token)
     "source.create",        // B3 T7 (credentials: set|none)
     "source.delete",        // B3 T7 (purge, documents_deleted, documents_kept)
+    "source.pages_removed", // a person removed pages a crawl left in place (run_id, counts, document_ids)
     "source.replace",       // B3 T8 (a completed run replaced earlier documents; system actor)
     "source.resync", // B3 T8 (run_id, status, trigger, jobs, mapping, files; never credentials)
     "source.update", // B3 T7 (credentials: kept|cleared|replaced)

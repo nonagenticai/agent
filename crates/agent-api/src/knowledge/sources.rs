@@ -20,6 +20,8 @@
 //!   or `null` on a save keeps the stored list, `[]` clears it. Every run sends it to strata_ingest (#15:
 //!   [`forward_supersedes`] top-level in a JSON body, [`supersedes_field`] before the files of a multipart one), and
 //!   the leaf-set search also sends the union as the request's `supersedes` (documents ingested before #15).
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -553,14 +555,41 @@ pub fn validate_mapping(
 }
 
 /// Credentials are allowed only where something sends them: an api or datatable source whose `config.auth.type`
-/// is `bearer` or `header`.
+/// is `bearer` or `header`, or a website whose `config.auth.type` names a login.
 pub fn check_credentials_allowed(kind: SourceType, config: &Value, has: bool) -> ApiResult<()> {
-    if has && !(kind.structured() && auth_type(config) != "none") {
+    if has && (kind == SourceType::File || auth_type(config) == "none") {
         return Err(invalid(
-            "Only api and datatable sources with config.auth.type bearer or header use a key. Send \"credentials\": null to remove it.",
+            "Only a source with a config.auth.type other than none uses a key. Send \"credentials\": null to remove it.",
         ));
     }
     Ok(())
+}
+
+/// A website behind a login needs its key with it (strata_ingest refuses the one without the other): `change` against
+/// the `stored` source, if any. A stored key does not follow a change of the kind of login.
+pub fn check_website_login(
+    config: &Value,
+    change: &CredentialsChange,
+    stored: Option<&Stored>,
+) -> ApiResult<()> {
+    let login = auth_type(config);
+    if login == "none" {
+        return Ok(());
+    }
+    match change {
+        CredentialsChange::Set(c) if login == "basic" && !c.secret.contains(':') => Err(invalid(
+            "Enter the user name and the password as name:password.",
+        )),
+        CredentialsChange::Set(_) => Ok(()),
+        CredentialsChange::Keep
+            if stored.is_some_and(|s| s.has_credentials() && auth_type(&s.config) == login) =>
+        {
+            Ok(())
+        }
+        CredentialsChange::Keep | CredentialsChange::Clear => Err(invalid(
+            "A website behind a login needs its key: enter it in Credentials, or choose no login.",
+        )),
+    }
 }
 
 /// `config.auth.type`, `none` when absent.
@@ -597,7 +626,7 @@ pub fn validate_config(
         .as_object()
         .ok_or_else(|| invalid("config must be a JSON object."))?;
     let allowed: &[&str] = match kind {
-        SourceType::Website => &["mode", "urls", "url", "crawl", "sitemap", "options"],
+        SourceType::Website => &["mode", "urls", "url", "crawl", "sitemap", "auth", "options"],
         SourceType::Api => &["url", "auth", "options"],
         SourceType::File => &["options"],
         SourceType::Datatable => &["url", "format", "sheet", "header_row", "auth", "options"],
@@ -692,6 +721,10 @@ impl WebsiteMode {
 fn validate_website(o: &Map<String, Value>, policy: &Policy, tenant: Uuid) -> ApiResult<()> {
     let mode = WebsiteMode::parse(o.get("mode"))
         .ok_or_else(|| invalid("config.mode must be urls, crawl or sitemap."))?;
+    validate_website_auth(o.get("auth"))?;
+    let signed_in = o
+        .get("auth")
+        .is_some_and(|a| a["type"].as_str() != Some("none") && !a.is_null());
     let own: &[&str] = match mode {
         WebsiteMode::Urls => &["urls", "url"],
         WebsiteMode::Crawl => &["url", "crawl"],
@@ -729,8 +762,14 @@ fn validate_website(o: &Map<String, Value>, policy: &Policy, tenant: Uuid) -> Ap
             if urls.iter().all(|u| u.trim().is_empty()) {
                 return Err(invalid("Enter the URL the source reads from."));
             }
+            let mut origins = HashSet::new();
             for u in urls {
-                check_source_url(u, policy, tenant)?;
+                origins.insert(check_source_url(u, policy, tenant)?.origin());
+            }
+            if signed_in && origins.len() > 1 {
+                return Err(invalid(
+                    "With a login, every URL must be on the same site: the key is only sent to one host.",
+                ));
             }
         }
         WebsiteMode::Crawl | WebsiteMode::Sitemap => {
@@ -913,6 +952,39 @@ pub fn validate_auth(a: Option<&Value>) -> ApiResult<()> {
             "config.auth.type must be none, bearer or header; header_name goes only with header.",
         )),
     }
+}
+
+/// A website's `config.auth`: `{type: none}` or `{type: bearer|basic|cookie, marker?}`. `marker` is text that every
+/// signed-in page contains (strata_ingest: 1-200 characters, white space squashed); a page without it is a login page
+/// and is not ingested.
+pub fn validate_website_auth(a: Option<&Value>) -> ApiResult<()> {
+    let Some(a) = a.filter(|a| !a.is_null()) else {
+        return Ok(());
+    };
+    let o = a
+        .as_object()
+        .ok_or_else(|| invalid("config.auth must be an object."))?;
+    if o.keys().any(|k| k != "type" && k != "marker") {
+        return Err(invalid(
+            "config.auth of a website takes only type and marker.",
+        ));
+    }
+    let marker = o.get("marker").filter(|m| !m.is_null());
+    match (o.get("type").and_then(Value::as_str), marker) {
+        (Some("none" | "bearer" | "basic" | "cookie"), None) => Ok(()),
+        (Some("bearer" | "basic" | "cookie"), Some(Value::String(m))) if marker_ok(m) => Ok(()),
+        (Some("bearer" | "basic" | "cookie"), Some(_)) => Err(invalid(
+            "config.auth.marker must be 1-200 characters of text that every signed-in page contains.",
+        )),
+        _ => Err(invalid(
+            "config.auth.type of a website must be none, bearer, basic or cookie; marker goes only with a login.",
+        )),
+    }
+}
+
+fn marker_ok(m: &str) -> bool {
+    let squashed = m.split_whitespace().collect::<Vec<_>>().join(" ");
+    (1..=200).contains(&squashed.chars().count()) && !squashed.chars().any(char::is_control)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1343,6 +1415,36 @@ mod tests {
                 other => panic!("{url}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_website_login_takes_a_marker_and_one_site() {
+        let one = |auth: Value| json!({"urls": ["https://help.example.nl/a"], "auth": auth});
+        for ok in [
+            json!({"type": "none"}),
+            json!({"type": "bearer"}),
+            json!({"type": "basic", "marker": "Sign out"}),
+            json!({"type": "cookie", "marker": "  My \n account "}),
+        ] {
+            assert!(web(one(ok.clone())).is_ok(), "{ok}");
+        }
+        for bad in [
+            json!({"type": "header", "header_name": "X-Api-Key"}),
+            json!({"type": "none", "marker": "Sign out"}),
+            json!({"type": "cookie", "marker": "   "}),
+            json!({"type": "cookie", "marker": "x".repeat(201)}),
+            json!({"type": "cookie", "marker": 7}),
+        ] {
+            assert!(refused(one(bad)).contains("config.auth"));
+        }
+        let two = |auth: Value| json!({"urls": ["https://help.example.nl/a", "https://shop.example.nl/b"], "auth": auth});
+        assert!(web(two(json!({"type": "none"}))).is_ok());
+        assert!(refused(two(json!({"type": "cookie"}))).contains("same site"));
+        assert!(
+            web(json!({"mode": "crawl", "url": "https://help.example.nl/",
+                       "auth": {"type": "cookie", "marker": "Sign out"}}))
+            .is_ok()
+        );
     }
 
     #[test]
