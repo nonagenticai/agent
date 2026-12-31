@@ -1353,7 +1353,7 @@ pub async fn insert_run(c: &mut PgConnection, new: &NewRun<'_>) -> ApiResult<(Ru
         "INSERT INTO eval_run (instrument_id, version_id, variant, round, mode, reps, case_count, summary, \
                 environment, instrument_digest, noise_floor, cost_ceiling_cents, change_md, change_patch, \
                 candidate_ref, created_by) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {RUN_COLUMNS}"
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)          ON CONFLICT ON CONSTRAINT eval_run_variant_unique DO NOTHING RETURNING {RUN_COLUMNS}"
     )))
     .bind(new.instrument_id)
     .bind(new.version_id)
@@ -1371,11 +1371,13 @@ pub async fn insert_run(c: &mut PgConnection, new: &NewRun<'_>) -> ApiResult<(Ru
     .bind(new.change_patch)
     .bind(new.candidate_ref)
     .bind(new.created_by)
-    .fetch_one(&mut *c)
-    .await;
+    .fetch_optional(&mut *c)
+    .await?;
+    // DO NOTHING (never a bare unique-error catch): after a failed INSERT the transaction is aborted and the
+    // follow-up SELECT would fail with 25P02.
     match res {
-        Ok(row) => Ok((row, true)),
-        Err(e) if is_unique_violation(&e) => {
+        Some(row) => Ok((row, true)),
+        None => {
             let existing = sqlx::query_as::<_, RunRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT {RUN_COLUMNS} FROM eval_run WHERE instrument_id = $1 AND variant = $2"
             )))
@@ -1385,7 +1387,6 @@ pub async fn insert_run(c: &mut PgConnection, new: &NewRun<'_>) -> ApiResult<(Ru
             .await?;
             Ok((existing, false))
         }
-        Err(e) => Err(e.into()),
     }
 }
 
