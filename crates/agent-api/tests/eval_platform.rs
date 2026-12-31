@@ -188,7 +188,12 @@ impl W {
     }
 
     async fn approve(&self, inst: &Value, sid: &Value) -> Value {
-        let (s, b) = self.decide(inst, id(sid), &self.admin, "approve").await;
+        // `sid` is either the sign-off object (`{id: …}`) or the bare id string.
+        let signoff_id = sid
+            .as_str()
+            .or_else(|| sid.get("id").and_then(Value::as_str))
+            .unwrap_or_else(|| panic!("a sign-off id: {sid}"));
+        let (s, b) = self.decide(inst, signoff_id, &self.admin, "approve").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         b
     }
@@ -1575,17 +1580,9 @@ async fn audit_records_controls_checklist_and_findings_without_editing_the_instr
     assert_eq!(s, StatusCode::OK, "{got}");
     assert_eq!(got["audit"]["id"], json!(audit_id));
 
-    // edit a case: the recomputed digest no longer matches the version, so the next audit records a finding
-    let case_id = cases_before[0]["id"].as_str().unwrap().to_owned();
-    let (s, b) = w
-        .call(
-            &w.designer,
-            "PATCH",
-            &w.base(&format!("/{}/cases/{case_id}", id(&inst))),
-            json!({"tags": ["beta"]}),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    // add a metric: the recomputed digest no longer matches the frozen version, so the next audit records a
+    // finding (the case set itself is frozen once the split is locked)
+    w.create_metric(&inst, exact_metric("acc2")).await;
     let (s, audit2) = w.call(&w.designer, "POST", &audit_uri, json!({})).await;
     assert_eq!(s, StatusCode::CREATED, "{audit2}");
     assert_eq!(

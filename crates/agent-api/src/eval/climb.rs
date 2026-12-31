@@ -108,10 +108,12 @@ impl Direction {
             Direction::Higher => after - before,
             Direction::Lower => before - after,
         };
-        let band = delta - delta.abs() * 1e-9;
-        if signed >= band {
+        let d = delta.abs();
+        // An upward move of exactly `delta` counts as Up (relative tolerance 1e-9); a regression must clear
+        // `delta` within a tight tolerance (1e-15) so a value one ulp short at the boundary stays Flat.
+        if signed >= d - d * 1e-9 {
             Movement::Up
-        } else if signed <= -band {
+        } else if signed <= -(d - d * 1e-15) {
             Movement::Down
         } else {
             Movement::Flat
@@ -172,7 +174,9 @@ impl Goal {
             .and_then(|value| value.as_str())
             .map(Direction::parse)
             .transpose()?
-            .unwrap_or(Direction::Higher);
+            .ok_or_else(|| {
+                ClimbError::Prediction("`prediction.direction` is required".to_owned())
+            })?;
 
         let mut hold = Vec::new();
         if let Some(entries) = object.get("hold") {
@@ -316,7 +320,9 @@ impl Prediction {
             .and_then(|value| value.as_str())
             .map(Direction::parse)
             .transpose()?
-            .unwrap_or(Direction::Higher);
+            .ok_or_else(|| {
+                ClimbError::Prediction("`prediction.direction` is required".to_owned())
+            })?;
         let interval = object
             .get("interval")
             .and_then(|value| value.as_array())

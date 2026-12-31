@@ -618,7 +618,7 @@ mod tests {
             case(2, "test", Some(json!("b"))),
         ];
         let digest = "sha256:abc";
-        let checks = checklist(&inst, &version(digest), &cases, &[], digest, &[(0.9, 1)]);
+        let checks = checklist(&inst, &version(digest), &cases, &[], digest, &[(1.0, 1)]);
         let status = |key: &str| {
             checks
                 .as_array()
