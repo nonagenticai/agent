@@ -340,15 +340,17 @@ pub async fn start(
     }
     let fail = planned.iter().filter(|f| f.1 == "fail").count() as i64;
     let warn = planned.iter().filter(|f| f.1 == "warn").count() as i64;
+    let controls_pass = ["oracle", "null", "judge_guard"]
+        .iter()
+        .all(|k| matches!(status_of(&controls[*k]).as_str(), "pass" | "n/a"));
+    let checklist_pass = checklist
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|it| matches!(it["status"].as_str(), Some("pass" | "n/a")));
     let summary = json!({
-        "controls_pass": ["oracle", "null", "judge_guard"]
-            .iter()
-            .all(|k| matches!(status_of(&controls[*k]).as_str(), "pass" | "n/a")),
-        "checklist_pass": checklist
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|it| matches!(it["status"].as_str(), Some("pass" | "n/a"))),
+        "controls_pass": controls_pass,
+        "checklist_pass": checklist_pass,
         "findings": planned.len() as i64,
         "fail": fail,
         "warn": warn,
