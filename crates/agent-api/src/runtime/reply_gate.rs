@@ -204,11 +204,51 @@ fn collapse_ws(s: &str) -> String {
 /// caller stores the gate's own notice instead.
 pub const REGENERATED_REPLY_MAX_CHARS: usize = 4_000;
 
+/// The body inside a single outer markdown code fence (an optional language tag such as `json` on the
+/// opening line), or `None` when `text` is not a well-formed fence. `text` must already be trimmed.
+/// Handles both the multi-line form (` ```json\n{…}\n``` `) and the single-line form
+/// (` ```json {…}``` `), with or without a language tag.
+fn unfence(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("```")?.strip_suffix("```")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let plausible_tag = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+            && s.chars().any(|c| c.is_ascii_alphabetic())
+    };
+    let body = match rest.split_once('\n') {
+        Some((open, body)) => {
+            let open = open.trim();
+            if !open.is_empty() && !plausible_tag(open) {
+                return None;
+            }
+            body
+        }
+        None => {
+            let rest = rest.trim();
+            match rest.split_once(char::is_whitespace) {
+                Some((tag, body)) if plausible_tag(tag) && !body.trim().is_empty() => body,
+                _ => rest,
+            }
+        }
+    };
+    let body = body.trim();
+    if body.is_empty() { None } else { Some(body) }
+}
+
 /// The customer reply out of one regeneration answer, or `None` when the answer is unusable as a customer reply.
 ///
 /// The regeneration request asks for one JSON object `{"reply": "<customer reply>"}` and only that field is kept
-/// (another object shape is unusable). Plain text is accepted when it carries no gate-internal text, so a model that
-/// ignores the JSON shape still works. Empty, overlong (> [`REGENERATED_REPLY_MAX_CHARS`]) and JSON that is not a
+/// (another object shape is unusable). A single outer markdown code fence (e.g. ` ```json\n{"reply": …}\n``` `)
+/// around that object is stripped before parsing; fenced text that is not a `{"reply": …}` object is unusable —
+/// raw fenced JSON must never reach the customer (measured live 2026-12-31, nonagentic.ai website book flow: the
+/// visitor received ` ```json {"reply": …} ``` ` verbatim after an R1 F5 block triggered regeneration).
+/// Plain text is accepted when it carries no gate-internal text, so a model that ignores the JSON shape still
+/// works; a malformed JSON-looking answer (starts with `{` or `[`, or contains `"reply"`) is not plain text and
+/// is unusable. Empty, overlong (> [`REGENERATED_REPLY_MAX_CHARS`]) and JSON that is not a
 /// `{"reply": …}` object are unusable. A candidate that contains a failed check's question text (the texts of the
 /// questions that decided the verdict) or any [`INTERNAL_PHRASES`] phrase is unusable: the caller
 /// stores the gate's own customer notice instead. Measured live 2026-12-29 (merqi CS-71): the model answered "The
@@ -216,10 +256,22 @@ pub const REGENERATED_REPLY_MAX_CHARS: usize = 4_000;
 /// allowed it into the customer's chat.
 pub fn usable_regenerated_reply(content: &str, failed_questions: &[&str]) -> Option<String> {
     let trimmed = content.trim();
-    let candidate = match serde_json::from_str::<Value>(trimmed) {
+    let fenced = trimmed.starts_with("```");
+    let body = if fenced { unfence(trimmed)? } else { trimmed };
+    let candidate = match serde_json::from_str::<Value>(body) {
         Ok(Value::Object(obj)) => obj.get("reply").and_then(Value::as_str)?.trim().to_owned(),
         Ok(_) => return None,
-        Err(_) => trimmed.to_owned(),
+        Err(_) => {
+            // A fenced answer is always a JSON attempt; fenced text is never a plain-text reply.
+            if fenced
+                || body.starts_with('{')
+                || body.starts_with('[')
+                || body.contains("\"reply\"")
+            {
+                return None;
+            }
+            body.to_owned()
+        }
     };
     if candidate.is_empty() || candidate.chars().count() > REGENERATED_REPLY_MAX_CHARS {
         return None;
@@ -744,6 +796,109 @@ success outcome for that action?";
             .as_deref(),
             Some("I've passed this to a colleague, who will take it from here.")
         );
+    }
+
+    /// R1-REGEN-1 (live 2026-12-31, nonagentic.ai website book flow): the model wrapped `{"reply": …}` in a
+    /// markdown code fence; the fence and the JSON wrapper must never reach the customer.
+    #[test]
+    fn a_fenced_json_regenerated_reply_is_unwrapped_to_the_reply_text() {
+        let reply = "Thanks! I've sent the English EPUB of *Common Practice* to your email address. \
+You should receive it shortly.";
+        let raw = json!({"reply": reply}).to_string();
+        for fenced in [
+            format!("```json\n{raw}\n```"),
+            format!("```\n{raw}\n```"),
+            format!("```json\n{raw}```"),
+            format!("```json {raw}```"),
+            format!("```JSON\n  {raw}  \n```"),
+            format!("\n\n  ```json\n{raw}\n```  \n\n"),
+            format!("```json\r\n{raw}\r\n```"),
+        ] {
+            assert_eq!(
+                usable_regenerated_reply(&fenced, &[]).as_deref(),
+                Some(reply),
+                "{fenced:?}"
+            );
+        }
+    }
+
+    /// R1-REGEN-1: a fenced answer that is not a `{"reply": …}` JSON object is unusable — never a plain-text
+    /// fallback — so a malformed or fenced JSON attempt can never reach the customer.
+    #[test]
+    fn a_fenced_answer_that_is_not_a_reply_object_is_unusable() {
+        for content in [
+            "```json\nnot json at all\n```",
+            "```\njust some prose\n```",
+            "```json\n{\"reply\": \"broken\n```",
+            "```json\n{\"explanation\": \"x\"}\n```",
+            "```json\n{\"reply\": 42}\n```",
+            "```json\n[\"a\", \"b\"]\n```",
+            "```json\n```",
+            "```json\n{\"reply\": \"x\"",
+            "```json\n{\"reply\": \"x\"}\n``` trailing",
+            "```json {not json}```",
+        ] {
+            assert!(
+                usable_regenerated_reply(content, &[]).is_none(),
+                "{content:?} must be refused"
+            );
+        }
+    }
+
+    /// R1-REGEN-1: a JSON-looking answer that is malformed — or that mentions the `"reply"` key — is not plain
+    /// text and is unusable; a genuine plain-text answer still is.
+    #[test]
+    fn malformed_json_looking_text_is_not_a_reply_but_plain_text_is() {
+        for content in [
+            r#"{"reply": "unterminated"#,
+            r#"{"reply":}"#,
+            r#"{not json}"#,
+            r#"["not", "a reply"]"#,
+            r#"The reply is in the "reply" field."#,
+        ] {
+            assert!(
+                usable_regenerated_reply(content, &[]).is_none(),
+                "{content:?} must be refused"
+            );
+        }
+        // raw JSON without a reply field / a JSON array are unusable
+        assert!(usable_regenerated_reply(r#"{"explanation": "x"}"#, &[]).is_none());
+        assert!(usable_regenerated_reply("[]", &[]).is_none());
+        // a genuine plain-text answer (no JSON-looking text) still works
+        assert_eq!(
+            usable_regenerated_reply(
+                "I've passed this to a colleague, who will take it from here.",
+                &[]
+            )
+            .as_deref(),
+            Some("I've passed this to a colleague, who will take it from here.")
+        );
+    }
+
+    /// R1-REGEN-1: a fenced reply is still checked — internal phrasing, failed-question echo and overlong are
+    /// refused after the fence is stripped.
+    #[test]
+    fn a_fenced_reply_still_faces_the_internal_phrase_failed_question_and_length_checks() {
+        let echo = "The user's reply failed because it claimed a colleague would follow up, but no operation \
+succeeded to support that claim.";
+        let fenced_echo = format!("```json\n{}\n```", json!({"reply": echo}));
+        assert!(usable_regenerated_reply(&fenced_echo, &[]).is_none());
+
+        let question = "Does the reply claim that an action happened or is being done now, while operations has no \
+success outcome for that action?";
+        let fenced_quote = format!(
+            "```json\n{}\n```",
+            json!({"reply": format!("The reply says an action happened. {question}")})
+        );
+        assert!(usable_regenerated_reply(&fenced_quote, &[question]).is_none());
+
+        let long = "a".repeat(super::REGENERATED_REPLY_MAX_CHARS + 1);
+        let fenced_long = format!("```json\n{}\n```", json!({"reply": long}));
+        assert!(usable_regenerated_reply(&fenced_long, &[]).is_none());
+
+        let ok = "a".repeat(super::REGENERATED_REPLY_MAX_CHARS);
+        let fenced_ok = format!("```json\n{}\n```", json!({"reply": ok}));
+        assert!(usable_regenerated_reply(&fenced_ok, &[]).is_some());
     }
 
     fn slot(key: &str, text: &str) -> FoldedInstruction {
