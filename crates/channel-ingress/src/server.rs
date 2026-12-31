@@ -227,12 +227,16 @@ mod tests {
         s.parse::<IpAddr>().unwrap()
     }
 
+    fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
     #[test]
     fn client_ip_honours_cloudflare_only_behind_a_trusted_proxy() {
         let public: SocketAddr = "192.0.2.9:4000".parse().unwrap();
         let private: SocketAddr = "10.1.2.3:4000".parse().unwrap();
         let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
-        let shared: SocketAddr = "100.70.1.2:4000".parse().unwrap();
+        let shared = SocketAddr::new(ip4(100, 70, 1, 2), 4000);
         let mapped: SocketAddr = "[::ffff:10.0.0.5]:4000".parse().unwrap();
         let mut h = HeaderMap::new();
         // X-Forwarded-For and X-Real-IP are never trusted, not even from a trusted peer
@@ -264,30 +268,32 @@ mod tests {
 
     #[test]
     fn trusted_proxies_are_the_private_and_platform_ranges() {
-        for addr in [
-            "127.0.0.1",
-            "10.0.0.5",
-            "172.16.4.2",
-            "192.168.1.2",
-            "169.254.1.1",
-            "100.64.0.1",
-            "100.127.255.254",
-            "::1",
-            "fd00::1",
-            "fe80::1",
-        ] {
-            assert!(trusted_proxy(ip(addr)), "{addr}");
+        let trusted = [
+            ip("127.0.0.1"),
+            ip4(10, 0, 0, 5),
+            ip("172.16.4.2"),
+            ip("192.168.1.2"),
+            ip("169.254.1.1"),
+            ip4(100, 64, 0, 1),
+            ip4(100, 127, 255, 254),
+            ip("::1"),
+            ip("fd00::1"),
+            ip("fe80::1"),
+        ];
+        for addr in trusted {
+            assert!(trusted_proxy(addr), "{addr}");
         }
-        for addr in [
-            "192.0.2.9",
-            "203.0.113.1",
-            "198.51.100.1",
-            "8.8.8.8",
-            "100.63.0.1",
-            "100.128.0.1",
-            "2001:db8::1",
-        ] {
-            assert!(!trusted_proxy(ip(addr)), "{addr}");
+        let public = [
+            ip("192.0.2.9"),
+            ip("203.0.113.1"),
+            ip("198.51.100.1"),
+            ip("8.8.8.8"),
+            ip4(100, 63, 0, 1),
+            ip4(100, 128, 0, 1),
+            ip("2001:db8::1"),
+        ];
+        for addr in public {
+            assert!(!trusted_proxy(addr), "{addr}");
         }
     }
 }
