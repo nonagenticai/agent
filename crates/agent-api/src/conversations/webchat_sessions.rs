@@ -1205,9 +1205,12 @@ pub async fn meter(
 
 /// One session is one conversation: the first message ties the session to `conversation_id`. `inbound` already swaps
 /// the ref of a tied session for its own, so a later message in another conversation is only a lost race (two first
-/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back. A fresh session
-/// never attaches to a conversation another session already owns (EDGE-01): a leaked conversation token cannot
-/// rebind a new session onto the victim's conversation.
+/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back. A fresh
+/// **anonymous** session never attaches to a conversation another session already owns (EDGE-01): a leaked
+/// conversation token cannot rebind a new anonymous session onto the victim's conversation. An identified
+/// (assertion-verified: `customer_ref` and `identified_at` set) session is the host's known customer and may join a
+/// conversation already tied to another session, as before; the existing customer guard governs its name/customer
+/// binding.
 pub async fn attach(conn: &mut PgConnection, s: &Admitted, conversation_id: &str) -> ApiResult<()> {
     match s.conversation_id.as_deref() {
         Some(c) if c == conversation_id => Ok(()),
@@ -1216,16 +1219,25 @@ pub async fn attach(conn: &mut PgConnection, s: &Admitted, conversation_id: &str
             // one lock per conversation, across wire refs: two fresh sessions racing to attach to the same
             // conversation (under different refs) serialise here, and the loser sees the winner's row
             store::lock(&mut *conn, &format!("wcs:attach:{conversation_id}")).await?;
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM web_chat_session \
-                  WHERE conversation_id = $1 AND id <> $2)",
+            let identified: Option<bool> = sqlx::query_scalar(
+                "SELECT customer_ref IS NOT NULL AND identified_at IS NOT NULL \
+                   FROM web_chat_session WHERE id = $1",
             )
-            .bind(conversation_id)
             .bind(s.session_id)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-            if taken {
-                return Err(session_invalid());
+            if identified != Some(true) {
+                let taken: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM web_chat_session \
+                      WHERE conversation_id = $1 AND id <> $2)",
+                )
+                .bind(conversation_id)
+                .bind(s.session_id)
+                .fetch_one(&mut *conn)
+                .await?;
+                if taken {
+                    return Err(session_invalid());
+                }
             }
             let tied: Option<String> = sqlx::query_scalar(
                 "UPDATE web_chat_session SET conversation_id = COALESCE(conversation_id, $2) \

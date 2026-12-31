@@ -822,6 +822,95 @@ async fn a_session_with_its_own_conversation_cannot_write_to_another_sessions_co
     assert_eq!(ok["conversation_id"].as_str(), Some(conv_a.as_str()));
 }
 
+/// EDGE-01 refinement: a fresh anonymous session cannot attach to a conversation tied to another session, while an
+/// identified (assertion-verified: `customer_ref` + `identified_at`) session may join it as before, with the
+/// customer guard keeping the conversation's original customer.
+#[tokio::test]
+async fn an_identified_session_may_join_a_conversation_tied_to_another_session() {
+    let c = setup().await;
+    let owner = session(&c, &ip(1)).await;
+    sqlx::query(
+        "UPDATE web_chat_session SET customer_ref = 'cust-1001', customer_email = 'ann@example.test', \
+                identified_at = now(), customer_name = 'Ann Example' WHERE id = $1::uuid",
+    )
+    .bind(&owner.id)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let wire = format!("conv-{}", owner.id);
+    let (s, first) = say(&c, &owner, "m1", "hello").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let conv = first["conversation_id"].as_str().unwrap().to_string();
+    // a fresh anonymous session presenting the same conversation ref is refused and stays unbound
+    let anon = session(&c, &ip(2)).await;
+    let mut attack = message(&c, &anon, "wk_test", "m2", "anonymous takeover");
+    attack["conversation"]["id"] = json!(wire);
+    let (s, r) = c.internal(INBOUND, attack).await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    let anon_bound: Option<String> =
+        sqlx::query_scalar("SELECT conversation_id FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&anon.id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(anon_bound, None, "the anonymous session stayed unbound");
+    // an identified session (assertion-verified, as session create stores it) joins the same conversation
+    let known = session(&c, &ip(3)).await;
+    sqlx::query(
+        "UPDATE web_chat_session SET customer_ref = 'cust-2002', customer_email = 'bob@example.test', \
+                identified_at = now(), customer_name = 'Bob Other' WHERE id = $1::uuid",
+    )
+    .bind(&known.id)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let mut join = message(&c, &known, "wk_test", "m3", "hello from a known customer");
+    join["conversation"]["id"] = json!(wire);
+    let (s, ok) = c.internal(INBOUND, join).await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(conv.as_str()));
+    let tied: Vec<String> = sqlx::query_scalar(
+        "SELECT id::text FROM web_chat_session WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(&conv)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap();
+    let mut expected = vec![owner.id.clone(), known.id.clone()];
+    expected.sort();
+    assert_eq!(
+        tied, expected,
+        "both sessions point at the one conversation"
+    );
+    let customer: Option<String> =
+        sqlx::query_scalar("SELECT customer_id FROM conversation WHERE conversation_id = $1")
+            .bind(&conv)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        customer.as_deref(),
+        Some("cust-1001"),
+        "the customer guard keeps the conversation's original customer"
+    );
+    let lines = messages_in(&c, &conv).await;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "customer:hello from a known customer"),
+        "the identified session's message landed in the conversation: {lines:?}"
+    );
+    assert_eq!(
+        c.texts("SELECT conversation_id FROM conversation").await,
+        vec![conv],
+        "no second conversation was created"
+    );
+}
+
 /// R-03: a POST retried with the same `message_id` is deduped before the rate/abuse meter, so it neither consumes a
 /// second window slot nor blocks the session as repeated text, and it answers the existing outcome (no second turn).
 #[tokio::test]
