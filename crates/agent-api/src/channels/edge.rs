@@ -218,6 +218,12 @@ pub fn router(st: EdgeState) -> Router {
             "/api/channels/{kind}/webhook/{binding_id}",
             any(byo_webhook),
         )
+        // the shared channel-ingress URL shape; same Telegram BYO webhook, so a legacy single-base override that
+        // points at the edge still works (owner 2026-12-31)
+        .route(
+            "/api/telegram/webhook/{binding_id}",
+            any(telegram_byo_webhook),
+        )
         .route("/internal/deliver", post(deliver))
         .route("/internal/notify-workers", post(notify_workers))
         .route("/internal/worker-note", post(worker_note))
@@ -282,6 +288,27 @@ async fn byo_webhook(
         return not_configured();
     };
     run_webhook(st, kind, Some(binding), method, headers, query, body).await
+}
+
+/// `POST /api/telegram/webhook/{binding_id}`: the shared channel-ingress path shape (owner 2026-12-31). It serves the
+/// same Telegram BYO webhook as `/api/channels/telegram/webhook/{binding_id}` (the old `chat.nonagentic.ai` alias).
+async fn telegram_byo_webhook(
+    State(st): State<EdgeState>,
+    Path(binding_id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    byo_webhook(
+        State(st),
+        Path(("telegram".to_string(), binding_id)),
+        method,
+        headers,
+        RawQuery(query),
+        body,
+    )
+    .await
 }
 
 async fn run_webhook(

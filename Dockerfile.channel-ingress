@@ -1,0 +1,23 @@
+# channel-ingress image (shared public channel webhook ingress, docs/channel-ingress.md).
+# Build: docker build --file Dockerfile.channel-ingress .
+# One binary: /usr/local/bin/channel-ingress. Same rust/debian bases as Dockerfile.rust.
+ARG BASE_REGISTRY=docker.io
+FROM ${BASE_REGISTRY}/library/rust:1.101.0-trixie AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p channel-ingress \
+ && mkdir /out \
+ && cp "target/release/channel-ingress" /out/
+
+FROM ${BASE_REGISTRY}/library/debian:13-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /usr/local/bin/
+# The commit this image was built from (passed by the workflow as GIT_SHA=${GITHUB_SHA}).
+ARG GIT_SHA=unknown
+ENV CHANNEL_INGRESS_GIT_SHA=${GIT_SHA}
+USER 65532:65532
+EXPOSE 8110
+ENTRYPOINT ["/usr/local/bin/channel-ingress"]

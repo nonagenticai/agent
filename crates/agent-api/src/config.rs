@@ -400,8 +400,13 @@ pub struct EdgeConfig {
     pub deliver_url: Option<String>,
     /// `WEBCHAT_PUBLIC_BASE` (B13 §4), without a trailing slash: the edge's public base a web chat binding's `snippet`
     /// loads `/webchat/widget.js` from. Unset → `https://chat.nonagentic.ai`
-    /// (crate::conversations::bindings::DEFAULT_WEBCHAT_PUBLIC_BASE).
+    /// (crate::conversations::bindings::DEFAULT_WEBCHAT_PUBLIC_BASE). Also the legacy override for the Telegram
+    /// webhook base when `TELEGRAM_WEBHOOK_PUBLIC_BASE` is unset.
     pub webchat_public_base: Option<String>,
+    /// `TELEGRAM_WEBHOOK_PUBLIC_BASE`, without a trailing slash: the public base a Telegram binding's webhook URL is
+    /// registered at. Unset → `WEBCHAT_PUBLIC_BASE` if set, else `https://channels.nonagentic.ai`
+    /// (crate::conversations::bindings::DEFAULT_TELEGRAM_WEBHOOK_PUBLIC_BASE).
+    pub telegram_webhook_public_base: Option<String>,
     /// Web chat session Turnstile (B14 §2).
     pub webchat_turnstile: WebchatTurnstileConfig,
 }
@@ -577,6 +582,10 @@ impl std::fmt::Debug for EdgeConfig {
             )
             .field("deliver_url", &self.deliver_url)
             .field("webchat_public_base", &self.webchat_public_base)
+            .field(
+                "telegram_webhook_public_base",
+                &self.telegram_webhook_public_base,
+            )
             .field("webchat_turnstile", &self.webchat_turnstile)
             .finish()
     }
@@ -958,6 +967,18 @@ impl Config {
                     });
                     if !ok {
                         anyhow::bail!("WEBCHAT_PUBLIC_BASE must be an http(s) URL");
+                    }
+                    Some(u.trim_end_matches('/').to_string())
+                }
+                None => None,
+            },
+            telegram_webhook_public_base: match trimmed("TELEGRAM_WEBHOOK_PUBLIC_BASE") {
+                Some(u) => {
+                    let ok = reqwest::Url::parse(&u).is_ok_and(|p| {
+                        matches!(p.scheme(), "http" | "https") && p.host_str().is_some()
+                    });
+                    if !ok {
+                        anyhow::bail!("TELEGRAM_WEBHOOK_PUBLIC_BASE must be an http(s) URL");
                     }
                     Some(u.trim_end_matches('/').to_string())
                 }
@@ -2575,6 +2596,15 @@ mod tests {
         let c = with("EDGE_DELIVER_URL", "http://edge.svc:8099/").unwrap();
         assert_eq!(c.edge.deliver_url.as_deref(), Some("http://edge.svc:8099"));
         assert!(with("EDGE_DELIVER_URL", "nope").is_err());
+        let c = with("TELEGRAM_WEBHOOK_PUBLIC_BASE", "https://channels.example/").unwrap();
+        assert_eq!(
+            c.edge.telegram_webhook_public_base.as_deref(),
+            Some("https://channels.example")
+        );
+        let err = with("TELEGRAM_WEBHOOK_PUBLIC_BASE", "nope")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TELEGRAM_WEBHOOK_PUBLIC_BASE"), "{err}");
     }
 
     #[test]

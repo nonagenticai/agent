@@ -5,9 +5,11 @@ The signup bot (`@nonagenticaibot`, `TELEGRAM_BOT_TOKEN`) is a different bot and
 
 How it works: the bot is a B12 job channel binding of kind `telegram` (customer side). Its token and webhook secret are
 the binding's credential (sealed in the `agent` DB, never returned by the API). Telegram calls
-`https://chat.nonagentic.ai/api/channels/telegram/webhook/<binding id>` with the header
+`https://channels.nonagentic.ai/api/telegram/webhook/<binding id>` (the shared `channel-ingress`, which forwards to
+agent-edge's `/api/channels/telegram/webhook/<binding id>` in-cluster) with the header
 `X-Telegram-Bot-Api-Secret-Token`; the edge checks it, drops senders outside `settings.allowed_user_ids`, and hands the
-message to agent-api (stored, deduped on `update_id`); the answer goes out with `sendMessage`.
+message to agent-api (stored, deduped on `update_id`); the answer goes out with `sendMessage`. The old
+`https://chat.nonagentic.ai/api/channels/telegram/webhook/<binding id>` route stays accepted as a migration alias.
 
 Rules: the token and the secret never go into git in plaintext, a PR, an issue, chat, or the web UI's label/settings.
 Do not paste them on a shell command line either — use `read -rs` as below.
@@ -62,7 +64,7 @@ the binding up within 60 s.
 
 ```sh
 curl -s "https://api.telegram.org/bot${TG_TOKEN}/setWebhook" \
-  --data-urlencode "url=https://chat.nonagentic.ai/api/channels/telegram/webhook/${BINDING}" \
+  --data-urlencode "url=https://channels.nonagentic.ai/api/telegram/webhook/${BINDING}" \
   --data-urlencode "secret_token=${TG_SECRET}" \
   --data-urlencode 'allowed_updates=["message","callback_query"]' \
   -d drop_pending_updates=true
