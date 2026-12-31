@@ -118,8 +118,10 @@ mod tests {
             assert!(prompt.contains("exactly one JSON object"), "{prompt}");
             assert!(prompt.contains("malformed"), "{prompt}");
         }
-        assert_eq!(JUDGE_TEMPERATURE, 0.0);
-        assert!(JUDGE_MAX_TOKENS > 0 && JUDGE_MAX_TOKENS <= 4096);
+        let temperature = JUDGE_TEMPERATURE;
+        let max_tokens = JUDGE_MAX_TOKENS;
+        assert_eq!(temperature, 0.0);
+        assert!((1..=4096).contains(&max_tokens));
     }
 
     #[test]
