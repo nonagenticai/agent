@@ -41,8 +41,8 @@
 //!   kept_shared, failed}`: approves a removal strata_ingest held, or removes pages it kept, for exactly the pages
 //!   named, which must be `left_pages` of the run. No re-sync starts meanwhile. 409 `run_in_progress`,
 //!   `pages_being_removed` (also from a re-sync), `run_superseded`, `pages_changed`,
-//!   `removal_unavailable`; 422 `invalid_pages`; 404 `run_not_found`. A removal that takes longer than a minute goes on
-//!   by itself and answers with `pending`: the number of pages.
+//!   `removal_unavailable`, `removal_shared`; 422 `invalid_pages`; 404 `run_not_found`. A removal that takes longer than
+//!   a minute goes on by itself and answers with `pending`: the number of pages.
 //!
 //! `schedule` is stored and shown, never run here (D82; the scheduler is T8b's and is switched off).
 use std::time::Duration;
