@@ -632,8 +632,14 @@ async fn remove_pages(
 ) -> ApiResult<Json<Value>> {
     // its own task: a closed browser tab must not leave the pages half removed and the source claimed
     let pending = b.document_ids.len();
-    let work =
-        tokio::spawn(async move { runs::remove_pages(&st, &ctx, id, run, &b.document_ids).await });
+    let work = tokio::spawn(async move {
+        let done = runs::remove_pages(&st, &ctx, id, run, &b.document_ids).await;
+        if let Err(e) = &done {
+            // after `pending` nobody else hears of it
+            tracing::warn!(source = %id, run = %run, code = e.code(), error = %e, "pages not removed");
+        }
+        done
+    });
     // shorter than the public edge waits for an answer
     match tokio::time::timeout(Duration::from_secs(60), work).await {
         Ok(done) => Ok(Json(done.map_err(|e| ApiError::Internal(e.into()))??)),

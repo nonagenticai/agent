@@ -1150,28 +1150,171 @@ async fn a_failed_removal_is_resumed() {
     let run = w
         .crawl_run(&id, &[&a], &[&b, &c], kept, json!({"removed": 0}))
         .await;
+    // the crawl stopped at its limit before c: strata_ingest does not name it
+    let job = run["ingest_job_ids"][0].as_str().unwrap().to_string();
+    lock(&w.fake.ingest)
+        .removals
+        .insert(job, vec![left_page(&b, "unclaimed")]);
     // more failures than one request resumes: nothing is reported as removed
     lock(&w.fake.ingest).removals_fail = 3;
     let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
     assert_eq!((s, &r["failed"]), (StatusCode::OK, &json!([b])), "{r}");
     assert!(w.has_doc(&b));
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), sorted(&[&b, &c]), "still listed");
-    // the next request finishes it first, then its own
-    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b, &c]).await;
-    assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(2)), "{r}");
-    assert!(w.has_doc(&a) && !w.has_doc(&b) && !w.has_doc(&c));
+    assert_eq!(detail["left_blocked"], "failed");
+    for p in detail["left_pages"].as_array().unwrap() {
+        assert_eq!(p["removable"], json!(p["id"] == json!(b)), "{p}");
+    }
+    // c was never approved, so it is not taken along and not called removed
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b, &c]).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "removal_unavailable"),
+        "{e}"
+    );
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(
+        (s, r),
+        (
+            StatusCode::OK,
+            json!({"deleted": 1, "already_gone": 0, "kept_shared": 0, "failed": []})
+        )
+    );
+    assert!(w.has_doc(&a) && !w.has_doc(&b) && w.has_doc(&c));
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(
+        detail["run"]["documents"], 2,
+        "a, and c that nobody removed"
+    );
+    assert!(detail["left_blocked"].is_null() && left_ids(&detail).is_empty());
+}
+
+#[tokio::test]
+async fn a_page_ingest_did_not_really_remove_is_not_called_removed() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    // strata_ingest forgets the page, but the document stays
+    lock(&w.fake.ingest).rag = None;
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!((s, &r["failed"]), (StatusCode::OK, &json!([b])), "{r}");
+    assert_eq!(r["deleted"], 0);
+    assert_eq!(w.run_detail(&id, &run).await["run"]["documents"], 2);
+}
+
+#[tokio::test]
+async fn a_removal_is_recorded_before_it_starts_and_ends_only_its_own_claim() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    let job = run["ingest_job_ids"][0].as_str().unwrap().to_string();
+    let path = format!("/api/ingest/jobs/{job}/removals");
+    let audits = |action: &'static str| {
+        sqlx::query_as::<_, (Value, String)>(
+            "SELECT details, status FROM audit_event WHERE action = $1 AND resource_id = $2 ORDER BY id",
+        )
+        .bind(action)
+        .bind(id.clone())
+        .fetch_all(&w.e.owner)
+    };
+    // strata_ingest fails while it is asked: the intent and the failure are both on record
+    lock(&w.fake.ingest).script("POST", &path, 500, json!({}));
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+    let intent = audits("source.pages_removal").await.unwrap();
+    assert_eq!(intent.len(), 1);
+    assert_eq!(intent[0].0["document_ids"], json!([b]));
+    let result = audits("source.pages_removed").await.unwrap();
+    assert_eq!((result.len(), result[0].1.as_str()), (1, "failure"));
+    assert_eq!(
+        (&result[0].0["deleted"], &result[0].0["failed"]),
+        (&json!(0), &json!(1))
+    );
+
+    // the next one is stopped right before its approval
+    let pause = lock(&w.fake.ingest).pause_at("POST", &path);
+    let picked = [b.as_str()];
+    let removal = w.remove_pages(&w.km, &id, &run, &picked);
+    let meanwhile = async {
+        pause.reached.notified().await;
+        assert_eq!(audits("source.pages_removal").await.unwrap().len(), 2);
+        assert_eq!(audits("source.pages_removed").await.unwrap().len(), 1);
+        let (s, e) = w.resync(&id, Value::Null).await;
+        assert_eq!(
+            (s, code(&e)),
+            (StatusCode::CONFLICT, "pages_being_removed"),
+            "{e}"
+        );
+        // someone else's claim, as if this one had expired
+        sqlx::query(
+            "UPDATE source_run SET replace_report = jsonb_set(replace_report, '{removing,token}', '\"other\"') \
+              WHERE id = $1::uuid",
+        )
+        .bind(run["id"].as_str().unwrap())
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+        pause.release.notify_one();
+    };
+    let ((s, r), ()) = tokio::join!(removal, meanwhile);
+    assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(1)), "{r}");
+    assert_eq!(audits("source.pages_removed").await.unwrap().len(), 2);
+    let (s, e) = w.resync(&id, Value::Null).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "pages_being_removed"),
+        "the other claim stands: {e}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_run_that_delivered_every_page_again_hides_no_held_page() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    let (s, going) = w.resync(&id, Value::Null).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{going}");
+    // it delivered a, the only page with the earlier run's stamp, and then failed
+    lock(&w.fake.rag)
+        .documents
+        .retain(|(_, d)| d["id"].as_str() != Some(a.as_str()));
+    w.put_doc(rag_doc(&a, w.sid, &id, "A", going["id"].as_str()));
+    w.settle(going["ingest_job_ids"][0].as_str().unwrap(), "failed", &[]);
+    w.runs(&id).await;
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), sorted(&[&b]));
 }
 
 #[tokio::test]
 async fn a_page_beyond_the_limit_is_not_listed_and_an_unknown_one_is_named() {
     let w = world().await;
     let id = w.create(crawl_of(&w, "Help centre")).await;
-    let (a, b, c, old) = (doc_id(), doc_id(), doc_id(), doc_id());
+    let (a, b, c, old, used) = (doc_id(), doc_id(), doc_id(), doc_id(), doc_id());
     w.crawl_run(&id, &[&a, &b, &c], &[], json!({}), json!({"removed": 0}))
         .await;
     // in the source since before strata_ingest kept track of its pages
     w.put_doc(rag_doc(&old, w.sid, &id, "Old", None));
+    w.put_doc(rag_doc(&used, w.sid, &id, "Used", None));
+    let other = w.create(w.website("Other site")).await;
+    w.completed_run(&other, &[&used]).await;
     let (s, going) = w.resync(&id, Value::Null).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{going}");
     let parent = going["ingest_job_ids"][0].as_str().unwrap().to_string();
@@ -1192,7 +1335,7 @@ async fn a_page_beyond_the_limit_is_not_listed_and_an_unknown_one_is_named() {
         .removals
         .insert(job, vec![left_page(&b, "unclaimed")]);
     let detail = w.run_detail(&id, &run).await;
-    assert_eq!(left_ids(&detail), sorted(&[&b, &old]));
+    assert_eq!(left_ids(&detail), sorted(&[&b, &old, &used]));
     let untracked = detail["left_pages"]
         .as_array()
         .unwrap()
@@ -1200,12 +1343,33 @@ async fn a_page_beyond_the_limit_is_not_listed_and_an_unknown_one_is_named() {
         .find(|p| p["id"] == json!(old))
         .unwrap();
     assert_eq!(untracked["why"], "untracked");
-    assert_eq!(untracked["removable"], false);
-    for d in [&c, &old] {
-        let (s, e) = w.remove_pages(&w.km, &id, &run, &[d]).await;
-        assert_eq!(s, StatusCode::CONFLICT, "{e}");
-    }
-    assert!(w.has_doc(&c) && w.has_doc(&old));
+    assert_eq!(untracked["removable"], true);
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&c]).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "pages_changed"),
+        "{e}"
+    );
+    // strata_ingest has no record of these: they are deleted here, but for the one another source uses
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&old, &used]).await;
+    assert_eq!(
+        (s, r),
+        (
+            StatusCode::OK,
+            json!({"deleted": 1, "already_gone": 0, "kept_shared": 1, "failed": []})
+        )
+    );
+    assert!(w.has_doc(&b) && w.has_doc(&c) && !w.has_doc(&old) && w.has_doc(&used));
+    assert!(w.approvals().is_empty());
+    let audit: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'source.pages_removal' AND resource_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(audit["document_ids"], json!([old]));
+    assert_eq!(audit["deleted_by"], "agent_api");
 }
 
 #[tokio::test]
@@ -1349,7 +1513,8 @@ async fn no_resync_starts_while_pages_are_being_removed() {
     let claim = |until: &'static str| {
         sqlx::query(
             "UPDATE source_run SET replace_report = replace_report || \
-                jsonb_build_object('removing_until', now() + $2::text::interval) WHERE id = $1::uuid",
+                jsonb_build_object('removing', jsonb_build_object('token', 'other', \
+                    'until', now() + $2::text::interval)) WHERE id = $1::uuid",
         )
         .bind(run["id"].as_str().unwrap().to_string())
         .bind(until)

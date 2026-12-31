@@ -67,8 +67,10 @@ const ORPHAN_AFTER_SECS: i64 = 60;
 const MESSAGE_CHARS: usize = 500;
 /// Most left pages one request removes (and strata_ingest's limit for one approval).
 const MAX_REMOVE_PAGES: usize = 1000;
-/// How long a removal claims its source at most, and how long it keeps deleting: the rest is for the calls under way.
-const CLAIM_SECS: f64 = 600.0;
+/// How long a removal claims its source at most, how long it may take to check the picked pages, and how long each of
+/// its two kinds of removal goes on; together they end before the claim does.
+const CLAIM_SECS: f64 = 900.0;
+const PREPARE_SECS: u64 = 120;
 const REMOVE_SECS: u64 = 240;
 /// How often a failed removal is resumed in strata_ingest within one request.
 const REMOVE_RETRIES: u32 = 2;
@@ -130,6 +132,12 @@ pub struct Run {
 impl Run {
     /// UI `SourceRun` (`web/src/lib/api/types/tenant.ts`).
     pub fn json(&self) -> Value {
+        // the marks a removal keeps in the report are not part of it ([`claim`], [`intend`])
+        let mut report = self.replace_report.clone();
+        if let Some(o) = report.as_mut().and_then(Value::as_object_mut) {
+            o.remove("removing");
+            o.remove("approved");
+        }
         json!({
             "id": self.id,
             "source_id": self.source_id,
@@ -143,7 +151,7 @@ impl Run {
             "ingest_job_ids": self.ingest_job_ids,
             "mapping": self.mapping,
             "uploads": self.uploads,
-            "replace_report": self.replace_report,
+            "replace_report": report,
         })
     }
 
@@ -1714,8 +1722,12 @@ struct Review {
     run: Uuid,
     /// The run's crawl or sitemap job in strata_ingest, which removes the pages it keeps track of.
     job: Option<Uuid>,
-    /// Why strata_ingest takes no approval now: `newer_run`, `busy` or `unavailable`.
+    /// Why strata_ingest takes no approval now: `newer_run`, `busy`, `failed` (an earlier approval did not finish; its
+    /// own pages can be picked again) or `unavailable`.
     blocked: Option<&'static str>,
+    /// The pages of that failed approval: the next one finishes it first.
+    resume: Vec<Uuid>,
+    store: StrataStoreId,
     pages: Vec<LeftPage>,
 }
 
@@ -1729,7 +1741,7 @@ impl Review {
 enum Waiting {
     /// These, and nothing else it knows; `true`: a newer run exists, so it takes no approval.
     Listed(bool, Vec<ingest::Removal>),
-    /// An approved removal failed; it is resumed by the next approval ([`remove_by_ingest`]).
+    /// An approved removal failed; it is finished when its pages are picked again ([`remove_by_ingest`]).
     Failed,
     /// It works on an approval.
     Busy,
@@ -1737,24 +1749,35 @@ enum Waiting {
     Unavailable,
 }
 
-async fn waiting(st: &AppState, ctx: &JobCtx, job: Uuid) -> Waiting {
-    let Ok(p) = strata::plane(st, ctx.t.tenant, Service::Ingest).await else {
+/// `view`: the job as strata_ingest shows it; `None` = no answer.
+async fn waiting(st: &AppState, ctx: &JobCtx, job: Uuid, view: Option<&Value>) -> Waiting {
+    let Some(view) = view else {
         return Waiting::Unavailable;
     };
-    let Ok(view) = ingest::get(&st.http, &p, job).await else {
-        return Waiting::Unavailable;
-    };
-    match s(&view, "status") {
-        "completed" => match ingest::removals(&st.http, &p, job).await {
-            Ok((newer, pages)) => Waiting::Listed(newer, pages),
-            Err(e) if e.code() == "conflict" => Waiting::Busy,
-            Err(_) => Waiting::Unavailable,
-        },
+    match s(view, "status") {
+        "completed" => {
+            let Ok(p) = strata::plane(st, ctx.t.tenant, Service::Ingest).await else {
+                return Waiting::Unavailable;
+            };
+            match ingest::removals(&st.http, &p, job).await {
+                Ok((newer, pages)) => Waiting::Listed(newer, pages),
+                Err(e) if e.code() == "conflict" => Waiting::Busy,
+                Err(_) => Waiting::Unavailable,
+            }
+        }
         // a crawl that failed by itself has nothing approved to resume
-        "failed" if has_approval(&view) => Waiting::Failed,
+        "failed" if has_approval(view) => Waiting::Failed,
         "queued" | "running" => Waiting::Busy,
         _ => Waiting::Unavailable,
     }
+}
+
+/// strata_ingest's view of job `job`; `None` when it does not answer or know it.
+async fn job_view(st: &AppState, ctx: &JobCtx, job: Uuid) -> Option<Value> {
+    let p = strata::plane(st, ctx.t.tenant, Service::Ingest)
+        .await
+        .ok()?;
+    ingest::get(&st.http, &p, job).await.ok()
 }
 
 /// Whether the job took an approval: a `retract` step whose key starts with `approved`.
@@ -1812,31 +1835,46 @@ async fn review_of(st: &AppState, ctx: &JobCtx, src: &RunSource) -> ApiResult<Op
         return Ok(None);
     }
     let docs = source_documents(st, ctx, store, src.id).await?;
-    let own = run.id.to_string();
-    if !docs
-        .iter()
-        .any(|d| d.source_run.as_deref() == Some(own.as_str()))
-    {
+    let job = run
+        .ingest_job_ids
+        .first()
+        .and_then(|j| Uuid::parse_str(j).ok());
+    let view = match job {
+        Some(job) => job_view(st, ctx, job).await,
+        None => None,
+    };
+    let wrote_here = match view.as_ref().map(|v| s(v, "store_id")) {
+        Some(at) if !at.is_empty() => at == store.to_string(),
+        // strata_ingest does not say: then only the run's own stamp proves it (a later run may have replaced it)
+        _ => {
+            let own = run.id.to_string();
+            docs.iter()
+                .any(|d| d.source_run.as_deref() == Some(own.as_str()))
+        }
+    };
+    if !wrote_here {
         return Ok(None);
     }
     let since: HashSet<String> = since.iter().map(Uuid::to_string).collect();
     let crawled: HashSet<String> = crawled.into_iter().collect();
     let tracked: HashSet<&String> = run.document_ids.iter().collect();
-    let job = run
-        .ingest_job_ids
-        .first()
-        .filter(|_| by_crawl)
-        .and_then(|j| Uuid::parse_str(j).ok());
+    let job = job.filter(|_| by_crawl);
     let said = match job {
-        Some(job) => waiting(st, ctx, job).await,
+        Some(job) => waiting(st, ctx, job, view.as_ref()).await,
         None => Waiting::Unavailable,
     };
     let blocked = match &said {
         _ if !by_crawl => None,
         Waiting::Listed(true, _) => Some("newer_run"),
-        Waiting::Listed(false, _) | Waiting::Failed => None,
+        Waiting::Listed(false, _) => None,
+        Waiting::Failed => Some("failed"),
         Waiting::Busy => Some("busy"),
         Waiting::Unavailable => Some("unavailable"),
+    };
+    // strata_ingest names no page until the failed approval is finished: only what was approved then is known to go
+    let resume: Vec<Uuid> = match &said {
+        Waiting::Failed => approved_in(run.replace_report.as_ref()),
+        _ => Vec::new(),
     };
     let listed: Option<HashMap<Uuid, &ingest::Removal>> = match &said {
         Waiting::Listed(_, l) => Some(l.iter().map(|x| (x.document_id, x)).collect()),
@@ -1868,8 +1906,12 @@ async fn review_of(st: &AppState, ctx: &JobCtx, src: &RunSource) -> ApiResult<Op
         } else {
             LeftWhy::NotDelivered
         };
-        // an untracked page cannot go through strata_ingest, and a crawl source's pages go no other way
-        let removable = why == LeftWhy::EarlierCrawl || (why.by_ingest() && blocked.is_none());
+        let removable = match why {
+            LeftWhy::EarlierCrawl => true,
+            LeftWhy::NotDelivered => resume.contains(&doc.id),
+            // `listed`: strata_ingest answered, and has no record of an untracked page that could go stale
+            _ => blocked.is_none() && listed.is_some(),
+        };
         pages.push(LeftPage::of(doc, why, None, removable));
     }
     // deleted in strata_rag by hand: strata_ingest counts them as held until it is told
@@ -1885,6 +1927,17 @@ async fn review_of(st: &AppState, ctx: &JobCtx, src: &RunSource) -> ApiResult<Op
                 removable: blocked.is_none(),
             });
         }
+    }
+    for id in resume.iter().filter(|d| !there.contains(*d)) {
+        pages.push(LeftPage {
+            id: *id,
+            why: LeftWhy::NotDelivered,
+            title: "A page of the removal that did not finish".into(),
+            source: String::new(),
+            added_at: None,
+            store: None,
+            removable: true,
+        });
     }
     // the old store's copies go only once the new store has the pages
     if run.status == "completed" {
@@ -1905,6 +1958,8 @@ async fn review_of(st: &AppState, ctx: &JobCtx, src: &RunSource) -> ApiResult<Op
         run: run.id,
         job,
         blocked,
+        resume,
+        store,
         pages,
     }))
 }
@@ -1913,7 +1968,7 @@ async fn review_of(st: &AppState, ctx: &JobCtx, src: &RunSource) -> ApiResult<Op
 async fn removing(c: &mut sqlx::PgConnection, source_id: Uuid) -> ApiResult<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM source_run WHERE source_id = $1 \
-            AND (replace_report ->> 'removing_until')::timestamptz > clock_timestamp())",
+            AND (replace_report #>> '{removing,until}')::timestamptz > clock_timestamp())",
     )
     .bind(source_id)
     .fetch_one(&mut *c)
@@ -1930,8 +1985,10 @@ fn pages_being_removed() -> ApiError {
 
 /// Claims the source for a removal on run `id`: no re-sync starts and no second removal runs until [`release`]. A
 /// re-sync takes the same tenant lock before its run row exists, so one of the two always sees the other. The claim
-/// ends by itself after [`CLAIM_SECS`], should this process stop.
-async fn claim(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<()> {
+/// ends by itself after [`CLAIM_SECS`], should this process stop. The answer is the claim's token: only its owner ends
+/// it.
+async fn claim(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<Uuid> {
+    let token = Uuid::new_v4();
     let mut tx = ctx.begin(&st.db).await?;
     tenancy::lock_tenant_row(&mut tx, ctx.t.tenant).await?;
     if sources::running(&mut tx, source_id).await? {
@@ -1942,24 +1999,28 @@ async fn claim(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiRes
     }
     sqlx::query(
         "UPDATE source_run SET replace_report = COALESCE(replace_report, $2) \
-            || jsonb_build_object('removing_until', clock_timestamp() + make_interval(secs => $3)) WHERE id = $1",
+            || jsonb_build_object('removing', jsonb_build_object('token', $4::text, \
+                 'until', clock_timestamp() + make_interval(secs => $3))) WHERE id = $1",
     )
     .bind(id)
     .bind(report(0, 0, 0, &[]))
     .bind(CLAIM_SECS)
+    .bind(token.to_string())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(token)
 }
 
-/// Ends a [`claim`].
-async fn release(st: &AppState, ctx: &JobCtx, id: Uuid) -> ApiResult<()> {
+/// Ends the [`claim`] `token`, and no other's.
+async fn release(st: &AppState, ctx: &JobCtx, id: Uuid, token: Uuid) -> ApiResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "UPDATE source_run SET replace_report = replace_report - 'removing_until' WHERE id = $1",
+        "UPDATE source_run SET replace_report = replace_report - 'removing' \
+          WHERE id = $1 AND replace_report #>> '{removing,token}' = $2",
     )
     .bind(id)
+    .bind(token.to_string())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2000,9 +2061,10 @@ async fn left_at_the_end(
 /// nothing outside it is touched: 409 `run_in_progress` while a re-sync runs (it may be delivering these pages again),
 /// `pages_being_removed` while another removal runs, `run_superseded` when a newer run saw the pages, `pages_changed`
 /// when one of them is no longer under review, `removal_unavailable` when one cannot be removed now. The pages
-/// strata_ingest keeps track of are removed by strata_ingest, which then forgets them; those in the previous store or
-/// from an earlier crawl of a source that lists URLs now are deleted here. A page another source or an upload shares is kept. The source is
-/// claimed for the duration, so no re-sync starts halfway.
+/// strata_ingest keeps track of are removed by strata_ingest, which then forgets them; those it does not know, those in
+/// the previous store and those from an earlier crawl of a source that lists URLs now are deleted here. A page another
+/// source or an upload shares is kept. The source is claimed for the duration, so no re-sync starts halfway. What is
+/// about to go is recorded before anything is deleted ([`intend`]), and what went after it.
 pub async fn remove_pages(
     st: &AppState,
     ctx: &JobCtx,
@@ -2021,23 +2083,34 @@ pub async fn remove_pages(
         return Err(sources::run_in_progress());
     }
     load(st, ctx, source_id, id).await?;
-    claim(st, ctx, source_id, id).await?;
-    let done = remove_claimed(st, ctx, &src, id, documents).await;
-    if let Err(e) = release(st, ctx, id).await {
+    let token = claim(st, ctx, source_id, id).await?;
+    let done = remove_claimed(st, ctx, &src, id, token, documents).await;
+    if let Err(e) = release(st, ctx, id, token).await {
         // the claim ends by itself; the removal's own outcome is what the caller needs
         tracing::warn!(run = %id, error = %e, "removal claim not released");
     }
     done
 }
 
-/// [`remove_pages`] once the source is claimed.
-async fn remove_claimed(
+/// What a removal is about to do.
+struct Plan {
+    review: Review,
+    /// Kept: another source or an upload uses them.
+    shared: Vec<Uuid>,
+    /// Through strata_ingest, the pages of an approval it still has to finish included.
+    by_ingest: Vec<Uuid>,
+    /// Deleted in strata_rag from here.
+    here: Vec<Uuid>,
+}
+
+/// Checks the picked `documents` against what is left now. Deletes nothing.
+async fn plan(
     st: &AppState,
     ctx: &JobCtx,
     src: &RunSource,
     id: Uuid,
     documents: &[Uuid],
-) -> ApiResult<Value> {
+) -> ApiResult<Plan> {
     let changed = || {
         ApiError::Conflict(
             "pages_changed",
@@ -2064,9 +2137,12 @@ async fn remove_claimed(
                 Some("newer_run") => {
                     "A newer re-sync of this source exists but did not get far enough. Re-sync again and review its pages."
                 }
+                Some("failed") => {
+                    "An earlier removal did not finish. Remove its pages again first, or re-sync the source."
+                }
                 Some("busy") => "strata_ingest is still working on an earlier removal. Try again in a moment.",
                 Some(_) => "strata_ingest cannot remove single pages yet, or did not answer. Nothing was removed.",
-                None => "One of these pages cannot be removed here: strata_ingest does not know it.",
+                None => "One of these pages cannot be removed now.",
             }
             .into(),
         ));
@@ -2079,30 +2155,137 @@ async fn remove_claimed(
         let d = d.to_string();
         elsewhere.contains(&d) || uploaded.contains(&d)
     });
-    let (by_ingest, here): (Vec<Uuid>, Vec<Uuid>) =
-        targets.iter().partition(|d| left[*d].why.by_ingest());
+    let (mut by_ingest, here): (Vec<Uuid>, Vec<Uuid>) =
+        targets.into_iter().partition(|d| left[d].why.by_ingest());
+    if !by_ingest.is_empty() {
+        for d in &review.resume {
+            if !by_ingest.contains(d) {
+                by_ingest.push(*d);
+            }
+        }
+    }
+    drop(left);
+    Ok(Plan {
+        review,
+        shared,
+        by_ingest,
+        here,
+    })
+}
+
+/// The pages of a run's last approval that strata_ingest did not confirm ([`intend`]).
+fn approved_in(report: Option<&Value>) -> Vec<Uuid> {
+    report
+        .and_then(|r| r.get("approved")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|d| Uuid::parse_str(d.as_str()?).ok())
+        .collect()
+}
+
+/// Records who is about to remove which pages, before the first one goes: the audit names every page, and the run keeps
+/// those strata_ingest is asked for, so that an approval that fails or is cut off can be finished. 409
+/// `pages_being_removed` when the claim `token` is no longer ours.
+async fn intend(
+    st: &AppState,
+    ctx: &JobCtx,
+    src: &RunSource,
+    id: Uuid,
+    token: Uuid,
+    plan: &Plan,
+) -> ApiResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    tenancy::lock_tenant_row(&mut tx, ctx.t.tenant).await?;
+    let ours = sqlx::query(
+        "UPDATE source_run SET replace_report = CASE WHEN cardinality($3::text[]) = 0 THEN replace_report \
+                ELSE replace_report || jsonb_build_object('approved', to_jsonb($3::text[])) END \
+          WHERE id = $1 AND replace_report #>> '{removing,token}' = $2 \
+            AND (replace_report #>> '{removing,until}')::timestamptz > clock_timestamp()",
+    )
+    .bind(id)
+    .bind(token.to_string())
+    .bind(plan.by_ingest.iter().map(Uuid::to_string).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    if ours.rows_affected() == 0 {
+        return Err(pages_being_removed());
+    }
+    for (by, pages) in [
+        ("strata_ingest", &plan.by_ingest),
+        ("agent_api", &plan.here),
+    ] {
+        for some in pages.chunks(AUDITED_PAGES) {
+            let named: Vec<String> = some.iter().map(Uuid::to_string).collect();
+            let ev = Event::new("source.pages_removal", "source", src.id.to_string())
+                .job(&ctx.job_key)
+                .detail("run_id", id.to_string())
+                .detail("deleted_by", by)
+                .detail("document_ids", named);
+            audit::record(&mut tx, &ctx.t.actor(), ev).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`remove_pages`] once the source is claimed.
+async fn remove_claimed(
+    st: &AppState,
+    ctx: &JobCtx,
+    src: &RunSource,
+    id: Uuid,
+    token: Uuid,
+    documents: &[Uuid],
+) -> ApiResult<Value> {
+    let checks = std::time::Duration::from_secs(PREPARE_SECS);
+    let plan = tokio::time::timeout(checks, plan(st, ctx, src, id, documents))
+        .await
+        .map_err(|_| {
+            ApiError::Unavailable(
+                "unavailable",
+                "The knowledge service took too long to answer. Nothing was removed.".into(),
+                None,
+            )
+        })??;
+    intend(st, ctx, src, id, token, &plan).await?;
+
+    let left: HashMap<Uuid, &LeftPage> = plan.review.pages.iter().map(|p| (p.id, p)).collect();
     let (mut deleted, mut gone, mut failed) = (0u64, 0u64, Vec::new());
-    if let Some(job) = review.job
-        && !by_ingest.is_empty()
+    let mut refused: Option<ApiError> = None;
+    if let Some(job) = plan.review.job
+        && !plan.by_ingest.is_empty()
     {
-        let still = remove_by_ingest(st, ctx, job, &by_ingest).await?;
-        for d in by_ingest {
-            if still.contains(&d) {
+        let went = match remove_by_ingest(st, ctx, src, &plan, job).await {
+            Ok(went) => went,
+            Err(e) => {
+                refused = Some(e);
+                HashSet::new()
+            }
+        };
+        for d in &plan.by_ingest {
+            if !went.contains(d) {
                 failed.push(d.to_string());
-            } else if left[&d].added_at.is_some() {
+            } else if left.get(d).is_some_and(|p| p.added_at.is_some()) {
                 deleted += 1;
             } else {
                 gone += 1;
             }
         }
     }
-    let here: Vec<String> = here.iter().map(Uuid::to_string).collect();
-    let (d, g, f) = delete_claimed(st, ctx, &here).await;
-    deleted += d;
-    gone += g;
-    failed.extend(f);
-    let removed: BTreeSet<String> = targets
+    let unconfirmed = failed.clone();
+    let here: Vec<String> = plan.here.iter().map(Uuid::to_string).collect();
+    if refused.is_none() {
+        let (d, g, f) = delete_claimed(st, ctx, &here).await;
+        deleted += d;
+        gone += g;
+        failed.extend(f);
+    } else {
+        failed.extend(here);
+    }
+    let removed: BTreeSet<String> = plan
+        .by_ingest
         .iter()
+        .chain(&plan.here)
         .map(Uuid::to_string)
         .filter(|d| !failed.contains(d))
         .collect();
@@ -2117,7 +2300,8 @@ async fn remove_claimed(
     .await?;
     let (mut docs, mut pages, rep) = now.ok_or_else(run_not_found)?;
     docs.retain(|d| !removed.contains(d));
-    let rest: Vec<&LeftPage> = review
+    let rest: Vec<&LeftPage> = plan
+        .review
         .pages
         .iter()
         .filter(|p| !removed.contains(&p.id.to_string()))
@@ -2127,6 +2311,14 @@ async fn remove_claimed(
     }
     let mut rep = rep.unwrap_or_else(|| report(0, 0, 0, &[]));
     rep["deleted"] = json!(rep["deleted"].as_u64().unwrap_or(0) + deleted);
+    if !plan.by_ingest.is_empty()
+        && let Some(o) = rep.as_object_mut()
+    {
+        o.remove("approved");
+        if !unconfirmed.is_empty() {
+            o.insert("approved".into(), json!(unconfirmed));
+        }
+    }
     sqlx::query(
         "UPDATE source_run SET document_ids = $2, documents = $3, pages = $4, replace_report = $5 WHERE id = $1",
     )
@@ -2146,7 +2338,7 @@ async fn remove_claimed(
         .detail("run_id", id.to_string())
         .detail("deleted", deleted)
         .detail("already_gone", gone)
-        .detail("kept_shared", shared.len())
+        .detail("kept_shared", plan.shared.len())
         .detail("failed", failed.len())
         .detail("document_ids", json!(named));
     if !failed.is_empty() {
@@ -2154,47 +2346,62 @@ async fn remove_claimed(
     }
     audit::record(&mut tx, &ctx.t.actor(), ev).await?;
     tx.commit().await?;
-    Ok(report(deleted, gone, shared.len(), &failed))
+    match refused {
+        Some(e) => Err(e),
+        None => Ok(report(deleted, gone, plan.shared.len(), &failed)),
+    }
 }
 
-/// Has strata_ingest remove `documents`, which completed crawl or sitemap job `job` held or kept, and forget them. The
-/// ones that are still there afterwards; all of them when the job did not finish in time or keeps failing.
+/// Has strata_ingest remove the pages `plan.by_ingest`, which crawl or sitemap job `job` held or kept, and forget them.
+/// Answers the pages that certainly went: approved, no longer listed by strata_ingest and no longer in strata_rag. An
+/// error means that strata_ingest took none of them.
 async fn remove_by_ingest(
     st: &AppState,
     ctx: &JobCtx,
+    src: &RunSource,
+    plan: &Plan,
     job: Uuid,
-    documents: &[Uuid],
 ) -> ApiResult<HashSet<Uuid>> {
     let p = strata::plane(st, ctx.t.tenant, Service::Ingest).await?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(REMOVE_SECS);
-    let all: HashSet<Uuid> = documents.iter().copied().collect();
     // an earlier approval that failed is finished first: until then the job takes no other
-    if s(&ingest::get(&st.http, &p, job).await?, "status") != "completed"
-        && !settled(st, &p, job, until).await
-    {
-        return Ok(all);
+    let mut approved: HashSet<Uuid> = plan.review.resume.iter().copied().collect();
+    if !approved.is_empty() && !settled(st, &p, job, until).await {
+        return Ok(HashSet::new());
     }
-    let (_, pages) = ingest::removals(&st.http, &p, job).await?;
-    let mut keys: Vec<String> = pages
+    let mut keys: Vec<(String, Uuid)> = ingest::removals(&st.http, &p, job)
+        .await?
+        .1
         .into_iter()
-        .filter(|x| all.contains(&x.document_id))
-        .map(|x| x.item_key)
+        .filter(|x| plan.by_ingest.contains(&x.document_id))
+        .map(|x| (x.item_key, x.document_id))
         .collect();
     keys.sort();
     for some in keys.chunks(MAX_REMOVE_PAGES) {
-        ingest::approve_removals(&st.http, &p, job, some).await?;
+        let named: Vec<String> = some.iter().map(|(k, _)| k.clone()).collect();
+        match ingest::approve_removals(&st.http, &p, job, &named).await {
+            Ok(()) => approved.extend(some.iter().map(|(_, d)| *d)),
+            Err(e) if approved.is_empty() => return Err(e),
+            Err(_) => break,
+        }
         if !settled(st, &p, job, until).await {
-            return Ok(all);
+            return Ok(HashSet::new());
         }
     }
-    let Ok((_, pages)) = ingest::removals(&st.http, &p, job).await else {
-        return Ok(all);
+    let (Ok((_, listed)), Ok(docs)) = (
+        ingest::removals(&st.http, &p, job).await,
+        source_documents(st, ctx, plan.review.store, src.id).await,
+    ) else {
+        return Ok(HashSet::new());
     };
-    Ok(pages
-        .into_iter()
+    for d in listed
+        .iter()
         .map(|x| x.document_id)
-        .filter(|d| all.contains(d))
-        .collect())
+        .chain(docs.iter().map(|d| d.id))
+    {
+        approved.remove(&d);
+    }
+    Ok(approved)
 }
 
 /// Waits until `job` is `completed` again, resuming it when it fails ([`REMOVE_RETRIES`] times).
@@ -2322,7 +2529,7 @@ async fn run_documents(
 /// reused as UI `KnowledgeDocument`s (`language` = the source's, D68). strata_ingest not answering: the jobs are left out.
 /// `left_pages`: on the run that decides ([`review_of`]), the pages still in the knowledge that wait for a person
 /// ([`remove_pages`] takes the `removable` ones); they are not among `documents`. `left_blocked`: why strata_ingest
-/// takes no approval now (`newer_run`, `busy`, `unavailable`).
+/// takes no approval now (`newer_run`, `busy`, `failed`, `unavailable`).
 pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<Value> {
     let src = source(st, ctx, source_id).await?;
     let run = refresh(st, ctx, source_id, id).await?;
