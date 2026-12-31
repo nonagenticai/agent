@@ -1130,6 +1130,68 @@ async fn a_reply_time_is_promised_only_within_opening_hours() {
     assert_eq!(stored, text);
 }
 
+/// Live 2026-12-31 (merqi.nl): the visitor asked in Dutch "Kan ik met iemand spreken?" in an English web chat
+/// session (the session locale is the page/Accept-Language language) and the handover notice came back in English
+/// ("I've passed this conversation to a colleague, who will reply here."). The notice now speaks the visitor's
+/// message language when the job serves it (B6's answer, else detection), the session locale as the fallback.
+#[tokio::test]
+async fn the_handover_notice_speaks_the_visitors_message_language() {
+    let c = conv::setup().await;
+    let languages: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(languages)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    // the first inbound opens the web chat session: its locale is the job's primary served language, English
+    let (s, b) = c
+        .inbound("wc-nl", "wc-nl-1", "Kan ik met iemand spreken?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued", "{b}");
+    assert_eq!(b["notice"], true, "{b}");
+    let nl = "Ik heb dit gesprek doorgegeven aan een collega, die hier antwoordt.";
+    assert_eq!(b["text"], nl, "{b}");
+    let id = b["conversation_id"].as_str().unwrap().to_string();
+    let session_locale: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE conversation_id = $1")
+            .bind(&id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        session_locale.as_deref(),
+        Some("en"),
+        "the session locale stays English; the message language decides the notice"
+    );
+    // the transcript shows the same text the customer saw
+    let (s, t) = c
+        .get(&format!("/api/jobs/j1/conversations/{id}"), "u-obs")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert!(
+        t["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["author"] == handover::NOTICE_AUTHOR && m["text"] == nl),
+        "{t}"
+    );
+    // an English message in the same job still gets the English notice
+    let (s, b) = c
+        .inbound("wc-en", "wc-en-1", "Can I speak to a real person?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["text"], "I've passed this conversation to a colleague, who will reply here.",
+        "{b}"
+    );
+}
+
 /// The draft reply time of a normal item of j1.
 async fn eta(c: &conv::Ctx) -> Option<u32> {
     let job = agent_api::design::JobRef {

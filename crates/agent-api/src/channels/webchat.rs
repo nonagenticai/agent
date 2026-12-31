@@ -3048,6 +3048,8 @@ fn public_code(e: &BackendError) -> &'static str {
 /// http(s) one. Never the excerpt (customer data), the chunk id or the store path. A tenant's uploaded document
 /// has no published URL, so its title alone is the source the visitor is shown, unlinked.
 fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    // several passages of one source can be cited: one citation per (title, url) pair, in first-seen order
+    let mut seen = std::collections::HashSet::new();
     sources
         .iter()
         .filter_map(|s| {
@@ -3062,6 +3064,10 @@ fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
                 .and_then(serde_json::Value::as_str)
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
             let title: String = title.or(url)?.chars().take(300).collect();
+            let url = url.map(str::to_owned);
+            if !seen.insert((title.clone(), url.clone())) {
+                return None;
+            }
             let mut out = json!({ "title": title });
             if let Some(url) = url {
                 out["provenance"] = json!({ "source_url": url });
@@ -3690,6 +3696,31 @@ mod tests {
                 json!({"title": "Fork bomb"}),
                 json!({"title": "Remote access troubleshooting"}),
                 json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
+            ]
+        );
+    }
+
+    /// Live 2026-12-31 (raisemytickets.com "How can I get in touch?"): two passages of the same source were cited
+    /// and the visitor saw `Contact — RaiseMyTickets` twice. Identical (title, url) pairs are one citation, in
+    /// first-seen order; a different title or a different url is still its own.
+    #[test]
+    fn public_citations_dedupe_identical_title_and_url_pairs() {
+        let out = public_citations(&[
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+            json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact-2"}}),
+            json!({"title": "Remote access troubleshooting"}),
+            json!({"title": " Remote access troubleshooting "}),
+            json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+                json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+                json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact-2"}}),
+                json!({"title": "Remote access troubleshooting"}),
             ]
         );
     }

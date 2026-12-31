@@ -284,11 +284,24 @@ async fn turn(
             },
         )
         .await;
+    // the turn's reply locale: the visitor's message language when the job serves it (B6 answer first, else
+    // detection), else the session/interaction locale
+    let b6 = verdict
+        .answers
+        .iter()
+        .find(|a| a.gate == crate::job_design::base::LANGUAGE_GATE)
+        .map(|a| a.value.as_str());
+    let reply_locale = crate::knowledge::kinds::reply_locale(
+        Some(&text),
+        &design.languages,
+        b6,
+        locale.as_deref(),
+    );
     if let Some(reason) = verdict.handover_reason() {
         return gate_handover(st, bus, ctx, &conv, &design, &verdict, reason, &msgs).await;
     }
     if verdict.decision == Decision::Block {
-        let text = gate_block_text(&design, &verdict, locale.as_deref());
+        let text = gate_block_text(&design, &verdict, reply_locale.as_deref());
         return reply(st, bus, ctx, &text, false).await;
     }
     recent::admit(st, ctx.tenant, ctx.job_id, &ids).await?;
@@ -326,7 +339,7 @@ async fn turn(
         Some(&conv.channel),
         None,
         caller.as_deref(),
-        locale.as_deref(),
+        reply_locale.as_deref(),
     );
     let known = conv.known_customer().is_some();
     // a parked question about which order (plan 2.3): the answer ("the rug", "the first one") maps to one of the
@@ -1144,7 +1157,7 @@ async fn resume_input(
             .await
             .is_ok()
     };
-    let locale = state::locale(&mut tx, &conv.id).await?;
+    let locale = state::reply_locale(&mut tx, &conv.id, Some(answer), &design.languages).await?;
     tx.commit().await?;
     if !stored {
         return match pause.clone().retry() {
