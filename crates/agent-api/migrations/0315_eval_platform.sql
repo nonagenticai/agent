@@ -314,8 +314,11 @@ REVOKE ALL ON eval_instrument, eval_version, eval_case, eval_metric, eval_run, e
 GRANT SELECT, INSERT, UPDATE, DELETE
     ON eval_instrument, eval_case, eval_metric, eval_run, eval_case_result, eval_signoff, eval_climb
     TO agent_app;
--- Immutable versions and append-only attempt/trace rows: no UPDATE, no DELETE for the app role.
+-- Immutable versions and append-only attempt rows: no UPDATE, no DELETE for the app role.
 GRANT SELECT, INSERT ON eval_version, eval_attempt_error, eval_trace TO agent_app;
+-- A slot's trace is one row per (run, case, rep): when a slot is retried the app replaces only the captured
+-- output columns (turns/raw_output/sha256/bytes) — never the slot keys, the tenant or the job — and never deletes.
+GRANT UPDATE (turns, raw_output, sha256, bytes) ON eval_trace TO agent_app;
 
 -- ── cost ledger link (`usage_event`, 0064/0287) ───────────────────────────────────────────────────
 -- Eval model calls are metered with source 'eval' and the run they belong to. A row with source 'eval' always

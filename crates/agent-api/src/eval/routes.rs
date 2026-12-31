@@ -1239,76 +1239,83 @@ async fn decide_signoff(
             "This sign-off has already been decided.".into(),
         ));
     }
-    // The digest is recomputed at decision time: editing a case or a metric after the request voids the sign-off
-    // instead of leaving it quietly valid.
-    match signoff.gate.as_str() {
-        "eval_inputs" | "eval_grading" => {
-            let version = match signoff.version_id {
-                Some(version_id) => store::get_version(&mut tx, inst.id, version_id).await.ok(),
-                None => None,
-            };
-            let Some(version) = version else {
-                return Err(ApiError::Conflict(
-                    "signoff_void",
-                    "The instrument changed since this sign-off was requested: its version is gone.".into(),
-                ));
-            };
-            let digest =
-                store::current_digest(&mut tx, &inst, &version.prices, &version.environment_pins)
-                    .await?;
-            if digest != signoff.artifact_sha256 {
-                return Err(ApiError::Conflict(
-                    "signoff_void",
-                    "The instrument changed since this sign-off was requested; request a new sign-off over the current rows."
-                        .into(),
-                ));
+    // An approval recomputes the digest at decision time: editing a case or a metric after the request voids the
+    // sign-off instead of leaving it quietly valid. A rejection never asserts the artifact is unchanged — a
+    // stale pending sign-off can always be rejected, which is how a void gate is cleared.
+    if approved {
+        match signoff.gate.as_str() {
+            "eval_inputs" | "eval_grading" => {
+                let version = match signoff.version_id {
+                    Some(version_id) => store::get_version(&mut tx, inst.id, version_id).await.ok(),
+                    None => None,
+                };
+                let Some(version) = version else {
+                    return Err(ApiError::Conflict(
+                        "signoff_void",
+                        "The instrument changed since this sign-off was requested: its version is gone.".into(),
+                    ));
+                };
+                let digest = store::current_digest(
+                    &mut tx,
+                    &inst,
+                    &version.prices,
+                    &version.environment_pins,
+                )
+                .await?;
+                if digest != signoff.artifact_sha256 {
+                    return Err(ApiError::Conflict(
+                        "signoff_void",
+                        "The instrument changed since this sign-off was requested; request a new sign-off over the current rows."
+                            .into(),
+                    ));
+                }
             }
-        }
-        "eval_climb_plan" => {
-            let climb_id = signoff.climb_id.ok_or_else(|| {
-                ApiError::Internal(anyhow::anyhow!("a climb plan sign-off without a climb"))
-            })?;
-            let climb = store::get_climb(&mut tx, inst.id, climb_id).await?;
-            let goal_value: Value = climb.goal.clone();
-            let digest = store::plan_digest(&PlanDigestInput {
-                goal_doc: &goal_value,
-                stopping: &climb.stopping,
-                plateau_k: climb.plateau_k,
-                max_rounds: climb.max_rounds,
-                delta: climb.delta,
-                reps: climb.reps,
-                off_limits: &climb.off_limits,
-                cost_ceiling_cents: climb.cost_ceiling_cents,
-                version_id: climb.version_id,
-            });
-            if digest != signoff.artifact_sha256 {
-                return Err(ApiError::Conflict(
-                    "signoff_void",
-                    "The climb plan changed since this sign-off was requested.".into(),
-                ));
+            "eval_climb_plan" => {
+                let climb_id = signoff.climb_id.ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!("a climb plan sign-off without a climb"))
+                })?;
+                let climb = store::get_climb(&mut tx, inst.id, climb_id).await?;
+                let goal_value: Value = climb.goal.clone();
+                let digest = store::plan_digest(&PlanDigestInput {
+                    goal_doc: &goal_value,
+                    stopping: &climb.stopping,
+                    plateau_k: climb.plateau_k,
+                    max_rounds: climb.max_rounds,
+                    delta: climb.delta,
+                    reps: climb.reps,
+                    off_limits: &climb.off_limits,
+                    cost_ceiling_cents: climb.cost_ceiling_cents,
+                    version_id: climb.version_id,
+                });
+                if digest != signoff.artifact_sha256 {
+                    return Err(ApiError::Conflict(
+                        "signoff_void",
+                        "The climb plan changed since this sign-off was requested.".into(),
+                    ));
+                }
             }
-        }
-        "eval_climb_round" => {
-            let run_id = signoff.run_id.ok_or_else(|| {
-                ApiError::Internal(anyhow::anyhow!("a climb round sign-off without a run"))
-            })?;
-            let run = store::get_run(&mut tx, inst.id, run_id).await?;
-            let change_md = run.change_md.clone().unwrap_or_default();
-            let digest = store::round_digest(
-                run.round,
-                &run.variant,
-                &change_md,
-                run.change_patch.as_deref(),
-            );
-            if digest != signoff.artifact_sha256 {
-                return Err(ApiError::Conflict(
-                    "signoff_void",
-                    "The climb round changed since this sign-off was requested.".into(),
-                ));
+            "eval_climb_round" => {
+                let run_id = signoff.run_id.ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!("a climb round sign-off without a run"))
+                })?;
+                let run = store::get_run(&mut tx, inst.id, run_id).await?;
+                let change_md = run.change_md.clone().unwrap_or_default();
+                let digest = store::round_digest(
+                    run.round,
+                    &run.variant,
+                    &change_md,
+                    run.change_patch.as_deref(),
+                );
+                if digest != signoff.artifact_sha256 {
+                    return Err(ApiError::Conflict(
+                        "signoff_void",
+                        "The climb round changed since this sign-off was requested.".into(),
+                    ));
+                }
             }
+            // The recorded pauses name their own artifact; there is nothing to recompute.
+            _ => {}
         }
-        // The recorded pauses name their own artifact; there is nothing to recompute.
-        _ => {}
     }
     let row = store::decide_signoff(
         &mut tx,
