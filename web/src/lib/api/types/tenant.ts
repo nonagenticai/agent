@@ -999,7 +999,7 @@ export interface RunPages {
 export type LeftWhy =
 	'held' | 'unclaimed' | 'other_walk' | 'not_delivered' | 'untracked' | 'earlier_crawl' | 'other_store';
 
-export type LeftBlocked = 'newer_run' | 'busy' | 'unavailable';
+export type LeftBlocked = 'newer_run' | 'busy' | 'failed' | 'unavailable';
 
 /** A page that waits for a person. */
 export interface LeftPage {

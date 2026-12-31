@@ -306,6 +306,11 @@ const BLOCKED: Record<LeftBlocked, LeftNotice> = {
 		title: 'An earlier removal is still going on',
 		text: 'Reload in a moment to remove more pages.',
 	},
+	failed: {
+		kind: 'gap',
+		title: 'The last removal did not finish',
+		text: 'Select its pages below and remove them again to finish it, or re-sync the source.',
+	},
 	unavailable: {
 		kind: 'gap',
 		title: 'Pages cannot be removed right now',
@@ -345,7 +350,7 @@ export function leftNotices(
 		out.push({
 			kind: 'info',
 			title: `${some(n('untracked'))} from before pages were tracked`,
-			text: 'They were added by an older version. No re-sync updates or removes them, and they cannot be removed here.',
+			text: 'They were added by an older version. No re-sync updates or removes them: remove the ones that are out of date.',
 		});
 	if (n('earlier_crawl'))
 		out.push({
