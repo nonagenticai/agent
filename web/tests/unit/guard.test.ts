@@ -31,6 +31,7 @@ import { IAM_METHODS, httpIam } from '../../src/lib/api/http/iam';
 import { httpMcpTasks } from '../../src/lib/api/http/mcp-tasks';
 import { AUTHORING_METHODS, httpAuthoring } from '../../src/lib/api/http/authoring';
 import { SERVICES_METHODS, httpServices } from '../../src/lib/api/http/services';
+import { httpEvals } from '../../src/lib/api/http/evals';
 
 function walk(dir: string): string[] {
 	return readdirSync(dir).flatMap((name) => {
@@ -152,6 +153,7 @@ describe('live-client guard', () => {
 			...Object.keys(httpMcpTasks(stub, () => 'job')),
 			...Object.keys(httpAuthoring(stub)),
 			...Object.keys(httpServices(stub)),
+			...Object.keys(httpEvals(stub, () => 'job')),
 		];
 		expect(new Set(keys).size, 'no method in two modules').toBe(keys.length);
 		expect(keys.sort()).toEqual(Object.keys(ROUTES).sort());

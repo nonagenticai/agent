@@ -138,6 +138,7 @@ pub fn router_with(st: AppState, internal_public: bool) -> Router {
         .merge(crate::ucp::routes())
         .merge(generator::routes())
         .merge(generator_drive::routes())
+        .merge(crate::eval::routes::routes())
         .merge(validation::routes());
     if st.signup.is_some() {
         r = r.merge(signups::routes());

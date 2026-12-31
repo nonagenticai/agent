@@ -45,10 +45,11 @@ const B4_LOW: [i64; 6] = [62, 64, 65, 66, 68, 69];
 /// on, so it belongs with the release applied after B4's earlier grants even though it is numbered higher.
 /// 0303/0304 redefine 0223's attachment sweep due functions and failure functions, so they run after 0223.
 /// 0314 (overdue handover reminder) adds columns to `agent_handover_items`, and 0200's view lists that table's
-/// columns, so it runs after 0200.
-const B4_HIGH: [i64; 29] = [
+/// columns, so it runs after 0200. 0315 (eval platform) alters 0064's `usage_event` and 0316 (eval audit)
+/// reference 0315's tables, so both travel with B4's migrations.
+const B4_HIGH: [i64; 31] = [
     123, 128, 129, 131, 137, 154, 179, 181, 182, 183, 184, 196, 200, 205, 221, 223, 233, 236, 253,
-    287, 288, 289, 292, 296, 301, 302, 303, 304, 314,
+    287, 288, 289, 292, 296, 301, 302, 303, 304, 314, 315, 316,
 ];
 
 fn is_b4(v: i64) -> bool {
