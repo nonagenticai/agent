@@ -295,6 +295,7 @@ async fn disabled_source_409_source_disabled() {
     );
 }
 
+/// @verify=CHAT-RUN-1: a pipeline reads the run it started
 /// CHAT-RUN-1: the run is brought up to date by the read, and a document another source wrote first is in it.
 #[tokio::test]
 async fn the_key_reads_the_run_it_started_with_every_document() {
@@ -359,6 +360,7 @@ async fn the_key_reads_the_run_it_started_with_every_document() {
     );
 }
 
+/// @verify=CHAT-RUN-2: the read is guarded
 /// CHAT-RUN-2: the read has the trigger's own guard, and its 404s name what is missing.
 #[tokio::test]
 async fn the_run_read_is_guarded_and_names_what_is_missing() {
@@ -397,6 +399,7 @@ async fn the_run_read_is_guarded_and_names_what_is_missing() {
     );
 }
 
+/// @verify=CHAT-RUN-3: a run of another tenant
 /// CHAT-RUN-3: a run is only ever read through the source it belongs to, in that source's tenant.
 #[tokio::test]
 async fn another_tenants_run_is_not_read_through_ones_own_source() {

@@ -169,6 +169,7 @@ async fn llm_models() -> Json<Value> {
     Json(json!({"data": [{"id": "gpt-4.1"}]}))
 }
 
+/// @verify=ja-files.1: a chat upload accepts a file type strata_ingest reads and the 7-type route refuses
 /// ja-files.1: a .pptx chat upload is accepted, creates a strata_ingest job for the session's leaf
 /// store (fake strata captures the multipart POST), and the existing 7-type knowledge upload route
 /// still refuses .pptx with 415 `unsupported_type`.
@@ -302,6 +303,7 @@ async fn ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses() {
     );
 }
 
+/// @verify=ja-files.2: an audio file is queued, not ingested inline
 /// ja-files.2: an .mp3 chat upload is recorded `queued` with no strata_ingest call; the assistant
 /// turn (tenant `generator` provider bound to a fake OpenAI-compatible server) says the file is
 /// queued and names it.

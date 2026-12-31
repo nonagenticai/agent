@@ -163,3 +163,152 @@ async fn replay_refuses_non_failed_and_unknown_rows() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert_eq!(b["error"]["code"], "export_row_not_found", "{b}");
 }
+
+/// One POST the fake conveyor saw: the action name, the Authorization and Idempotency-Key headers, the body.
+type Seen = std::sync::Arc<
+    std::sync::Mutex<Vec<(String, Option<String>, Option<String>, serde_json::Value)>>,
+>;
+
+/// A fake conveyor: every `POST /api/actions/{action}/invocations` is recorded and answers `{"output": {}}`.
+async fn fake_conveyor() -> (String, Seen) {
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+    let seen: Seen = std::sync::Arc::default();
+    let app = axum::Router::new()
+        .route(
+            "/api/actions/{action}/invocations",
+            axum::routing::post(
+                |State(seen): State<Seen>,
+                 Path(action): Path<String>,
+                 headers: HeaderMap,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let hdr = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    seen.lock().unwrap().push((
+                        action,
+                        hdr("authorization"),
+                        hdr("idempotency-key"),
+                        body,
+                    ));
+                    axum::Json(serde_json::json!({"output": {}}))
+                },
+            ),
+        )
+        .with_state(seen.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// @verify=WSA-EXPORT.1: the conversation transcript exports to the site's own Conveyor tenant
+/// WSA-EXPORT.1: a web-chat conversation of a job mapped in `conversation_export_target` is exported to that
+/// site's own Conveyor tenant with the session's origin, landing page, referrer and UTM values in the
+/// conversation meta, authenticated with the target tenant's own minted Conveyor bearer; the outbox row ends
+/// `sent`.
+#[tokio::test]
+async fn a_web_chat_conversation_exports_to_its_own_conveyor_tenant_with_attribution() {
+    use crate::common::conv;
+    use axum::http::StatusCode;
+
+    let (url, seen) = fake_conveyor().await;
+    let target = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    common::minter::grant_shared(target, "conveyor", "conv-token-this-site");
+    common::minter::grant_shared(other, "conveyor", "conv-token-other-site");
+    let c = conv::setup_with(|v| {
+        v.insert("CONVEYOR_URL".into(), url.clone());
+    })
+    .await;
+    sqlx::query(
+        "INSERT INTO conversation_export_target (tenant_id, job_id, conveyor_tenant_id) VALUES ($1, $2, $3)",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(target)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+
+    // the widget opens a session with page_url and referrer on the allowed origin; the first message ties it
+    // to its conversation
+    let ip = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"wsa-export"));
+    let (s, b) = c
+        .internal(
+            "/api/internal/channel/webchat/sessions",
+            json!({
+                "binding_id": c.wc, "widget_key": "wk_test", "origin": "https://chat.nonagentic.ai",
+                "ip_hash": ip,
+                "page_url": "https://chat.nonagentic.ai/pricing?utm_source=newsletter&utm_medium=email&utm_campaign=launch&utm_term=pro&utm_content=hero",
+                "referrer": "https://search.example/path?q=agent#frag",
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let sid = Uuid::parse_str(b["session_id"].as_str().expect("session_id")).unwrap();
+    let (conv_id, _case) = c
+        .customer_case(
+            "wc-export",
+            "m-export-1",
+            "Hello, I have a question about pricing.",
+        )
+        .await;
+    sqlx::query("UPDATE web_chat_session SET conversation_id = $2 WHERE id = $1")
+        .bind(sid)
+        .bind(&conv_id)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+
+    let processed = agent_api::conversation_export::sweep_once(&c.e.state)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1, "the one customer message was exported");
+
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "upsert then import_turns: {calls:?}");
+    let (action, auth, idem, body) = &calls[0];
+    assert_eq!(action, "conversations.upsert");
+    assert_eq!(
+        auth.as_deref(),
+        Some("Bearer conv-token-this-site"),
+        "the mapped site's own Conveyor bearer, never another tenant's"
+    );
+    assert!(idem.is_some(), "the upsert carries an idempotency key");
+    assert_eq!(body["input"]["external_id"], conv_id.as_str());
+    assert_eq!(body["input"]["channel"], "web_chat");
+    let meta = &body["input"]["meta"];
+    assert_eq!(meta["source"], "agent");
+    assert_eq!(meta["origin"], "https://chat.nonagentic.ai");
+    assert_eq!(meta["landing_url"], "https://chat.nonagentic.ai/pricing");
+    assert_eq!(meta["referrer_url"], "https://search.example/path");
+    assert_eq!(meta["utm_source"], "newsletter");
+    assert_eq!(meta["utm_medium"], "email");
+    assert_eq!(meta["utm_campaign"], "launch");
+    assert_eq!(meta["utm_term"], "pro");
+    assert_eq!(meta["utm_content"], "hero");
+
+    let (action, auth, _, body) = &calls[1];
+    assert_eq!(action, "conversations.import_turns");
+    assert_eq!(auth.as_deref(), Some("Bearer conv-token-this-site"));
+    assert_eq!(body["input"]["external_id"], conv_id.as_str());
+    let turns = body["input"]["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["role"], "user");
+    assert_eq!(turns[0]["body"], "Hello, I have a question about pricing.");
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM conversation_export_outbox WHERE conversation_id = $1",
+    )
+    .bind(&conv_id)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(state, "sent");
+}

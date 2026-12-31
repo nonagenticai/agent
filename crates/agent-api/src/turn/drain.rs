@@ -1500,6 +1500,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-BLOCK-1: the default block text promises no follow-up
     #[test]
     fn block_without_a_configured_reply_says_the_platforms_sentence_in_the_visitors_language() {
         let design = design_with_gates(vec![gate_question("GCREDS", None)]);

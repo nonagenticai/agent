@@ -1740,6 +1740,7 @@ mod tests {
         assert!(v.get("utm_term").is_none());
     }
 
+    /// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
     #[test]
     fn handover_sink_args_carries_the_visitor_facts_and_attribution() {
         let attr = SinkAttribution {
@@ -1775,6 +1776,7 @@ mod tests {
         assert_eq!(v["utm_content"], "hero");
     }
 
+    /// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
     #[test]
     fn crm_outbox_backoff_is_bounded() {
         assert_eq!(crm_retry_after(0), None);

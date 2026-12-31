@@ -503,6 +503,7 @@ mod tests {
         assert_eq!(select_export_token(a, None, Some("  ")), None);
     }
 
+    /// @verify=WSA-EXPORT.1: the conversation transcript exports to the site's own Conveyor tenant
     #[test]
     fn export_meta_carries_origin_and_attribution_and_omits_blanks() {
         let mut meta = json!({"source": "agent"});

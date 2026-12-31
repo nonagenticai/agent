@@ -1345,6 +1345,7 @@ mod tests {
         assert!(content.contains("item_hint"), "{content}");
     }
 
+    /// @verify=CHAT-BOOK-1: an answer to the assistant's question keeps its meaning
     /// CHAT-BOOK-1: a follow-up carries the lines it answers; a first message's request has no `earlier` at all.
     #[test]
     fn earlier_lines_are_in_the_request_only_when_there_are_some() {

@@ -157,9 +157,18 @@ struct Ax {
 /// `bound`, the tenant's `llm_small` (`qualify`) service points at the fake model. A test-env scope on a fresh
 /// Redis prefix and the `agent_runtime` pool.
 async fn setup(test: &str, bound: bool) -> Ax {
+    setup_with_ops(test, bound, &[]).await
+}
+
+/// [`setup`] with raw catalogue operations (key, attrs) authored on the base layer BEFORE the job's template is
+/// tagged, so the job's catalogue carries them (e.g. the MCP-imported `tool.crm_capture_lead`).
+async fn setup_with_ops(test: &str, bound: bool, ops: &[(&str, Value)]) -> Ax {
     let llm = Llm::start().await;
     let url = llm.url.clone();
     let e = common::env_with(common::services::with_keys).await;
+    if !ops.is_empty() {
+        crate::b4::support::ops_raw(&e, ops).await;
+    }
     let f = crate::b4::support::new_job(&e).await;
     crate::b4::support::route_prod(&e, &f).await;
     crate::b4::support::route_test(&e, &f).await;
@@ -292,6 +301,106 @@ fn runner(fx: &Fx, x: Executors) -> Runner {
     .with_consumer("assistant-test-runner")
     .with_consume(r::fast())
     .with_executors(x)
+}
+
+/// A registered executor that keeps every call's canonical input (what the runtime sent: the model's declared
+/// fields plus the runtime-filled `conversation_id`, attribution and verified email) and answers `out`.
+struct Capture {
+    hits: AtomicUsize,
+    inputs: Mutex<Vec<Value>>,
+    out: OpOutcome,
+}
+
+impl Capture {
+    fn ok(output: Value) -> Arc<Capture> {
+        Arc::new(Capture {
+            hits: AtomicUsize::new(0),
+            inputs: Mutex::new(Vec::new()),
+            out: outcome(
+                OpState::Ok,
+                None,
+                None,
+                output.as_object().cloned().unwrap_or_default(),
+            ),
+        })
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    fn inputs(&self) -> Vec<Value> {
+        self.inputs.lock().unwrap().clone()
+    }
+}
+
+impl OpExecutor for Capture {
+    fn execute<'a>(
+        &'a self,
+        req: &'a OpRequest,
+        _target: &'a ResolvedTarget,
+    ) -> BoxFuture<'a, OpOutcome> {
+        Box::pin(async move {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            self.inputs
+                .lock()
+                .unwrap()
+                .push(Value::Object(req.inputs.clone()));
+            self.out.clone()
+        })
+    }
+}
+
+/// The website lead-capture tool operation (`tool.crm_capture_lead`, the MCP-imported website tool): a W op at
+/// identity level 0 declaring the six-input attribution contract and the optional UTM term/content, so the
+/// runtime hides them from the model and fills them from the conversation's first `web_chat_session`.
+fn crm_capture_attrs() -> Value {
+    json!({
+        "modality": "request", "is_derive": false, "identity_level": "0",
+        "side_effect": "W", "idempotency": "key+dup",
+        "input_fields": [
+            "name", "email", "company_name", "source", "conversation_id",
+            "origin", "landing_page", "referrer",
+            "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"
+        ],
+        "output_fields": ["card_id"],
+        "confirm_back": true, "verify_read": null, "builtin": false,
+        "op_kind": "standard", "guard_rules": []
+    })
+}
+
+/// A `web_chat_session` row for conversation `conv` carrying the website attribution a widget session stores
+/// (migration 0283): origin `https://nonagentic.ai`, landing page `/pricing` with UTM campaign values and a
+/// referrer. The web-chat binding row it references is created here too.
+async fn webchat_session(fx: &Fx, conv: &str) {
+    let (t, j) = (fx.d.f.tenant, fx.d.f.job.job_id);
+    let binding: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO connector_bindings \
+            (tenant_id, job_id, kind, side, external_id, label, created_by, verified_at) \
+         VALUES ($1, $2, 'web_chat', 'customer', 'wk_website_chat', 'Site', 'test', now()) RETURNING id",
+    )
+    .bind(t)
+    .bind(j)
+    .fetch_one(&fx.d.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO web_chat_session \
+            (tenant_id, job_id, binding_id, token_hash, conversation_id, origin, ip_hash, expires_at, \
+             landing_url, referrer_url, utm_source, utm_medium, utm_campaign, utm_term, utm_content) \
+         VALUES ($1, $2, $3, sha256($4::bytea), $5, 'https://nonagentic.ai', sha256($4::bytea), \
+                 now() + interval '1 hour', \
+                 'https://nonagentic.ai/pricing', 'https://search.example/', \
+                 'newsletter', 'email', 'launch', 'crm', 'hero')",
+    )
+    .bind(t)
+    .bind(j)
+    .bind(binding)
+    .bind(conv.as_bytes())
+    .bind(conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
 }
 
 /// The staff test conversation `conv-<case>` (started by `u-staff-assist`) with one inbound customer message; its
@@ -603,6 +712,9 @@ async fn not_admitted(fx: &Fx, message_id: &str) {
     .unwrap();
 }
 
+/// @verify=CHAT-HIDE-2: a refused message is never given to a model later
+/// @verify=CHAT-BOOK-1: an answer to the assistant's question keeps its meaning
+/// @verify=WSA-CRM.3: a multi-turn enquiry collects the missing email and company
 /// CHAT-BOOK-1: the assistant asked for an email address and its case is closed. The visitor's address reaches the
 /// model with the lines it answers; a message a gate blocked (no case), one of a handed-over case or one no gate let
 /// through does not.
@@ -784,6 +896,7 @@ impl Chat<'_> {
     }
 }
 
+/// @verify=CHAT-BOOK-2: a "yes" keeps the question it answers
 /// CHAT-BOOK-2: "Can you send me the book?", an email address, "yes" — through the real drain, orchestrator, runner
 /// and interaction daemon (only the model and the mail system are fakes). At every step the qualifier and the
 /// assistant are given the lines the answer belongs to, and the one send is confirmed by the "yes". Also when the
@@ -843,6 +956,7 @@ async fn a_yes_reaches_the_models_with_the_question_it_answers() {
     );
 }
 
+/// @verify=CHAT-MULTI-1: several messages answered together
 /// CHAT-MULTI-1: a visitor who sends a greeting and then the question before the answer starts gets the question
 /// answered. The model, and the knowledge step (the same reader), are given every message of the turn in order, and
 /// none of another turn.
@@ -885,6 +999,204 @@ async fn messages_answered_together_are_all_asked() {
     // the first message still counts when the case it opened is another's, and an unknown one asks nothing
     assert_eq!(asked(&id, "CS-3").await.as_deref(), Some("Hi"));
     assert_eq!(asked(&uuid::Uuid::nil().to_string(), "CS-1").await, None);
+}
+
+/// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
+/// @verify=WSA-ROUTE.1: commercial and handover wording take the right path
+/// @verify=WSA-CRM.1: a commercial enquiry captures a CRM lead on the site's own board
+/// WSA-CRM.1 / WSA-ATTR.1: a commercial-enquiry turn on a web-chat conversation calls the
+/// `tool.crm_capture_lead` operation with the lead's own fields. The runtime fills `conversation_id` and the
+/// attribution of the conversation's first `web_chat_session` (origin, landing page, referrer and the UTM
+/// values); the attribution inputs are never offered to the model and a model-supplied origin is dropped. The
+/// operation ends `ok` and the case resolves.
+#[tokio::test]
+async fn a_commercial_enquiry_turn_captures_the_lead_with_session_attribution() {
+    let op = "tool.crm_capture_lead";
+    let ax = setup_with_ops("t7a-wsa-crm1", true, &[(op, crm_capture_attrs())]).await;
+    let fx = &ax.fx;
+    let conv = "conv-CS-1";
+    let msg = conversation(fx, "CS-1").await;
+    sqlx::query(
+        "UPDATE conversation SET channel = 'web_chat' \
+          WHERE tenant_id = $1 AND job_id = $2 AND conversation_id = $3",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(conv)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    webchat_session(fx, conv).await;
+    let capture = Capture::ok(json!({"card_id": "card-1"}));
+    let rn = runner(fx, Executors::default().register(op, capture.clone()));
+    let o = orchestrator(fx, assistant(fx, &[op]));
+    ax.llm.script(vec![
+        calls_msg(&[(
+            "tool_crm_capture_lead",
+            json!({
+                "name": "Ada",
+                "email": "ada@example.test",
+                "company_name": "Example BV",
+                "source": "website_chat",
+                "origin": "https://spoof.test"
+            }),
+        )]),
+        final_msg("Thanks Ada, your details are with the team."),
+    ]);
+    start(fx, &o, &request("CS-1", 3, Some(&msg))).await;
+    drive(fx, &o, &rn, "CS-1").await;
+
+    // the model's offer: the lead fields only; attribution and conversation id are runtime-owned
+    let reqs = ax.llm.requests();
+    let offered_tools = reqs[0]["tools"].as_array().expect("tools offered");
+    assert_eq!(offered_tools.len(), 1, "{reqs:?}");
+    assert_eq!(
+        offered_tools[0]["function"]["name"],
+        "tool_crm_capture_lead"
+    );
+    let offered_inputs: Vec<&str> = offered_tools[0]["function"]["parameters"]["properties"]
+        .as_object()
+        .expect("offered input properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for hidden in [
+        "conversation_id",
+        "origin",
+        "landing_page",
+        "referrer",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+    ] {
+        assert!(
+            !offered_inputs.contains(&hidden),
+            "{hidden} must not be offered to the model: {offered_inputs:?}"
+        );
+    }
+    for shown in ["name", "email", "company_name", "source"] {
+        assert!(
+            offered_inputs.contains(&shown),
+            "{shown}: {offered_inputs:?}"
+        );
+    }
+
+    // the tool ran once with the model's lead fields plus the runtime's conversation id and attribution
+    assert_eq!(capture.hits(), 1, "the capture tool ran once");
+    let args = capture.inputs().remove(0);
+    assert_eq!(args["name"], "Ada");
+    assert_eq!(args["email"], "ada@example.test");
+    assert_eq!(args["company_name"], "Example BV");
+    assert_eq!(args["source"], "website_chat");
+    assert_eq!(args["conversation_id"], conv);
+    assert_eq!(
+        args["origin"], "https://nonagentic.ai",
+        "the session's origin, never the model's spoofed value"
+    );
+    assert_eq!(args["landing_page"], "https://nonagentic.ai/pricing");
+    assert_eq!(args["referrer"], "https://search.example/");
+    assert_eq!(args["utm_source"], "newsletter");
+    assert_eq!(args["utm_medium"], "email");
+    assert_eq!(args["utm_campaign"], "launch");
+    assert_eq!(args["utm_term"], "crm");
+    assert_eq!(args["utm_content"], "hero");
+
+    let rows = op_rows(fx, "CS-1").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_deref()),
+        (op, "ok", None)
+    );
+    assert_eq!(resolution(fx, "CS-1").await.outcome, CaseOutcome::Resolved);
+    assert_eq!(
+        ax.llm.requests().len(),
+        2,
+        "the ok result went back to the model for the final reply"
+    );
+}
+
+/// @verify=WSA-CRM.3: a multi-turn enquiry collects the missing email and company
+/// WSA-CRM.3: a visitor who gives only a name gets no lead capture in that turn (the scripted model asks for
+/// the missing email and company and calls nothing); the follow-up turn that supplies the email and company
+/// calls `tool.crm_capture_lead` once with the supplied fields, confirmed by that message, and the follow-up
+/// model request carries the earlier lines it answers.
+#[tokio::test]
+async fn a_name_only_turn_creates_no_lead_and_the_follow_up_captures_it() {
+    let op = "tool.crm_capture_lead";
+    let ax = setup_with_ops("t7a-wsa-crm3", true, &[(op, crm_capture_attrs())]).await;
+    let fx = &ax.fx;
+    conversation(fx, "CS-900").await;
+    let capture = Capture::ok(json!({"card_id": "card-1"}));
+    let chat = Chat {
+        ax: &ax,
+        o: orchestrator(fx, assistant(fx, &[op])),
+        rn: runner(fx, Executors::default().register(op, capture.clone())),
+        daemon: Interaction::new(fx.rt.clone(), fx.d.e.state.design.clone(), fx.bus.clone())
+            .unwrap(),
+        conv: "conv-CS-900",
+    };
+
+    // turn 1: name only — the model asks for the email and company and calls nothing
+    let first = chat
+        .says(
+            "Hi, I am Ada from Example BV. I would like to hire you for a project.",
+            vec![final_msg(
+                "Thanks Ada. What is your email address and company name?",
+            )],
+        )
+        .await;
+    assert_eq!(capture.hits(), 0, "no lead capture without an email");
+    assert!(
+        op_rows(fx, &first.case).await.is_empty(),
+        "no operation was called: {:?}",
+        op_rows(fx, &first.case).await
+    );
+
+    // turn 2: the visitor supplies the email and company — the tool captures the lead once
+    let tool = fname(op);
+    let second = chat
+        .says(
+            "ada@example.test, Example BV",
+            vec![
+                calls_msg(&[(
+                    tool.as_str(),
+                    json!({
+                        "name": "Ada",
+                        "email": "ada@example.test",
+                        "company_name": "Example BV",
+                        "source": "website_chat"
+                    }),
+                )]),
+                final_msg("Thanks Ada, your details are with the team."),
+            ],
+        )
+        .await;
+    assert_eq!(capture.hits(), 1, "the follow-up captured the lead once");
+    let args = capture.inputs().remove(0);
+    assert_eq!(args["name"], "Ada");
+    assert_eq!(args["email"], "ada@example.test");
+    assert_eq!(args["company_name"], "Example BV");
+    assert_eq!(args["conversation_id"], "conv-CS-900");
+    let rows = op_rows(fx, &second.case).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_deref()),
+        (op, "ok", None)
+    );
+    assert_eq!(
+        calls(fx, &second.case).await[0].confirm_ref.as_deref(),
+        Some(second.message_id.as_str()),
+        "the capture is confirmed by the follow-up message"
+    );
+    assert!(
+        second
+            .assistant
+            .1
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "the follow-up model read the earlier lines: {:?}",
+        second.assistant
+    );
 }
 
 #[tokio::test]

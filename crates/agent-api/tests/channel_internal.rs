@@ -614,6 +614,7 @@ async fn a_telegram_close_command_resolves_the_item_and_tells_the_customer() {
     );
 }
 
+/// @verify=CHAT-HIDE-1: what a customer wrote to a person stays with that person
 /// CHAT-HIDE-1: what the customer wrote to staff reaches no later prompt: not after Resolve, not after `/close`, not
 /// after "back to the assistant". Each message is marked as let through by a gate and the case as resolved, so that the
 /// handover alone keeps them out.
@@ -1865,6 +1866,8 @@ async fn put_surface(c: &Ctx, conversation: &str) {
     .unwrap();
 }
 
+/// @verify=site-surface-frame: a surface arrives as its own frame kind
+/// @verify=site-stream-replay: a reconnect replays the frames after the cursor
 /// The customer stream replays the deliveries stored after the `Last-Event-ID` and nothing earlier.
 #[tokio::test]
 async fn web_presence_stream_replays_after_the_cursor() {
@@ -1910,6 +1913,7 @@ async fn web_presence_stream_replays_after_the_cursor() {
     assert!(seen.contains(&format!("id: msg/{}", ids[1])), "{seen}");
 }
 
+/// @verify=site-action-accepted: a declared action becomes a turn with typed context
 /// A card action with no typed text opens a turn whose text is the action's typed context.
 #[tokio::test]
 async fn web_presence_action_carries_its_context() {
@@ -1947,6 +1951,7 @@ async fn web_presence_action_carries_its_context() {
     assert!(text.contains("\"seats\":40"), "{text}");
 }
 
+/// @verify=site-action-refused: an undeclared action is refused, not silently turned into text
 /// An event the surface does not declare is refused, never turned into prose.
 #[tokio::test]
 async fn web_presence_action_undeclared_is_refused() {
@@ -1975,6 +1980,7 @@ async fn web_presence_action_undeclared_is_refused() {
     );
 }
 
+/// @verify=site-action-malformed: a malformed action is a refusal
 /// A context over the bound is malformed, not a big text turn.
 #[tokio::test]
 async fn web_presence_action_oversized_is_refused() {
@@ -2004,6 +2010,7 @@ async fn web_presence_action_oversized_is_refused() {
     );
 }
 
+/// @verify=site-action-foreign-surface: another conversation's surface cannot be acted on
 /// A conversation cannot act on another conversation's surface.
 #[tokio::test]
 async fn web_presence_action_foreign_surface() {
@@ -2033,6 +2040,7 @@ async fn web_presence_action_foreign_surface() {
     );
 }
 
+/// @verify=site-agui-run: one AG-UI run emits the AG-UI lifecycle
 /// One AG-UI run over the same turn: the lifecycle, the stored surface replayed, the answer as one text message,
 /// and exactly one terminal event, last.
 #[tokio::test]
@@ -2074,6 +2082,7 @@ async fn web_presence_agui_run_lifecycle() {
     assert!(last.contains("RUN_FINISHED"), "not terminal-last: {seen}");
 }
 
+/// @verify=site-agui-thread-mismatch: a run for another thread is refused
 /// A run naming another thread is refused before any turn opens.
 #[tokio::test]
 async fn web_presence_agui_thread_mismatch() {
@@ -2099,6 +2108,8 @@ async fn web_presence_agui_thread_mismatch() {
     );
 }
 
+/// @verify=site-agui-token-encoded: a percent-encoded conversation token names the same conversation
+/// @verify=site-agui-cors-preflight: a browser client may preflight the AG-UI route
 /// A browser client may preflight the AG-UI route (a JSON POST with a bearer is not a CORS-simple request), and a
 /// query re-encoded by the browser (`~` as `%7E`) still names the same conversation token.
 #[tokio::test]

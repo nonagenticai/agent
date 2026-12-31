@@ -3251,6 +3251,8 @@ pub fn case_deadline_from(raw: Option<&str>) -> Result<Duration> {
 mod tests {
     use super::*;
 
+    /// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
+    /// @verify=WSA-CRM.1: a commercial enquiry captures a CRM lead on the site's own board
     #[test]
     fn runtime_inputs_carry_attribution_and_verified_email_for_crm_tools() {
         let attr = crate::conversations::webchat_sessions::WebChatAttribution {

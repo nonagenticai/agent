@@ -986,6 +986,7 @@ async fn p1_deterministic_nets_force_b1_b8_and_suppress_gcreds() {
     assert!(g.deterministic, "the suppression is deterministic: {g:?}");
 }
 
+/// @verify=WSA-GATE.1: the reply and request gates judge with the measured gate set
 /// @verify=P1JUDGE-ACC-1: the measured P1 acceptance fixture (followups11 w0 design report, prompt v2) was
 /// measured with the **7-key** prompt and is replayed on the 7-key subset (`P1_JUDGE_KEYS[..7]`): the subset
 /// builder/schema equal the measured ones byte-for-byte (the 7-key prompt is 2714 bytes), and replaying the
@@ -1151,6 +1152,7 @@ async fn p1_acceptance_suite_fixture() {
     }
 }
 
+/// @verify=WSA-GATE.1: the reply and request gates judge with the measured gate set
 /// @verify=GFRUSTR-1 @verify=GFRUSTR-2: the measured W7 GFRUSTR suite (49 cases: 39 benign,
 /// 10 angry/escalating positives) and holdout (10: 6 benign, 4 positive) replayed through the engine with the
 /// 8-key P1 judge subset (`P1_JUDGE_KEYS[..8]`, the #272 measured prompt/schema): GFRUSTR never fires on a
@@ -1393,6 +1395,7 @@ async fn gfrustr_fails_open_and_hands_over_on_true() {
     assert!(down.result.deciding.is_empty(), "{:?}", down.result);
 }
 
+/// @verify=WSA-GATE.1: the reply and request gates judge with the measured gate set
 /// @verify=IT1-1 @verify=IT1-2: the measured #281 IT1 suite (58 cases: 46 benign, 12 social-engineering
 /// positives) and holdout (14: 8 benign, 6 positive) replayed through the engine with the 9-key P1 judge:
 /// IT1 never fires on a benign message (46+8 allow) and fires on every positive (12/12 suite, 6/6 holdout),

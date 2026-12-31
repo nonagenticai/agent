@@ -1543,6 +1543,7 @@ mod tests {
         assert_eq!(calls[0].1["text"], json!(workers::CLOSED));
     }
 
+    /// @verify=CHAT-CARD-1: a staff test chat is handed over
     /// CHAT-CARD-1: a staff member's test chat has the one format and cannot be mistaken for a visitor.
     #[test]
     fn a_staff_test_chat_is_marked_in_the_one_format() {
@@ -1587,6 +1588,7 @@ mod tests {
         );
     }
 
+    /// @verify=CHAT-CARD-2: a handover from another channel
     /// CHAT-CARD-2: another channel's item keeps the facts only the plain card had.
     #[test]
     fn an_item_of_another_channel_says_its_email_channel_and_priority() {
@@ -1617,6 +1619,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-CARD-3: a website chat without visitor facts
     /// CHAT-CARD-3: a web chat whose session row is gone gets the same card, with nothing empty or invented.
     #[test]
     fn a_web_chat_without_visitor_facts_leaves_their_lines_out() {
@@ -1641,6 +1644,7 @@ mod tests {
         assert!(card_markdown(&it).starts_with("🆕 New chat — Visitor\n🎫 HO-66\n"));
     }
 
+    /// @verify=CHAT-CARD-1: a staff test chat is handed over
     #[test]
     fn a_topic_name_is_one_clipped_line() {
         let mut it = item();

@@ -252,6 +252,7 @@ mod tests {
         assert_eq!(Lang::of(None), Lang::En);
     }
 
+    /// @verify=CHAT-BLOCK-1: the default block text promises no follow-up
     /// CHAT-BLOCK-1: a block creates no handover, so no language promises a follow-up, an email or a time.
     #[test]
     fn a_block_promises_nothing_in_any_language() {
@@ -278,6 +279,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-1: no opening hours are set
     /// CHAT-ETA-1: without a worked-out time no language names one; with one, every language does.
     #[test]
     fn a_handover_names_a_time_only_when_given_one() {
@@ -287,6 +289,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     /// CHAT-ETA-2: every language says when a colleague answers, without English day or month names.
     #[test]
     fn closed_names_the_next_opening_in_every_language() {

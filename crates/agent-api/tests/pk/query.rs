@@ -892,6 +892,7 @@ async fn a_question_with_no_site_reference_is_not_retried() {
     assert_eq!(w.queries().len(), 1);
 }
 
+/// @verify=KNOW-PRICE-7: an answer to the asked wording is kept
 #[tokio::test]
 async fn an_answer_to_the_asked_price_wording_is_kept_over_a_better_scoring_rewrite() {
     let w = world().await;

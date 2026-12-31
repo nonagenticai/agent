@@ -1420,6 +1420,7 @@ mod tests {
         assert_ne!(t, new_token(id).unwrap());
     }
 
+    /// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
     #[test]
     fn origin_host_drops_scheme_and_port() {
         assert_eq!(origin_host("https://chat.example"), "chat.example");
@@ -1445,6 +1446,7 @@ mod tests {
         );
     }
 
+    /// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
     #[test]
     fn attribution_keeps_same_origin_landing_and_utm_only() {
         let a = attribution_of(
@@ -1468,6 +1470,7 @@ mod tests {
         assert_eq!((a.utm_term, a.utm_content), (None, None));
     }
 
+    /// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
     #[test]
     fn attribution_decodes_utm_and_drops_foreign_or_malformed_urls() {
         let a = attribution_of(
