@@ -62,8 +62,12 @@ use crate::tenancy::{JobCtx, JobMember, JobRequires, missing_role, role};
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024;
 /// The largest credential accepted (serialized bytes).
 pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
-/// The edge's public base when `WEBCHAT_PUBLIC_BASE` is unset.
+/// The edge's public base when `WEBCHAT_PUBLIC_BASE` is unset (the web chat widget/API host).
 pub const DEFAULT_WEBCHAT_PUBLIC_BASE: &str = "https://chat.nonagentic.ai";
+/// The shared channel-ingress public base a Telegram binding's webhook is registered at when
+/// `TELEGRAM_WEBHOOK_PUBLIC_BASE` and `WEBCHAT_PUBLIC_BASE` are unset (owner 2026-12-31). The ingress serves
+/// `https://channels.nonagentic.ai/api/telegram/webhook/{binding_id}` and forwards to the owning product.
+pub const DEFAULT_TELEGRAM_WEBHOOK_PUBLIC_BASE: &str = "https://channels.nonagentic.ai";
 
 /// The edge's public base (`WEBCHAT_PUBLIC_BASE`, no trailing slash).
 pub fn public_base(st: &AppState) -> String {
@@ -72,6 +76,24 @@ pub fn public_base(st: &AppState) -> String {
         .webchat_public_base
         .clone()
         .unwrap_or_else(|| DEFAULT_WEBCHAT_PUBLIC_BASE.to_string())
+}
+
+/// The public base a Telegram binding's webhook URL is registered at: `TELEGRAM_WEBHOOK_PUBLIC_BASE`, else the
+/// legacy single-base override `WEBCHAT_PUBLIC_BASE` (local/dev keeps both on one edge), else the shared ingress
+/// host [`DEFAULT_TELEGRAM_WEBHOOK_PUBLIC_BASE`]. Web chat's own default stays `https://chat.nonagentic.ai`.
+pub fn webhook_public_base(st: &AppState) -> String {
+    webhook_public_base_from(
+        st.cfg.edge.telegram_webhook_public_base.as_deref(),
+        st.cfg.edge.webchat_public_base.as_deref(),
+    )
+}
+
+fn webhook_public_base_from(telegram: Option<&str>, webchat: Option<&str>) -> String {
+    telegram
+        .or(webchat)
+        .unwrap_or(DEFAULT_TELEGRAM_WEBHOOK_PUBLIC_BASE)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// The embed snippet of web chat key `key`.
@@ -1672,7 +1694,7 @@ async fn repair_telegram_webhook(
             "The binding has no webhook secret to register.".into(),
         ));
     };
-    let expected = telegram::webhook_url(&public_base(&st), id);
+    let expected = telegram::webhook_url(&webhook_public_base(&st), id);
     let before = tg.webhook_info().await.map_err(telegram_unreachable)?;
     let url_matches_before = !telegram::needs_repair(registered_url(&before), &expected);
     let after = if url_matches_before {
@@ -2151,6 +2173,30 @@ mod tests {
         assert_eq!(
             snippet("https://chat.nonagentic.ai", "wk_abc"),
             r#"<script src="https://chat.nonagentic.ai/webchat/widget.js" data-widget="wk_abc" async></script>"#
+        );
+    }
+
+    #[test]
+    fn telegram_webhook_base_defaults_to_the_ingress_and_honours_overrides() {
+        assert_eq!(
+            webhook_public_base_from(None, None),
+            "https://channels.nonagentic.ai"
+        );
+        assert_eq!(
+            DEFAULT_WEBCHAT_PUBLIC_BASE, "https://chat.nonagentic.ai",
+            "the web chat widget host keeps its own default"
+        );
+        assert_eq!(
+            webhook_public_base_from(None, Some("https://chat.nonagentic.ai/")),
+            "https://chat.nonagentic.ai"
+        );
+        assert_eq!(
+            webhook_public_base_from(
+                Some("https://ingress.example/"),
+                Some("https://chat.example")
+            ),
+            "https://ingress.example",
+            "TELEGRAM_WEBHOOK_PUBLIC_BASE wins over the legacy override"
         );
     }
 }

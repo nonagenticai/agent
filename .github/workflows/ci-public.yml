@@ -559,3 +559,69 @@ jobs:
             docker push "$ref:$tag"
           done
           echo "pushed $ref:$sha $ref:$run $ref:latest"
+
+  # Build (and on main, publish) channel-ingress. OFF by default: set PUBLISH_IMAGE=true.
+  # The shared public channel webhook ingress (docs/channel-ingress.md): a separate image/binary.
+  image-channel-ingress:
+    if: ${{ !github.event.repository.private && vars.PUBLISH_IMAGE == 'true' }}
+    needs: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMG: channel-ingress:ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.channel-ingress
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          tags: ${{ env.IMG }}
+          load: true
+          cache-from: type=gha,scope=image-channel-ingress
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=image-channel-ingress,mode=max' || '' }}
+
+      - name: smoke (fails fast without routes; serves /healthz and /readyz with an empty table)
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm "$IMG" 2>&1 || true)"
+          grep -q "INGRESS_ROUTES_FILE is required" <<<"$out" || { echo "missing routes file did not fail by name:"; echo "$out"; exit 1; }
+          tmp="$(mktemp -d)"
+          chmod 755 "$tmp"
+          printf '{"routes":[]}' > "$tmp/routes.json"
+          chmod 644 "$tmp/routes.json"
+          cid="$(docker run -d -e INGRESS_ROUTES_FILE=/routes/routes.json -e INGRESS_BIND=0.0.0.0:8110 -v "$tmp:/routes:ro" -p 127.0.0.1:8110:8110 "$IMG")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8110/healthz || true)"
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          health="$(curl -fsS http://127.0.0.1:8110/healthz)"
+          grep -q '"status":"ok"' <<<"$health"
+          ready="$(curl -fsS http://127.0.0.1:8110/readyz)"
+          grep -q '"status":"ready"' <<<"$ready"
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8110/api/telegram/webhook/unknown-binding)"
+          [ "$code" = "200" ] || { echo "unknown binding answered $code, wanted 200"; docker logs "$cid" || true; exit 1; }
+
+      - name: push to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ github.repository_owner }}/channel-ingress"
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          sha="sha-${GITHUB_SHA::7}"
+          run="$(printf 'main-%06d' "${{ github.run_number }}")"
+          for tag in "$sha" "$run" latest; do
+            docker tag "$IMG" "$ref:$tag"
+            docker push "$ref:$tag"
+          done
+          echo "pushed $ref:$sha $ref:$run $ref:latest"

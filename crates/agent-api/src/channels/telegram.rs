@@ -4,10 +4,13 @@
 //! `test_thread_id`). The edge stays DB-less: the binding comes from core's binding list, and every message goes
 //! through core's internal seam (`POST /api/internal/channel/inbound`), which stores it and dedupes on the message id.
 //!
-//! - Ingress: `POST /api/channels/telegram/webhook/{binding_id}` only (the BYO path; the bare kind path has no bot
-//!   behind it and is 401). [`ChannelConnector::authenticate`] compares the `X-Telegram-Bot-Api-Secret-Token` header
-//!   with the binding's `webhook_secret` in constant time (`ring::hmac::verify` over a fixed label), 401
-//!   `bad_secret_token` on a mismatch.
+//! - Ingress: `POST /api/channels/telegram/webhook/{binding_id}` and the shared ingress path shape
+//!   `POST /api/telegram/webhook/{binding_id}` (both serve the BYO route; the bare kind path has no bot behind it
+//!   and is 401). The shared `channels.nonagentic.ai` ingress forwards to the first path in-cluster. The old
+//!   `chat.nonagentic.ai` host/path stays accepted as a migration alias (owner 2026-12-31).
+//!   [`ChannelConnector::authenticate`] compares the `X-Telegram-Bot-Api-Secret-Token` header with the binding's
+//!   `webhook_secret` in constant time (`ring::hmac::verify` over a fixed label), 401 `bad_secret_token` on a
+//!   mismatch.
 //! - Allow-list (D75): an update whose `from.id` is not in `settings.allowed_user_ids` is answered 200 and dropped
 //!   before anything reaches core (log line + `agent_edge_updates_dropped_total{reason="not_allowed"}`, no reply).
 //!   An empty or absent list allows nobody.
@@ -719,25 +722,34 @@ pub fn webhook_error_code(message: &str) -> String {
     code.to_string()
 }
 
-/// The path this edge serves a binding's webhook on (the BYO route; docs/runbooks/telegram-test-bot.md).
+/// The path a binding's webhook is registered at on the shared channel ingress (owner 2026-12-31;
+/// `channels.nonagentic.ai`), which forwards to this edge's route for the same binding.
 pub fn webhook_path(binding_id: uuid::Uuid) -> String {
+    format!("/api/telegram/webhook/{binding_id}")
+}
+
+/// The edge's own BYO route (kept as the migration alias for `chat.nonagentic.ai`, and the ingress's in-cluster
+/// forwarding path). `url_points_at` accepts it as well as [`webhook_path`].
+pub fn legacy_webhook_path(binding_id: uuid::Uuid) -> String {
     format!("/api/channels/telegram/webhook/{binding_id}")
 }
 
-/// Whether a registered webhook URL points at this edge's route for `binding_id`. Only the path is compared: the edge
-/// does not know the public origin Telegram reaches it on (a proxy may also prefix the path), but a URL on another
-/// path (another binding's, the bare kind path, which is 401) never reaches this binding. Query and fragment are
-/// ignored; the id compares case-insensitively.
+/// Whether a registered webhook URL points at this binding's route, either the shared ingress path
+/// ([`webhook_path`]) or this edge's legacy path ([`legacy_webhook_path`]). Only the path is compared: the edge does
+/// not know the public origin Telegram reaches it on (a proxy may also prefix the path), but a URL on another path
+/// (another binding's, the bare kind path, which is 401) never reaches this binding. Query and fragment are ignored;
+/// the id compares case-insensitively.
 pub fn url_points_at(url: &str, binding_id: uuid::Uuid) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
-        u.path()
-            .to_ascii_lowercase()
-            .ends_with(&webhook_path(binding_id))
+        let path = u.path().to_ascii_lowercase();
+        path.ends_with(&webhook_path(binding_id))
+            || path.ends_with(&legacy_webhook_path(binding_id))
     })
 }
 
-/// The URL a binding's webhook must be registered at to reach this edge, from its public `base`
-/// (`WEBCHAT_PUBLIC_BASE`) and the binding's id. The full URL is never stored, logged or returned by the API.
+/// The URL a binding's webhook must be registered at, from its public `base` (`TELEGRAM_WEBHOOK_PUBLIC_BASE`, else
+/// `WEBCHAT_PUBLIC_BASE`, else the shared ingress host) and the binding's id. The full URL is never stored, logged
+/// or returned by the API.
 pub fn webhook_url(base: &str, binding_id: uuid::Uuid) -> String {
     format!("{}{}", base.trim_end_matches('/'), webhook_path(binding_id))
 }
@@ -1624,6 +1636,14 @@ mod tests {
         let id = Uuid::parse_str("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b").unwrap();
         let other = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
         let at = |u: &str| url_points_at(u, id);
+        // the shared ingress path shape
+        assert!(at(
+            "https://channels.nonagentic.ai/api/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+        ));
+        assert!(at(
+            "https://channels.example/prefix/api/telegram/webhook/6F1C2A3B-4D5E-4F60-8A7B-9C0D1E2F3A4B?x=1"
+        ));
+        // the legacy chat.nonagentic.ai / edge route stays accepted as a migration alias
         assert!(at(
             "https://chat.nonagentic.ai/api/channels/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
         ));
@@ -1631,14 +1651,19 @@ mod tests {
             "https://chat.example/edge/api/channels/telegram/webhook/6F1C2A3B-4D5E-4F60-8A7B-9C0D1E2F3A4B?x=1"
         ));
         assert!(!at(&format!(
-            "https://chat.nonagentic.ai{}",
+            "https://channels.nonagentic.ai{}",
             webhook_path(other)
         )));
+        assert!(!at(&format!(
+            "https://chat.nonagentic.ai{}",
+            legacy_webhook_path(other)
+        )));
+        assert!(!at("https://channels.nonagentic.ai/api/telegram/webhook"));
         assert!(!at(
-            "https://chat.nonagentic.ai/api/channels/telegram/webhook"
+            "https://channels.nonagentic.ai/api/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b/"
         ));
         assert!(!at(
-            "https://chat.nonagentic.ai/api/channels/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b/"
+            "https://chat.nonagentic.ai/api/channels/telegram/webhook"
         ));
         assert!(!at("not a url"));
         assert!(!at(""));
@@ -1648,10 +1673,10 @@ mod tests {
     #[test]
     fn a_registration_needs_repair_when_missing_or_elsewhere() {
         let id = Uuid::parse_str("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b").unwrap();
-        let expected = webhook_url("https://chat.nonagentic.ai/", id);
+        let expected = webhook_url("https://channels.nonagentic.ai/", id);
         assert_eq!(
             expected,
-            "https://chat.nonagentic.ai/api/channels/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+            "https://channels.nonagentic.ai/api/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
         );
         // no registration at all, or a blank one
         assert!(needs_repair(None, &expected));
@@ -1666,9 +1691,18 @@ mod tests {
         ));
         // the bare kind path (401), another binding, another host, a query or a trailing slash: repair
         assert!(needs_repair(
-            Some("https://chat.nonagentic.ai/api/channels/telegram/webhook"),
+            Some("https://channels.nonagentic.ai/api/telegram/webhook"),
             &expected
         ));
+        assert!(
+            needs_repair(
+                Some(
+                    "https://chat.nonagentic.ai/api/channels/telegram/webhook/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+                ),
+                &expected,
+            ),
+            "the old chat host/path is not the expected registration (needs a repair to the ingress)"
+        );
         assert!(needs_repair(
             Some(&webhook_url("https://old.example", Uuid::nil())),
             &expected
