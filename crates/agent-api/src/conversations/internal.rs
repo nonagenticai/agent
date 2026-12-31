@@ -1642,9 +1642,10 @@ async fn conversation_messages(
             }
         }
     }
-    // Latest CSAT request state, and whether the stored prompt still awaits its rating.
+    // Latest CSAT request state, and whether the stored prompt still awaits its rating. EDGE-02: the internal
+    // `case_id` is never part of the visitor-facing history (only `state`, `rating`, `open`).
     let csat_row = sqlx::query(
-        "SELECT case_id, state, rating, expires_at <= now() AS expired \
+        "SELECT state, rating, expires_at <= now() AS expired \
            FROM case_csat WHERE conversation_id = $1 ORDER BY requested_at DESC LIMIT 1",
     )
     .bind(&conversation_id)
@@ -1657,7 +1658,6 @@ async fn conversation_messages(
             let open = state == "asked" && !expired;
             (
                 Some(json!({
-                    "case_id": r.get::<String, _>("case_id"),
                     "state": state,
                     "rating": r.get::<Option<i16>, _>("rating"),
                     "open": open,

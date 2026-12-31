@@ -1039,6 +1039,25 @@ pub async fn verify(st: &AppState, b: &InboundReq) -> ApiResult<Admitted> {
         return Err(session_blocked());
     }
     let conversation_id: Option<String> = row.get("conversation_id");
+    // B13 §3 / EDGE-01: a session that already owns its conversation is bound to it. The ref this message presents
+    // must never resolve to a different conversation: a leaked conversation token from another session is refused
+    // here (401 `session_invalid`), never redirected into the session's own conversation and never allowed to mint
+    // an aliasing token. A ref that resolves to nothing is the widget's first-message retry before its ref existed;
+    // it is redirected to the session's own conversation below.
+    if let Some(own) = conversation_id.as_deref() {
+        let presented: Option<String> = sqlx::query_scalar(
+            "SELECT conversation_id FROM channel_conversation_refs \
+              WHERE channel = $1 AND side = 'customer' AND external_id = $2",
+        )
+        .bind(b.kind.as_str())
+        .bind(&b.conversation.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(down)?;
+        if presented.as_deref().is_some_and(|c| c != own) {
+            return Err(session_invalid());
+        }
+    }
     // a session opened before the locale column (or written by an old edge) has no stored locale yet: fill it once
     // from this request's Accept-Language and the job's served languages; an existing locale is never overwritten
     let stored_locale: Option<String> = row.get("locale");
@@ -1186,12 +1205,40 @@ pub async fn meter(
 
 /// One session is one conversation: the first message ties the session to `conversation_id`. `inbound` already swaps
 /// the ref of a tied session for its own, so a later message in another conversation is only a lost race (two first
-/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back.
+/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back. A fresh
+/// **anonymous** session never attaches to a conversation another session already owns (EDGE-01): a leaked
+/// conversation token cannot rebind a new anonymous session onto the victim's conversation. An identified
+/// (assertion-verified: `customer_ref` and `identified_at` set) session is the host's known customer and may join a
+/// conversation already tied to another session, as before; the existing customer guard governs its name/customer
+/// binding.
 pub async fn attach(conn: &mut PgConnection, s: &Admitted, conversation_id: &str) -> ApiResult<()> {
     match s.conversation_id.as_deref() {
         Some(c) if c == conversation_id => Ok(()),
         Some(_) => Err(session_invalid()),
         None => {
+            // one lock per conversation, across wire refs: two fresh sessions racing to attach to the same
+            // conversation (under different refs) serialise here, and the loser sees the winner's row
+            store::lock(&mut *conn, &format!("wcs:attach:{conversation_id}")).await?;
+            let identified: Option<bool> = sqlx::query_scalar(
+                "SELECT customer_ref IS NOT NULL AND identified_at IS NOT NULL \
+                   FROM web_chat_session WHERE id = $1",
+            )
+            .bind(s.session_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if identified != Some(true) {
+                let taken: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM web_chat_session \
+                      WHERE conversation_id = $1 AND id <> $2)",
+                )
+                .bind(conversation_id)
+                .bind(s.session_id)
+                .fetch_one(&mut *conn)
+                .await?;
+                if taken {
+                    return Err(session_invalid());
+                }
+            }
             let tied: Option<String> = sqlx::query_scalar(
                 "UPDATE web_chat_session SET conversation_id = COALESCE(conversation_id, $2) \
                   WHERE id = $1 RETURNING conversation_id",
