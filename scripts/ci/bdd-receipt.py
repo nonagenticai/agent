@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STATUSES = ("covered", "partial", "live-measurement", "external", "unimplemented")
 TEST_CLAIM_STATUSES = ("covered", "partial")
 TEST_ATTRS = ("#[test]", "#[tokio::test", "#[sqlx::test")
-ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*[A-Za-z]")
 # `test <name> ... ok` / `... FAILED` / `... ignored` (libtest; a GitHub log line carries a prefix)
 RUST_LINE = re.compile(
     r"test (?P<name>[^\s]+?)(?: - should panic)? \.\.\. (?P<result>ok|FAILED|ignored)\b"

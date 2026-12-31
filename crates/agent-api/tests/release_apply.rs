@@ -613,7 +613,7 @@ async fn rollback_restores_older_snapshot_and_working_rows_follow() {
 async fn rollback_flags_live_moved_on_unpublished_change() {
     let (e, f, tok) = setup().await;
     let (r1, _r2, _) = two_releases(&e.app, &f, &tok).await;
-    put_languages(&e.app, &f, &tok, json!(["en"])).await;
+    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
 
     apply(&e.app, &f, &tok, &r1).await;
     assert_eq!(
@@ -696,7 +696,7 @@ async fn reapply_direction() {
 async fn rollback_preview_matches_apply_effects() {
     let (e, f, tok) = setup().await;
     let (r1, r2, _) = two_releases(&e.app, &f, &tok).await;
-    put_languages(&e.app, &f, &tok, json!(["en"])).await;
+    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
 
     let (s, b) = preview(&e.app, &f, &tok, &r2).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
@@ -1585,7 +1585,7 @@ async fn draft_rows_and_previews_show_values_not_placeholders() {
 async fn a_released_job_reads_its_current_release_and_selection_without_error() {
     let (e, f, tok) = setup().await;
     let at = put_target(&e.app, &f, &tok).await;
-    put_languages(&e.app, &f, &tok, json!(["en"])).await;
+    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
     let b = approve(&e.app, &f, &tok, &at, true).await;
     assert_eq!(b["created"], true, "{b}");
     let id = b["release"]["id"].as_str().expect("release id").to_string();
