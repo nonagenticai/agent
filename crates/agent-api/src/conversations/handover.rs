@@ -595,8 +595,12 @@ pub async fn notice_of_item(conn: &mut PgConnection, item_id: &str) -> ApiResult
         });
     };
     let conversation: String = row.get("conversation_id");
-    let lang = Lang::of(super::state::locale(conn, &conversation).await?.as_deref());
     let job_id: Uuid = row.get("job_id");
+    // the notice speaks the visitor's message language when the job serves it (B6 answer, else detection), else
+    // the session locale (live 2026-12-31: an English session with a Dutch "Kan ik met iemand spreken?" got English)
+    let served = super::state::job_languages(conn, job_id).await?;
+    let locale = super::state::reply_locale(conn, &conversation, None, &served).await?;
+    let lang = Lang::of(locale.as_deref());
     let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_one(&mut *conn)

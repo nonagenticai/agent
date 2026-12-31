@@ -124,6 +124,166 @@ async fn locale_resolution_is_none_without_session_or_recorded_locale() {
     tx.commit().await.unwrap();
 }
 
+/// Live 2026-12-31 (merqi.nl): the visitor wrote German ("Was kostet das?") and Hebrew ("כמה זה עולה?") in an
+/// English-session web chat; B6 answered "other" at low confidence (0.205) and the runtime told the model
+/// `[locale] Reply in English (en)`. The turn's reply locale is now the visitor's message language when the job
+/// serves it (B6's valid answer first, else deterministic detection), the session locale as the fallback. An
+/// English-only job (raisemytickets.com) keeps its session locale unchanged.
+#[tokio::test]
+async fn reply_locale_reads_the_visitor_message_language_when_the_job_serves_it() {
+    let c = conv::setup().await;
+    let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(merqi.clone())
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let wcref = agent_api::interaction::ConversationRef {
+        channel: "web_chat".into(),
+        id: "wc-lang-1".into(),
+        route: [("binding_id".to_string(), c.wc.to_string())].into(),
+    };
+    let wc = store::upsert_customer_conversation(
+        &mut tx,
+        c.job,
+        "web_chat",
+        &wcref,
+        "visitor-1",
+        None,
+        "prod",
+    )
+    .await
+    .unwrap();
+    // the web chat session resolved to English (the page/Accept-Language language)
+    sqlx::query(
+        "INSERT INTO web_chat_session \
+            (tenant_id, job_id, binding_id, token_hash, conversation_id, origin, ip_hash, expires_at, locale) \
+         VALUES ($1, $2, $3, $4, $5, 'test', $6, now() + interval '1 day', 'en')",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(c.wc)
+    .bind(vec![11u8; 32])
+    .bind(&wc.id)
+    .bind(vec![12u8; 32])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    store::append(
+        &mut tx,
+        store::NewMessage {
+            job_id: c.job,
+            conversation_id: &wc.id,
+            role: "customer",
+            author: "visitor-1",
+            text: "Was kostet das?",
+            case_id: None,
+            external_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    // B6 answered "other" with low confidence, as live: the detector finds the German message and the job serves de
+    b6_answer(&mut tx, &wc.id, "other").await;
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, None, &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("de"),
+        "a German message in an English session answers in German"
+    );
+    // the explicit turn text wins over the stored newest message
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, Some("Kan ik met iemand spreken?"), &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("nl")
+    );
+    // a valid B6 answer (its option key) wins over the message text
+    b6_answer(&mut tx, &wc.id, "fr").await;
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, Some("Was kostet das?"), &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fr")
+    );
+    tx.commit().await.unwrap();
+
+    // a Hebrew message in the same English session answers in Hebrew
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    store::append(
+        &mut tx,
+        store::NewMessage {
+            job_id: c.job,
+            conversation_id: &wc.id,
+            role: "customer",
+            author: "visitor-1",
+            text: "כמה זה עולה?",
+            case_id: None,
+            external_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    b6_answer(&mut tx, &wc.id, "other").await;
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, None, &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("he"),
+        "a Hebrew message in an English session answers in Hebrew"
+    );
+    tx.commit().await.unwrap();
+
+    // an English-only job (raisemytickets) keeps its session locale unchanged
+    sqlx::query("UPDATE jobs SET languages = ARRAY['en'] WHERE id = $1")
+        .bind(c.job)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let english_only: Vec<String> = ["en".to_string()].to_vec();
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, Some("Was kostet das?"), &english_only)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("en"),
+        "an English-only job keeps its session locale"
+    );
+    tx.commit().await.unwrap();
+}
+
+/// Record a P1 gate evaluation of `conversation` whose B6 (language) answer is option key `value`.
+async fn b6_answer(conn: &mut sqlx::PgConnection, conversation: &str, value: &str) {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO gate_evaluation (point, env, conversation_id, outcome, decision) \
+         VALUES ('P1', 'prod', $1, 'pass', 'allow') RETURNING id",
+    )
+    .bind(conversation)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gate_answer (evaluation_id, gate, answer, value) VALUES ($1, 'B6', 'answer', $2)",
+    )
+    .bind(id)
+    .bind(value)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn inbound_of_a_job_without_a_live_release_is_409_and_stores_nothing() {
     let c = conv::setup().await;

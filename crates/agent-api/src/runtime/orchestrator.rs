@@ -2098,9 +2098,16 @@ impl<P: ProcedureSource> Orchestrator<P> {
             }
             None => None,
         };
-        // the turn's resolved locale: a web chat session's locale, else the interaction seam's `locale` state
-        // (None when neither names one): the assistant prompt selects that language's variant layers and replies in it
-        let locale = crate::conversations::state::locale(&mut tx, &req.conversation_id).await?;
+        // the turn's reply locale: the visitor's message language when the job serves it (B6 answer, else
+        // detection), else the session/interaction locale: the assistant prompt selects that language's variant
+        // layers and replies in it
+        let locale = crate::conversations::state::reply_locale(
+            &mut tx,
+            &req.conversation_id,
+            text.as_deref(),
+            &design.languages,
+        )
+        .await?;
         let audience: String = sqlx::query_scalar("SELECT audience FROM jobs WHERE id = $1")
             .bind(job.id)
             .fetch_optional(&mut *tx)

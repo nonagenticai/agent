@@ -233,6 +233,79 @@ pub async fn locale(conn: &mut PgConnection, conversation: &str) -> ApiResult<Op
         .map(str::to_owned))
 }
 
+/// The job's served languages (`jobs.languages`); empty when the job declares none.
+pub async fn job_languages(conn: &mut PgConnection, job_id: uuid::Uuid) -> ApiResult<Vec<String>> {
+    let languages: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT languages FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(languages.unwrap_or_default())
+}
+
+/// The newest customer message text of a conversation: the message the reply or notice answers.
+pub async fn latest_customer_text(
+    conn: &mut PgConnection,
+    conversation: &str,
+) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT text FROM conversation_message \
+          WHERE conversation_id = $1 AND role IN ('customer', 'caller') \
+          ORDER BY at_ms DESC, message_id DESC LIMIT 1",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The latest gate B6 (language) answer of a conversation: its option key (`de`, `nl`, …, or `other`), when one
+/// was recorded in the last half hour (the turn's own gate check runs seconds before its answer; an older answer
+/// belongs to another turn, whose message may have been in another language).
+pub async fn language_answer(
+    conn: &mut PgConnection,
+    conversation: &str,
+) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT a.value FROM gate_answer a JOIN gate_evaluation e ON e.id = a.evaluation_id \
+          WHERE a.gate = 'B6' AND e.conversation_id = $1 AND a.value IS NOT NULL \
+            AND a.at > now() - interval '30 minutes' \
+          ORDER BY a.at DESC, a.evaluation_id DESC LIMIT 1",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The reply locale of a conversation's turn: the visitor's message language when the job serves it (the latest
+/// B6 gate answer first, else deterministic detection; [`crate::knowledge::kinds::reply_locale`]), else the
+/// conversation's session/interaction [`locale`]. `text`: the turn's message when known; `None` reads the newest
+/// customer message of the conversation.
+pub async fn reply_locale(
+    conn: &mut PgConnection,
+    conversation: &str,
+    text: Option<&str>,
+    served: &[String],
+) -> ApiResult<Option<String>> {
+    let session = locale(conn, conversation).await?;
+    if served.is_empty() {
+        return Ok(session);
+    }
+    let text = match text.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => Some(t.to_owned()),
+        None => latest_customer_text(conn, conversation).await?,
+    };
+    let Some(text) = text else {
+        return Ok(session);
+    };
+    let b6 = language_answer(conn, conversation).await?;
+    Ok(crate::knowledge::kinds::reply_locale(
+        Some(&text),
+        served,
+        b6.as_deref(),
+        session.as_deref(),
+    ))
+}
+
 /// The verified customer of a state map: `subject` present (a plain value) with `identity_source` one of
 /// `assertion` / `staff_pick` / `staff_test`, or `iam` of strength `verified`. A channel's claim never counts.
 pub fn known_subject(state: &BTreeMap<String, StateValue>) -> Option<&str> {

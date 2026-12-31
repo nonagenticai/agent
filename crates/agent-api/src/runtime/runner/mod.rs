@@ -1118,9 +1118,16 @@ impl Runner {
                 }
                 None => None,
             };
-            // the turn's resolved locale: a web chat session's locale, else the interaction seam's state
-            let locale =
-                crate::conversations::state::locale(&mut tx, &call.conversation_id).await?;
+            // the turn's reply locale: the visitor's message language when the job serves it (B6 answer, else
+            // detection), else the session/interaction locale; the answer prompt replies in it and tenant hits
+            // filter to it
+            let locale = crate::conversations::state::reply_locale(
+                &mut tx,
+                &call.conversation_id,
+                text.as_deref(),
+                &design.languages,
+            )
+            .await?;
             tx.commit().await?;
             anyhow::Ok((conv, text, locale))
         }
