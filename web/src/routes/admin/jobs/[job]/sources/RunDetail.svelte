@@ -11,8 +11,14 @@
 	import { when } from '$lib/tenant/ui';
 	import Chip from '$lib/ui/Chip.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
+	import LeftPages from './LeftPages.svelte';
 
-	let { sourceId, runId }: { sourceId: string; runId: string } = $props();
+	let {
+		sourceId,
+		runId,
+		canWrite,
+		onchange,
+	}: { sourceId: string; runId: string; canWrite: boolean; onchange: () => void } = $props();
 	const detail = new Resource<SourceRunDetail>(
 		() => api().sourceRun(sourceId, runId),
 		() => false,
@@ -68,6 +74,19 @@
 			<p class="err-line" role="alert" data-testid="run-error">
 				<span class="mono">{r.error.code}</span>: {r.error.message}
 			</p>
+		{/if}
+
+		{#if d.left_pages.length}
+			<LeftPages
+				{sourceId}
+				run={r}
+				pages={d.left_pages}
+				{canWrite}
+				onremoved={() => {
+					void detail.refresh();
+					onchange();
+				}}
+			/>
 		{/if}
 
 		{#if r.uploads}
@@ -130,7 +149,16 @@
 		{/if}
 
 		<h4>Earlier documents</h4>
-		{#if r.replace_report}
+		{#if r.pages}
+			<!-- a crawl or sitemap: strata_ingest removes the pages that are gone -->
+			<p class="muted" data-testid="removed-pages">
+				{r.replace_report
+					? `${fmt.n(r.replace_report.deleted)} page${r.replace_report.deleted === 1 ? '' : 's'} removed because they are gone from the site.`
+					: r.status === 'running'
+						? 'Pages that are gone from the site are removed at the end of the run.'
+						: 'No page was removed.'}
+			</p>
+		{:else if r.replace_report}
 			{@const rep = r.replace_report}
 			<ul class="replace" data-testid="replace-report">
 				{#each REPLACE_PARTS as p (p.key)}

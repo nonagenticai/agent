@@ -976,6 +976,25 @@ export interface ReplaceReport {
 	failed: string[];
 }
 
+/** A crawl's or sitemap's pages. */
+export interface RunPages {
+	total: number;
+	by_status: Record<string, number>;
+	/** strata_ingest found so many known pages missing (`to_remove` of `known`) that it removed none of them. */
+	held?: { known: number; to_remove: number };
+	/** Pages left in place: no crawl (`unclaimed`) or only another crawl of the source (`other_walks`) found them before. */
+	kept?: { unclaimed: number; other_walks: number };
+}
+
+/** A page still in the knowledge that the source's newest crawl or sitemap run did not deliver. */
+export interface LeftPage {
+	/** The strata_rag document id. */
+	id: string;
+	title: string;
+	source: string;
+	added_at: Iso;
+}
+
 export interface SourceRun {
 	id: string;
 	source_id: string;
@@ -984,7 +1003,7 @@ export interface SourceRun {
 	finished_at: Iso | null;
 	started_by: string;
 	documents: number;
-	pages: { total: number; by_status: Record<string, number> } | null;
+	pages: RunPages | null;
 	error: RunError | null;
 	/** The strata_ingest jobs of this run: one for a feed, one per accepted file for a file source. */
 	ingest_job_ids: string[];
@@ -1001,6 +1020,8 @@ export interface SourceRunDetail {
 	run: SourceRun;
 	ingest_jobs: IngestJob[];
 	documents: KnowledgeDocument[];
+	/** Newest crawl or sitemap run only; else empty. */
+	left_pages: LeftPage[];
 }
 
 export interface SourceSample {
