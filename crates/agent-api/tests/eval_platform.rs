@@ -573,12 +573,12 @@ async fn run_start_is_resume_and_a_failed_attempt_never_fills_a_slot() {
         "the failed attempt stays in the append-only log"
     );
     assert_eq!(detail["attempts"].as_array().map(Vec::len), Some(1));
-    // a fresh variant on the same version runs clean
+    // a fresh variant on the same version starts its own attempt counter (attempt 1 fails again)
     let (s, run3) = w.start_run(&inst, json!({"variant": "v1"})).await;
     assert_eq!(s, StatusCode::CREATED, "{run3}");
-    assert_eq!(run3["status"], json!("complete"));
+    assert_eq!(run3["status"], json!("partial"), "{run3}");
     let detail3 = w.run_detail(&inst, id(&run3)).await;
-    assert_eq!(detail3["report"]["errors"]["total"], json!(0));
+    assert_eq!(detail3["report"]["errors"]["total"], json!(1));
     // a bad variant is refused
     let (s, b) = w.start_run(&inst, json!({"variant": "v01"})).await;
     assert_eq!(
