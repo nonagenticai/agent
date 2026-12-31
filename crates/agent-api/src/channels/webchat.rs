@@ -1061,7 +1061,7 @@ async fn sessions(
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 /// The widget's view of a session: the creation response and the resume response share it byte for byte, so a
@@ -1349,7 +1349,7 @@ async fn messages(
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_message` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_message(&st, &wc, peer, &headers, body, &mut origin).await;
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 async fn handle_message(
@@ -1935,7 +1935,7 @@ async fn core_message(
         resp.headers_mut()
             .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(s));
     }
-    resp
+    no_store(resp)
 }
 
 /// The session admission check a streaming core message runs before its stream opens: `inbound` answers the JSON
@@ -2538,6 +2538,16 @@ fn cors_opt(r: Response, origin: Option<HeaderValue>) -> Response {
     }
 }
 
+/// Visitor JSON responses carry private conversation data (and, on the message answer, the conversation token):
+/// never let a cache store them (EDGE-03). An existing `Cache-Control` (SSE, AG-UI, attachments) is kept as set.
+fn no_store(mut r: Response) -> Response {
+    if !r.headers().contains_key(CACHE_CONTROL) {
+        r.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    r
+}
+
 /// The edge binding a verified conversation token's id names (`<core conversation id>~<binding id>`); `None` when
 /// the binding is no longer known.
 fn token_binding(st: &EdgeState, token_core_id: &str) -> Option<bindings::Binding> {
@@ -3015,6 +3025,10 @@ async fn history(
                 }
             }
             if let Some(o) = body.as_object_mut() {
+                // EDGE-02: the internal case reference never reaches a visitor (an older core may still send it)
+                if let Some(csat) = o.get_mut("csat").and_then(|c| c.as_object_mut()) {
+                    csat.remove("case_id");
+                }
                 o.insert("attachments".into(), json!(customer_files));
             }
             Json(body).into_response()
@@ -3024,7 +3038,7 @@ async fn history(
             error(StatusCode::BAD_GATEWAY, "upstream_error")
         }
     };
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 /// The customer-facing code of a backend failure (no operator detail).

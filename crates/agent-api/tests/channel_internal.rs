@@ -19,7 +19,7 @@ use agent_api::conversations::ownership::{self, Owner};
 use agent_api::conversations::{staff, store};
 use agent_api::interaction::{Scope, Unconfigured};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use common::conv::{self, Ctx, EDGE_KEY, code};
 use common::send;
 use http_body_util::BodyExt;
@@ -1838,6 +1838,336 @@ async fn conversation(edge: &axum::Router, visitor: &str) -> (String, String, St
 /// A fresh ISO-8601 timestamp for a card action (the edge refuses stale/future/missing ones).
 fn action_ts() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+/// Send one request to the edge and keep the status, headers and JSON body.
+async fn edge_raw(edge: &axum::Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+    let r = edge.clone().oneshot(req).await.unwrap();
+    let (s, h) = (r.status(), r.headers().clone());
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (s, h, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// A visitor GET (widget Origin + session Bearer) to `path`, with the status, headers and JSON body.
+async fn edge_get(edge: &axum::Router, path: &str, bearer: &str) -> (StatusCode, HeaderMap, Value) {
+    edge_raw(
+        edge,
+        Request::get(path)
+            .header("origin", "https://chat.nonagentic.ai")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// The stored lines of one core conversation, oldest first.
+async fn stored_lines(c: &Ctx, conv: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT role || ':' || text FROM conversation_message \
+          WHERE conversation_id = $1 ORDER BY at_ms, message_id",
+    )
+    .bind(conv)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap()
+}
+
+/// EDGE-01: a fresh anonymous session presenting another session's conversation id + token is refused 401
+/// `session_invalid`; nothing is stored in the victim conversation and its history is unchanged.
+#[tokio::test]
+async fn webchat_fresh_session_cannot_take_over_another_sessions_conversation() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-edge-01a").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session_b, wire_b, token_b, core_b) = conversation(&edge, "v-edge01-victim").await;
+    let history_path = format!("/api/webchat/conversations/{wire_b}/messages?token={token_b}");
+    let (s, _h, before) = edge_get(&edge, &history_path, &session_b).await;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    let lines_before = stored_lines(&c, &core_b).await;
+    // the attacker opens their own anonymous session (no conversation yet)
+    let (s, _h, sb) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test"}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{sb}");
+    let session_x = sb["session_token"].as_str().unwrap().to_string();
+    // X presents B's conversation id + token on POST /messages
+    let (s, _h, r) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-edge01-attacker",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire_b, "token": token_b,
+                "messages": [{"role": "user", "text": "PT-MARKER-CROSS-FRESH"}],
+            }),
+            Some(&session_x),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    // the stream form is refused before any stream opens too
+    let (s, _h, r) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-edge01-attacker",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire_b, "token": token_b, "stream": true,
+                "messages": [{"role": "user", "text": "PT-MARKER-CROSS-STREAM"}],
+            }),
+            Some(&session_x),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    // no message stored, the fresh session stays unbound, and B's history reads back unchanged
+    assert_eq!(
+        stored_lines(&c, &core_b).await,
+        lines_before,
+        "the attack stored nothing in the victim conversation"
+    );
+    let sid_x = session_x.split('.').next().unwrap();
+    let bound: Option<String> =
+        sqlx::query_scalar("SELECT conversation_id FROM web_chat_session WHERE id = $1::uuid")
+            .bind(sid_x)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(bound, None, "the fresh session stayed unbound");
+    let (s, _h, after) = edge_get(&edge, &history_path, &session_b).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(
+        after["messages"], before["messages"],
+        "victim history changed"
+    );
+    // the attacker session cannot read the victim conversation either
+    let (s, _h, r) = edge_get(&edge, &history_path, &session_x).await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+}
+
+/// EDGE-01 (second facet): a session that owns its conversation presenting another session's conversation id +
+/// token is refused; it is never redirected into its own conversation and no aliasing token is minted.
+#[tokio::test]
+async fn webchat_session_with_a_conversation_cannot_adopt_another_sessions_conversation() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-edge-01b").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session_a, wire_a, token_a, core_a) = conversation(&edge, "v-edge01-a").await;
+    let (_session_b, wire_b, token_b, core_b) = conversation(&edge, "v-edge01-b").await;
+    let lines_a_before = stored_lines(&c, &core_a).await;
+    let lines_b_before = stored_lines(&c, &core_b).await;
+    let (s, _h, r) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-edge01-a",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire_b, "token": token_b,
+                "messages": [{"role": "user", "text": "PT-MARKER-CROSS-A"}],
+            }),
+            Some(&session_a),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    assert!(
+        r.get("token").is_none(),
+        "no token is minted on a refusal: {r}"
+    );
+    assert_eq!(
+        stored_lines(&c, &core_a).await,
+        lines_a_before,
+        "A's conversation is unchanged (no silent redirect)"
+    );
+    assert_eq!(
+        stored_lines(&c, &core_b).await,
+        lines_b_before,
+        "B's conversation is unchanged"
+    );
+    // A's own conversation still works with its own token, and keeps the same token
+    let (s, _h, ok) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-edge01-a",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "conversation_id": wire_a, "token": token_a,
+                "messages": [{"role": "user", "text": "hello again"}],
+            }),
+            Some(&session_a),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(wire_a.as_str()));
+    assert_eq!(
+        ok["token"].as_str(),
+        Some(token_a.as_str()),
+        "the same conversation token is reissued"
+    );
+    let lines_a = stored_lines(&c, &core_a).await;
+    assert!(
+        lines_a.iter().any(|l| l == "customer:hello again"),
+        "A's own turn landed in A: {lines_a:?}"
+    );
+    assert!(
+        !stored_lines(&c, &core_b)
+            .await
+            .iter()
+            .any(|l| l.contains("hello again") || l.contains("PT-MARKER-CROSS-A")),
+        "B's conversation is untouched"
+    );
+}
+
+/// EDGE-02: the visitor history's `csat` object never carries the internal `case_id`; it keeps state, rating, open.
+#[tokio::test]
+async fn webchat_history_never_exposes_the_internal_case_id() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-edge-02").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, core) = conversation(&edge, "v-edge02-csat").await;
+    let env: String = sqlx::query_scalar("SELECT env FROM conversation WHERE conversation_id = $1")
+        .bind(&core)
+        .fetch_one(&c.e.owner)
+        .await
+        .unwrap();
+    let draft_rev: Option<i64> = (env == "test").then_some(0);
+    sqlx::query(
+        "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, status) \
+         VALUES ($1, $2, 'CS-400', $3, 'web_chat', $4, $5, 'resolved')",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(&core)
+    .bind(&env)
+    .bind(draft_rev)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO case_csat (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, state, asked_at) \
+         VALUES ($1, $2, 'CS-400', $3, 'web_chat', $4, $5, 'asked', now())",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(&core)
+    .bind(&env)
+    .bind(draft_rev)
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    let path = format!("/api/webchat/conversations/{wire}/messages?token={token}");
+    let (s, _h, b) = edge_get(&edge, &path, &session).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let csat = &b["csat"];
+    assert!(csat.is_object(), "csat present: {b}");
+    assert!(
+        csat.get("case_id").is_none(),
+        "internal case id leaked: {b}"
+    );
+    assert!(!b.to_string().contains("CS-400"), "case id leaked: {b}");
+    assert_eq!(csat["state"], "asked", "{b}");
+    assert_eq!(csat["rating"], Value::Null, "{b}");
+    assert_eq!(csat["open"], true, "{b}");
+    // the internal history read drops it as well
+    let (s, internal) = c
+        .internal_get(&format!(
+            "/api/internal/channel/conversations/{core}/messages?tenant={}&job_id={}&binding_id={}&after_ms=0",
+            c.t, c.job, c.wc
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{internal}");
+    assert!(internal["csat"].get("case_id").is_none(), "{internal}");
+    assert_eq!(internal["csat"]["state"], "asked", "{internal}");
+    assert_eq!(internal["csat"]["open"], true, "{internal}");
+}
+
+/// EDGE-03: visitor JSON responses (session, message answer, history) are never cacheable; the existing CORS
+/// headers stay.
+#[tokio::test]
+async fn webchat_visitor_json_responses_forbid_caching() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-edge-03").await).await;
+    let edge = edge_and_core(&c).await;
+    let no_store = |h: &HeaderMap, what: &str| {
+        let v = h
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(v.contains("no-store"), "{what}: cache-control {v:?}");
+        assert_eq!(
+            h.get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://chat.nonagentic.ai"),
+            "{what}: CORS origin kept"
+        );
+        assert!(
+            h.get("vary")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("Origin")),
+            "{what}: Vary: Origin kept"
+        );
+    };
+    let (s, h, b) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/sessions",
+            json!({"widget_key": "wk_test"}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    no_store(&h, "session");
+    let session = b["session_token"].as_str().unwrap().to_string();
+    let (s, h, b) = edge_raw(
+        &edge,
+        edge_post(
+            "/api/webchat/messages",
+            json!({
+                "widget_key": "wk_test", "visitor_id": "v-edge03",
+                "message_id": format!("m-{}", Uuid::new_v4()),
+                "messages": [{"role": "user", "text": "hello"}],
+            }),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    no_store(&h, "messages JSON answer");
+    let wire = b["conversation_id"].as_str().unwrap();
+    let token = b["token"].as_str().unwrap();
+    let (s, h, b) = edge_get(
+        &edge,
+        &format!("/api/webchat/conversations/{wire}/messages?token={token}"),
+        &session,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    no_store(&h, "history");
 }
 
 /// A stored surface whose button declares `book_call`.

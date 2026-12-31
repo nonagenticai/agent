@@ -91,6 +91,18 @@ async fn say(c: &Ctx, s: &Sess, msg: &str, text: &str) -> (StatusCode, Value) {
         .await
 }
 
+/// The stored customer-facing lines of one core conversation, oldest first.
+async fn messages_in(c: &Ctx, conv: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT role || ':' || text FROM conversation_message \
+          WHERE conversation_id = $1 ORDER BY at_ms, message_id",
+    )
+    .bind(conv)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap()
+}
+
 /// Merge `limits` into the `wk_test` binding's settings.
 async fn set_limits(c: &Ctx, limits: Value) {
     sqlx::query(
@@ -719,6 +731,95 @@ async fn first_message_retry_reuses_the_session_conversation() {
         convs
     );
     assert_eq!(c.backend.calls(), 0);
+}
+
+/// EDGE-01: a fresh session (no conversation yet) presenting another session's conversation ref is refused 401
+/// `session_invalid` by `attach`; the victim conversation is untouched and the fresh session stays unbound.
+#[tokio::test]
+async fn a_fresh_session_cannot_attach_to_another_sessions_conversation() {
+    let c = setup().await;
+    let victim = session(&c, &ip(1)).await;
+    let (s, first) = say(&c, &victim, "m1", "hello").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let conv_b = first["conversation_id"].as_str().unwrap().to_string();
+    let ref_b = format!("conv-{}", victim.id);
+    let before = messages_in(&c, &conv_b).await;
+    assert!(!before.is_empty(), "the victim conversation holds its turn");
+    let fresh = session(&c, &ip(2)).await;
+    let mut attack = message(&c, &fresh, "wk_test", "m2", "takeover");
+    attack["conversation"]["id"] = json!(ref_b);
+    let (s, r) = c.internal(INBOUND, attack).await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    assert_eq!(
+        messages_in(&c, &conv_b).await,
+        before,
+        "nothing landed in the victim conversation"
+    );
+    let bound: Option<String> =
+        sqlx::query_scalar("SELECT conversation_id FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&fresh.id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        bound, None,
+        "the fresh session was not bound to the victim's conversation"
+    );
+    assert_eq!(
+        c.texts("SELECT conversation_id FROM conversation").await,
+        vec![conv_b.clone()],
+        "no second conversation was created"
+    );
+    // the victim's own session still writes to its conversation
+    let (s, ok) = say(&c, &victim, "m3", "still mine").await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(conv_b.as_str()));
+}
+
+/// EDGE-01 (second facet): a session that owns its conversation presenting another session's conversation ref is
+/// refused 401 `session_invalid` by `verify`, never redirected into its own conversation.
+#[tokio::test]
+async fn a_session_with_its_own_conversation_cannot_write_to_another_sessions_conversation() {
+    let c = setup().await;
+    let a = session(&c, &ip(1)).await;
+    let (s, first_a) = say(&c, &a, "m1", "hello from A").await;
+    assert_eq!(s, StatusCode::OK, "{first_a}");
+    let conv_a = first_a["conversation_id"].as_str().unwrap().to_string();
+    let b = session(&c, &ip(2)).await;
+    let (s, first_b) = say(&c, &b, "m2", "hello from B").await;
+    assert_eq!(s, StatusCode::OK, "{first_b}");
+    let conv_b = first_b["conversation_id"].as_str().unwrap().to_string();
+    assert_ne!(conv_a, conv_b);
+    let (before_a, before_b) = (
+        messages_in(&c, &conv_a).await,
+        messages_in(&c, &conv_b).await,
+    );
+    let mut cross = message(&c, &a, "wk_test", "m3", "cross-conversation");
+    cross["conversation"]["id"] = json!(format!("conv-{}", b.id));
+    let (s, r) = c.internal(INBOUND, cross).await;
+    assert_eq!(
+        (s, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    assert_eq!(
+        messages_in(&c, &conv_a).await,
+        before_a,
+        "A's conversation is unchanged"
+    );
+    assert_eq!(
+        messages_in(&c, &conv_b).await,
+        before_b,
+        "B's conversation is unchanged"
+    );
+    // A's own ref still works and stays on its own conversation
+    let (s, ok) = say(&c, &a, "m4", "mine again").await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(conv_a.as_str()));
 }
 
 /// R-03: a POST retried with the same `message_id` is deduped before the rate/abuse meter, so it neither consumes a
