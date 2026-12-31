@@ -69,6 +69,8 @@ async fn main() -> Result<()> {
     let _worker_mirrors = agent_api::conversations::worker_mirror::spawn(st.clone());
     // Web presence: record mapped jobs' handover cards in their Conveyor CRM, retrying the durable outbox
     let _handover_crm = agent_api::conversations::handover::spawn_crm_outbox(st.clone());
+    // #314: remind staff in the handover's Telegram topic when nobody answered in time (every 30 s)
+    let _handover_overdue = agent_api::conversations::overdue::spawn(st.clone());
     // SW routing: assign queued handovers round-robin to online staff and move a stale auto-assignment (every 30 s)
     let _support_routing = agent_api::support::routing::spawn(st.clone());
     // B8 T15: purge shadow observations and resume classifying discovery imports left by a previous process

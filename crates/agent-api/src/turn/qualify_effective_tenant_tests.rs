@@ -60,6 +60,7 @@ async fn call(m: &Model) -> LlmUsage {
         &SpaceCatalog::new(vec![]),
         &BTreeMap::new(),
         &SystemMessage::default(),
+        None,
     )
     .await;
     assert!(out.is_ok(), "the fake answers every call");

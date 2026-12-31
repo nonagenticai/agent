@@ -3,8 +3,8 @@
 //!
 //! - The model is the job's `qualify` binding (§0 R8): crate::providers::llm::resolve(.., Use::Qualify, ..),
 //!   OpenAI-compatible only, called through the destination policy / netguard.
-//! - The customer's words are read from the inbound message the request was qualified from
-//!   (`conversation_message`, its id is `QualifiedRequest.message_id`) each round and never stored in Redis; the
+//! - The customer's words are read from the message the request was qualified from (`conversation_message`, its id is
+//!   `QualifiedRequest.message_id`) and those answered together with it, each round, and never stored in Redis; the
 //!   case hash keeps only the model's own messages and the tool results.
 //! - No text reaches a log line: codes and statuses only.
 use std::time::{Duration, Instant};
@@ -39,7 +39,8 @@ failed: do not repeat it. When you have what you need, answer the customer in pl
 language, without calling a tool. Never ask for an order number, account or customer number, postcode, date \
 of birth or any reference the tools can resolve themselves: the tools find the customer's records themselves; if \
 something is ambiguous, name the options in plain words. When a lead or contact tool needs the visitor's email \
-address (for example a website contact card or CRM capture), ask the visitor for it.";
+address (for example a website contact card or CRM capture), ask the visitor for it. Never say when a person will \
+reply or get in touch: no time, and no \"soon\" or \"today\".";
 
 /// A5: the assistant's task on a job that is not a customer-care desk (any other `jobs.audience`): the user message
 /// is a request from a system or a colleague.
@@ -230,13 +231,17 @@ pub fn parse_reply(v: &Value) -> Result<Reply, &'static str> {
 }
 
 /// The user message of every round: the customer's words (when the request names its inbound message) and the
-/// qualified request.
-pub fn user_message(req: &QualifiedRequest, text: Option<&str>) -> String {
-    json!({
+/// qualified request, with the conversation's previous lines when there are any (`earlier`,
+/// [`crate::conversations::recent::before`]).
+pub fn user_message(req: &QualifiedRequest, text: Option<&str>, earlier: Option<&Value>) -> String {
+    let mut m = json!({
         "message": text,
         "request": {"context_space": req.context_space, "request_type": req.request_type, "slots": req.slots},
-    })
-    .to_string()
+    });
+    if let Some(e) = earlier {
+        m["earlier"] = e.clone();
+    }
+    m.to_string()
 }
 
 /// The assistant's one system message: `prompt` (the job's assembled layers, crate::runtime::prompt::assemble) with
@@ -409,7 +414,10 @@ pub fn tool_messages(pending: &[Pending], results: &Map<String, Value>) -> Vec<V
         .collect()
 }
 
-/// The text of the inbound customer message the request was qualified from (`None` when it names none).
+/// The customer's words the request was qualified from: every message of the turn ([`recent::asked`]; `None` when it
+/// names none).
+///
+/// [`recent::asked`]: crate::conversations::recent::asked
 pub async fn customer_text(
     c: &mut PgConnection,
     req: &QualifiedRequest,
@@ -421,14 +429,7 @@ pub async fn customer_text(
     else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar::<_, String>(
-        "SELECT text FROM conversation_message \
-          WHERE message_id = $1 AND conversation_id = $2 AND role IN ('customer', 'caller')",
-    )
-    .bind(id)
-    .bind(req.conversation_id.clone())
-    .fetch_optional(c)
-    .await?)
+    crate::conversations::recent::asked(c, &req.conversation_id, id, &req.case_id).await
 }
 
 #[cfg(test)]
@@ -598,6 +599,14 @@ mod tests {
             b["messages"][0]["content"],
             "[task assistant]\nAnswer briefly."
         );
+    }
+
+    /// CHAT-ETA-3: no reply time is promised anywhere, so the model is told not to make one up.
+    #[test]
+    fn the_task_forbids_saying_when_a_person_replies() {
+        assert!(SYSTEM.contains(
+            "Never say when a person will reply or get in touch: no time, and no \"soon\" or \"today\"."
+        ));
     }
 
     #[test]

@@ -261,8 +261,10 @@ pub enum Outbound {
     Text(String),
     /// "The agent is typing" where the provider has it; a no-op elsewhere.
     Typing,
-    /// The conversation was handed to a human (D104); `eta_minutes` from the handover policy when known.
+    /// The conversation was handed to a human (D104). agent-api writes the `text` (the customer's language, the
+    /// opening hours); `eta_minutes` is the reply time it names, for a channel that shows it apart.
     HandoverNotice {
+        text: String,
         eta_minutes: Option<u32>,
     },
     /// "How did we do? Reply 1–5" after a resolved handover (B12); the text comes from agent-api.
@@ -608,14 +610,12 @@ pub fn outbound_text(msg: &Outbound) -> Option<String> {
     match msg {
         Outbound::Text(t) => Some(t.clone()),
         Outbound::Typing => None,
-        Outbound::HandoverNotice {
-            eta_minutes: Some(m),
-        } => Some(format!(
-            "I've passed this conversation to a colleague. Expect a reply within about {m} minutes."
-        )),
-        Outbound::HandoverNotice { eta_minutes: None } => {
-            Some("I've passed this conversation to a colleague, who will reply here.".into())
-        }
+        // a notice without a text says only what is always true
+        Outbound::HandoverNotice { text, .. } => Some(if text.trim().is_empty() {
+            crate::conversations::visitor_text::handed_over(Default::default()).into()
+        } else {
+            text.clone()
+        }),
         Outbound::CsatRequest { text } => Some(text.clone()),
         Outbound::Attachment { caption, .. } => caption.clone(),
     }
@@ -653,12 +653,20 @@ mod tests {
 
     #[test]
     fn handover_notice_has_customer_text() {
-        assert!(
+        let notice = |text: &str| {
             outbound_text(&Outbound::HandoverNotice {
-                eta_minutes: Some(5)
+                text: text.into(),
+                eta_minutes: Some(5),
             })
             .unwrap()
-            .contains("5 minutes")
+        };
+        assert_eq!(
+            notice("Een collega antwoordt hier."),
+            "Een collega antwoordt hier."
+        );
+        assert_eq!(
+            notice(""),
+            "I've passed this conversation to a colleague, who will reply here."
         );
         assert_eq!(outbound_text(&Outbound::Typing), None);
     }

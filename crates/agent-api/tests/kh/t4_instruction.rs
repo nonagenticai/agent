@@ -722,7 +722,7 @@ async fn draft_design(e: &TestEnv, f: &ContractJob) -> RuntimeDesign {
 fn qualifier_system(d: &RuntimeDesign) -> String {
     // KH T5: the qualifier's system message is the assembled prompt (the identity is the job layer's section)
     let prompt = agent_api::runtime::prompt::assemble(&d.into(), None, None);
-    let b = qualify::body("m", "hi", None, &d.spaces, &d.settings, &prompt);
+    let b = qualify::body("m", "hi", None, &d.spaces, &d.settings, &prompt, None);
     b["messages"][0]["content"]
         .as_str()
         .expect("one system message")

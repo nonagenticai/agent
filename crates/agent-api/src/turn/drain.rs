@@ -15,7 +15,7 @@
 //!    transaction (R6: before the publish) → XADD `request.qualified` on `bus:customer:{area}`. A P1 `handover`
 //!    verdict queues the case instead (reason `gate_blocked`, or `gate_unavailable` when the gate service did not
 //!    answer, D94) and step 2 absorbs every later message of the conversation into that item (N-12); a `block`
-//!    verdict answers the deciding question's effective `customer_reply` (F-16; [`GATE_BLOCKED_TEXT`] when none)
+//!    verdict answers the deciding question's effective `customer_reply` (F-16; [`visitor_text::blocked`] when none)
 //!    and runs nothing. The route hint of the verdict (F-19) travels on the
 //!    `qualified` event and `request.qualified`.
 //!
@@ -35,10 +35,10 @@ use super::{
 use crate::audit::{self, Actor, Event};
 use crate::auth::TenantStatus;
 use crate::conversations::handover::{self, State as HoState};
-use crate::conversations::{ownership, state, store};
+use crate::conversations::visitor_text::{self, Lang};
+use crate::conversations::{ownership, recent, state, store};
 use crate::design::JobRef;
 use crate::error::{ApiError, ApiResult};
-use crate::handover::hours::out_of_hours_text;
 use crate::job_design::types::GateAction;
 use crate::licensing::gate::VerdictGate;
 use crate::providers::llm::{self, Use};
@@ -55,17 +55,15 @@ use crate::state::AppState;
 /// The turn's audit actor (refusals; the runtime's own writes).
 const SERVICE: &str = "service:agent-api-turn";
 
-/// The reply of a turn the request gate blocked (P1 `block`): nothing else runs for it. The deciding question's
-/// configured `customer_reply` wins (F-16); this library text is the fallback when no question or text is set.
-pub const GATE_BLOCKED_TEXT: &str =
-    "Sorry, I can't help with that here. Please rephrase your question or ask for a person.";
-
 /// F-16: the customer text for a P1 `block` verdict: the deciding question's effective `customer_reply`, else
-/// [`GATE_BLOCKED_TEXT`] (the block path has no handover library default of its own).
-pub(crate) fn gate_block_text(design: &RuntimeDesign, verdict: &GateVerdict) -> String {
+/// [`visitor_text::blocked`] in the turn's `locale`. A block queues nothing, so that text promises no follow-up.
+pub(crate) fn gate_block_text(
+    design: &RuntimeDesign,
+    verdict: &GateVerdict,
+    locale: Option<&str>,
+) -> String {
     crate::job_design::gates::hooks::customer_text(design, verdict)
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| GATE_BLOCKED_TEXT.to_owned())
+        .unwrap_or_else(|| visitor_text::blocked(Lang::of(locale)).to_owned())
 }
 
 /// Gate 2 at the drain (R11): may this tenant's turn run? B7's implementation is
@@ -229,6 +227,8 @@ async fn turn(
     let caller = caller_instructions(&mut tx, &conv.id).await?;
     // the turn's resolved locale (web chat session, else the interaction seam's `locale` state)
     let locale = state::locale(&mut tx, &conv.id).await?;
+    // what the customer may be answering: their and the assistant's previous lines (#314)
+    let earlier = recent::before(&mut tx, &conv.id, msgs[0].0, None).await?;
     // 2-3. anyone but the agent owns the conversation (SW-1, the one silence rule): no agent turn; an open handover
     // item absorbs the messages (a person answers)
     if ownership::silenced(&ownership::read(&mut tx, &conv.id).await?.owner) {
@@ -288,9 +288,10 @@ async fn turn(
         return gate_handover(st, bus, ctx, &conv, &design, &verdict, reason, &msgs).await;
     }
     if verdict.decision == Decision::Block {
-        let text = gate_block_text(&design, &verdict);
+        let text = gate_block_text(&design, &verdict, locale.as_deref());
         return reply(st, bus, ctx, &text, false).await;
     }
+    recent::admit(st, ctx.tenant, ctx.job_id, &ids).await?;
     let hint = gates.hinter.hint(&verdict, &design);
     let model = match resolved {
         // the person who started the conversation (a staff test chat), else agent's service account
@@ -374,6 +375,7 @@ async fn turn(
         &design.spaces,
         &design.settings,
         &prompt,
+        earlier.as_ref(),
     )
     .await;
     {
@@ -665,10 +667,7 @@ async fn handover_turn(
         closed.as_ref().map(|(_, o)| o),
     )
     .await?;
-    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item_id)
-        .await
-        .ok()
-        .flatten();
+    let policy = handover::notice_of_item(&mut tx, &item_id).await?.text;
     let v = handover::view(&mut tx, &item_id).await?;
     tx.commit().await?;
     tracing::info!(case = %case_id, item = %item_id, reason, "turn_gate_handover");
@@ -676,13 +675,6 @@ async fn handover_turn(
         crate::sse_hub::publish(st, &scope, ctx.job_id, &conv.id, "handover", v).await;
     }
     handover::notify_workers(st, ctx.tenant, ctx.job_id, &item_id).await;
-    let policy = match &closed {
-        Some((x, _)) => out_of_hours_text(x.out_of_hours, &x.next_open_local),
-        None => crate::channels::connector::outbound_text(
-            &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
-        )
-        .unwrap_or_default(),
-    };
     let notice = match gate_notice {
         Some(t) if closed.is_some() => format!("{t}\n\n{policy}"),
         Some(t) => t.to_owned(),
@@ -1423,7 +1415,6 @@ mod tests {
 
     use super::*;
     use crate::design::DesignOf;
-    use crate::job_design::gates::library::DEFAULT_BLOCK_REPLY;
     use crate::job_design::runtime::{GateSet, JobDesign};
     use crate::job_design::types::EffGateQuestion;
     use crate::runtime::domain::Slots;
@@ -1504,21 +1495,21 @@ mod tests {
             ),
         )]);
         assert_eq!(
-            gate_block_text(&design, &block(&["GCREDS"])),
+            gate_block_text(&design, &block(&["GCREDS"]), Some("nl")),
             "For your security, please never share passwords, codes or full card details in this chat."
         );
     }
 
     #[test]
-    fn block_without_a_configured_reply_falls_back_to_the_library_default() {
+    fn block_without_a_configured_reply_says_the_platforms_sentence_in_the_visitors_language() {
         let design = design_with_gates(vec![gate_question("GCREDS", None)]);
         assert_eq!(
-            gate_block_text(&design, &block(&["GCREDS"])),
-            DEFAULT_BLOCK_REPLY
+            gate_block_text(&design, &block(&["GCREDS"]), Some("nl")),
+            visitor_text::blocked(Lang::Nl)
         );
         assert_eq!(
-            gate_block_text(&design_with_gates(Vec::new()), &block(&["GCREDS"])),
-            DEFAULT_BLOCK_REPLY
+            gate_block_text(&design_with_gates(Vec::new()), &block(&["GCREDS"]), None),
+            visitor_text::blocked(Lang::En)
         );
     }
 
@@ -1588,17 +1579,6 @@ mod tests {
             ..fired
         };
         assert_eq!(gate_handover_notice(&design, &unavailable), None);
-    }
-
-    #[test]
-    fn gate_block_text_falls_back_when_customer_text_is_none() {
-        let design = design_with_gates(Vec::new());
-        let allow = GateVerdict::allow();
-        assert_eq!(
-            gate_block_text(&design, &allow),
-            GATE_BLOCKED_TEXT,
-            "a block verdict always has a customer text; the fallback covers None/empty"
-        );
     }
 
     fn conv(

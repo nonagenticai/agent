@@ -110,13 +110,18 @@ pub fn routes() -> Router<AppState> {
         .route("/api/jobs/{job}/sources/{id}/runs/{run}", get(run_one))
 }
 
-/// The publish trigger (see `RefreshKey`): no person, no job in the path — the source names both. Served by the
-/// internal listener (`crate::routes::internal_router`), and by the public one only while `AGENT_INTERNAL_PUBLIC`.
+/// The publish trigger and the read of the run it started (see `RefreshKey`): no person, no job in the path — the
+/// source names both. Served by the internal listener (`crate::routes::internal_router`), and by the public one only while `AGENT_INTERNAL_PUBLIC`.
 pub fn internal_routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/internal/knowledge/sources/{id}/resync",
-        post(internal_resync),
-    )
+    Router::new()
+        .route(
+            "/api/internal/knowledge/sources/{id}/resync",
+            post(internal_resync),
+        )
+        .route(
+            "/api/internal/knowledge/sources/{id}/runs/{run}",
+            get(internal_run),
+        )
 }
 
 /// `{id}` under `/api/jobs/{job}` (serde ignores the `job` key).
@@ -559,6 +564,20 @@ async fn internal_resync(
     )
     .await?;
     Ok((started.status, Json(started.run.json())))
+}
+
+/// `GET /api/internal/knowledge/sources/{id}/runs/{run}` — how the run a publish started went, for the pipeline that
+/// started it: the member route's own answer ([`runs::detail`]: the run, brought up to date by this read, its ingest
+/// jobs and its documents with `added_at`). The run is read in the tenant and job that own the source, so a run of
+/// another tenant, job or source is 404 `run_not_found`; an unknown source is 404 `source_not_found`.
+async fn internal_run(
+    _: RefreshKey,
+    State(st): State<AppState>,
+    ApiPath(RunPath { id, run }): ApiPath<RunPath>,
+) -> ApiResult<Json<Value>> {
+    let found = locate(&st, id).await?;
+    let ctx = schedule::system_ctx_as(found.tenant, found.job_id, found.job_key, REFRESH_ACTOR);
+    Ok(Json(runs::detail(&st, &ctx, id, run).await?))
 }
 
 /// `sourceRuns`.

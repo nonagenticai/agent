@@ -228,6 +228,9 @@ pub struct DocumentDetail {
     pub chunk_count: i64,
     #[serde(default)]
     pub truncated: bool,
+    /// When strata stored the document (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     #[serde(default)]
     pub passages: Vec<Passage>,
 }

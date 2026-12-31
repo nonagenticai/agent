@@ -9,15 +9,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_api::conversations::store;
 use agent_api::design::DesignOf;
 use agent_api::runtime::assistant::tools::ToolsetIndex;
 use agent_api::runtime::assistant::{Assistant, Budget, RoleSwitch};
 use agent_api::runtime::catalog::OperationCatalog;
 use agent_api::runtime::design::{DesignCache, RuntimeDesign};
 use agent_api::runtime::domain::{
-    CaseOutcome, OpResult, Phase, ProcedureRef, QualifiedRequest, Resolution,
+    CaseOutcome, OpResult, Phase, ProcedureRef, QualifiedRequest, REQUEST_QUALIFIED, Resolution,
 };
+use agent_api::runtime::gates::Gates;
+use agent_api::runtime::interaction::Interaction;
 use agent_api::runtime::orchestrator::{Orchestrator, ProcedureSource, StaticProcedures};
+use agent_api::runtime::reply::ReplyExtras;
 use agent_api::runtime::routes::ResolvedTarget;
 use agent_api::runtime::runner::Runner;
 use agent_api::runtime::runner::authorise::required_level;
@@ -25,6 +29,7 @@ use agent_api::runtime::runner::ops::{
     Executors, OpExecutor, OpOutcome, OpRequest, OpState, outcome,
 };
 use agent_api::runtime::{Env, Envelope, Scope};
+use agent_api::turn::{self, drain};
 use agent_model::kinds::catalog::SideEffect;
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
@@ -559,6 +564,327 @@ async fn assistant_tool_call_goes_through_runner_checks() {
         [("c0".to_owned(), json!({"status": "delivered"}))]
     );
     assert_eq!(resolution(fx, "CS-2").await.outcome, CaseOutcome::Resolved);
+}
+
+/// One message of conversation `conv-<case>` at `at_ms`, a customer's as the request gate let it through; its id.
+async fn message(
+    fx: &Fx,
+    conv: &str,
+    of_case: Option<&str>,
+    role: &str,
+    text: &str,
+    at_ms: i64,
+) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO conversation_message (tenant_id, job_id, conversation_id, case_id, role, author, text, at_ms, admitted) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, CASE WHEN $5 = 'customer' THEN true END) \
+         RETURNING message_id::text",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(fx.d.f.job.job_id)
+    .bind(conv)
+    .bind(of_case)
+    .bind(role)
+    .bind(text)
+    .bind(at_ms)
+    .fetch_one(&fx.d.e.owner)
+    .await
+    .unwrap()
+}
+
+async fn not_admitted(fx: &Fx, message_id: &str) {
+    sqlx::query(
+        "UPDATE conversation_message SET admitted = NULL WHERE message_id::text = $1 AND tenant_id = $2",
+    )
+    .bind(message_id)
+    .bind(fx.d.f.tenant)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+}
+
+/// CHAT-BOOK-1: the assistant asked for an email address and its case is closed. The visitor's address reaches the
+/// model with the lines it answers; a message a gate blocked (no case), one of a handed-over case or one no gate let
+/// through does not.
+#[tokio::test]
+async fn a_follow_up_reaches_the_model_with_the_lines_it_answers() {
+    let ax = setup("t7a-follow-up", true).await;
+    let fx = &ax.fx;
+    let conv = "conv-CS-1";
+    conversation(fx, "CS-1").await;
+    let design = current_design(fx).await;
+    for (case, status) in [("CS-8", "resolved"), ("CS-9", "handover")] {
+        crate::b4::flow::insert_case_in(fx, case, conv, &design).await;
+        sqlx::query("UPDATE agent_case SET status = $3 WHERE tenant_id = $1 AND case_id = $2")
+            .bind(fx.d.f.tenant)
+            .bind(case)
+            .bind(status)
+            .execute(&fx.d.e.owner)
+            .await
+            .unwrap();
+    }
+    message(
+        fx,
+        conv,
+        Some("CS-8"),
+        "customer",
+        "How do I get the book?",
+        10,
+    )
+    .await;
+    message(fx, conv, Some("CS-8"), "agent", "Which email address?", 20).await;
+    message(fx, conv, None, "customer", "a blocked message", 30).await;
+    message(
+        fx,
+        conv,
+        Some("CS-9"),
+        "customer",
+        "a handed over message",
+        40,
+    )
+    .await;
+    // on the resolved case, but no gate let it through: the answer to a parked question may be a secret
+    let parked = message(fx, conv, Some("CS-8"), "customer", "a parked answer", 45).await;
+    not_admitted(fx, &parked).await;
+    let id = message(fx, conv, None, "customer", "visitor@example.com", 50).await;
+    let o = orchestrator(fx, assistant(fx, &[]));
+    ax.llm.script(vec![final_msg("On its way.")]);
+    start(fx, &o, &request("CS-1", 0, Some(&id))).await;
+    let reqs = ax.llm.requests();
+    let user: Value =
+        serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["message"], "visitor@example.com", "{user}");
+    assert_eq!(
+        user["earlier"]["lines"],
+        json!([
+            {"from": "customer", "text": "How do I get the book?"},
+            {"from": "assistant", "text": "Which email address?"},
+        ]),
+        "{user}"
+    );
+}
+
+/// The running parts of one chat: the drain with its qualifier, the orchestrator with the assistant, the runner and
+/// the interaction daemon.
+struct Chat<'a> {
+    ax: &'a Ax,
+    o: Orchestrator<NoProcedures>,
+    rn: Runner,
+    daemon: Interaction,
+    conv: &'a str,
+}
+
+/// What the qualifier and the assistant were given as the message and the lines before it, and the turn's message id.
+struct Given {
+    qualifier: (Value, Value),
+    assistant: (Value, Value),
+    message_id: String,
+    case: String,
+}
+
+impl Chat<'_> {
+    /// One message of the visitor, from the inbox to the stored reply; the assistant answers with `script`.
+    async fn says(&self, text: &str, script: Vec<Value>) -> Given {
+        let fx = &self.ax.fx;
+        let (tenant, job_id) = (fx.d.f.tenant, fx.d.f.job.job_id);
+        let design = load(&fx.d, DesignOf::Draft).await;
+        let space = design
+            .spaces
+            .by_key(crate::b4::flow::SPACE)
+            .expect("the space of the test template");
+        let slots: Value = space
+            .slots
+            .iter()
+            .map(|s| (s.clone(), json!("x")))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let picked = json!({"context_space": space.key, "slots": slots}).to_string();
+        let before = self.ax.llm.requests().len();
+        self.ax.llm.script(vec![final_msg(&picked)]);
+        self.ax.llm.script(script);
+
+        let mut st = fx.d.e.state.clone();
+        st.redis = Some(fx.root.clone());
+        let mut tx = store::begin_job(&st.db, tenant, job_id).await.unwrap();
+        let stored = store::append(
+            &mut tx,
+            store::NewMessage {
+                job_id,
+                conversation_id: self.conv,
+                role: "customer",
+                author: "Visitor",
+                text,
+                case_id: None,
+                external_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        let message_id = stored.message_id.to_string();
+        let _: i64 = redis::cmd("RPUSH")
+            .arg(turn::chat_key(&fx.bus, self.conv, ":inbox"))
+            .arg(&message_id)
+            .query_async(&mut fx.bus.conn())
+            .await
+            .unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        assert!(turn::acquire(&fx.bus, self.conv, &token).await.unwrap());
+        let ctx = drain::TurnCtx {
+            tenant,
+            job_id,
+            job_key: fx.d.f.job.job_key.clone(),
+            env: Env::Test,
+            conversation_id: self.conv.to_owned(),
+        };
+        drain::run_with(st, ctx, token, Gates::default()).await;
+
+        let published: QualifiedRequest =
+            r::entries(&fx.bus, &fx.bus.streams.customer(&space.area))
+                .await
+                .into_iter()
+                .rfind(|e| e.event() == Some(REQUEST_QUALIFIED))
+                .expect("the drain published the request")
+                .payload_as()
+                .unwrap();
+        assert_eq!(published.message_id.as_deref(), Some(message_id.as_str()));
+        let case = published.case_id.clone();
+        // as a known customer in the space no procedure serves: who may write is not what this test is about
+        let req = QualifiedRequest {
+            conversation_id: self.conv.to_owned(),
+            ..request(&case, 3, Some(&message_id))
+        };
+        self.o.on_qualified(qualified(&req)).await.unwrap();
+        drive(fx, &self.o, &self.rn, &case).await;
+        let res = resolution(fx, &case).await;
+        assert_eq!(res.outcome, CaseOutcome::Resolved, "{res:?}");
+        self.daemon
+            .deliver(&res, &ReplyExtras::default())
+            .await
+            .unwrap();
+
+        // the user message of the turn's last call that carries `key`
+        let seen = self.ax.llm.requests();
+        let given = |key: &str| {
+            let user = seen[before..]
+                .iter()
+                .filter_map(|b| b["messages"][1]["content"].as_str())
+                .filter_map(|c| serde_json::from_str::<Value>(c).ok())
+                .rfind(|u| u.get(key).is_some())
+                .unwrap_or_else(|| panic!("no call with {key}: {seen:?}"));
+            (user["message"].clone(), user["earlier"]["lines"].clone())
+        };
+        Given {
+            qualifier: given("context_spaces"),
+            assistant: given("request"),
+            message_id,
+            case,
+        }
+    }
+}
+
+/// CHAT-BOOK-2: "Can you send me the book?", an email address, "yes" — through the real drain, orchestrator, runner
+/// and interaction daemon (only the model and the mail system are fakes). At every step the qualifier and the
+/// assistant are given the lines the answer belongs to, and the one send is confirmed by the "yes". Also when the
+/// case that asked still waits for that word.
+#[tokio::test]
+async fn a_yes_reaches_the_models_with_the_question_it_answers() {
+    let ax = setup("t7a-book", true).await;
+    let fx = &ax.fx;
+    conversation(fx, "CS-900").await;
+    let send_op = op_with(fx, SideEffect::W).await;
+    let send = Fake::ok(json!({"ok": true}));
+    let chat = Chat {
+        ax: &ax,
+        o: orchestrator(fx, assistant(fx, &[send_op.as_str()])),
+        rn: runner(fx, Executors::default().register(&send_op, send.clone())),
+        daemon: Interaction::new(fx.rt.clone(), fx.d.e.state.design.clone(), fx.bus.clone())
+            .unwrap(),
+        conv: "conv-CS-900",
+    };
+    let line = |from: &str, text: &str| json!({"from": from, "text": text});
+    let (ask, which) = ("Can you send me the book?", "Which email address?");
+    let (address, shall) = ("visitor@example.com", "Shall I send the book there?");
+
+    let first = chat.says(ask, vec![final_msg(which)]).await;
+    assert_eq!(first.qualifier, (json!(ask), Value::Null));
+    assert_eq!(first.assistant, (json!(ask), Value::Null));
+
+    let second = chat.says(address, vec![final_msg(shall)]).await;
+    let lines = json!([line("customer", ask), line("assistant", which)]);
+    assert_eq!(second.qualifier, (json!(address), lines.clone()));
+    assert_eq!(second.assistant, (json!(address), lines));
+    assert_eq!(send.hits(), 0, "nothing is sent before the yes");
+
+    // the case that asked waits for the customer's word instead of being resolved
+    sqlx::query(
+        "UPDATE agent_case SET status = 'confirmation_required' WHERE tenant_id = $1 AND case_id = $2",
+    )
+    .bind(fx.d.f.tenant)
+    .bind(&second.case)
+    .execute(&fx.d.e.owner)
+    .await
+    .unwrap();
+    let call = calls_msg(&[(fname(&send_op).as_str(), json!({}))]);
+    let third = chat.says("yes", vec![call, final_msg("Sent.")]).await;
+    let lines = json!([
+        line("customer", ask),
+        line("assistant", which),
+        line("customer", address),
+        line("assistant", shall),
+    ]);
+    assert_eq!(third.qualifier, (json!("yes"), lines.clone()));
+    assert_eq!(third.assistant, (json!("yes"), lines));
+    assert_eq!(send.hits(), 1);
+    assert_eq!(
+        calls(fx, &third.case).await[0].confirm_ref.as_deref(),
+        Some(third.message_id.as_str())
+    );
+}
+
+/// CHAT-MULTI-1: a visitor who sends a greeting and then the question before the answer starts gets the question
+/// answered. The model, and the knowledge step (the same reader), are given every message of the turn in order, and
+/// none of another turn.
+#[tokio::test]
+async fn messages_answered_together_are_all_asked() {
+    let ax = setup("t7a-together", true).await;
+    let fx = &ax.fx;
+    let conv = "conv-CS-1";
+    conversation(fx, "CS-1").await;
+    let design = current_design(fx).await;
+    for case in ["CS-1", "CS-2"] {
+        crate::b4::flow::insert_case_in(fx, case, conv, &design).await;
+    }
+    message(fx, conv, None, "customer", "before this turn", 10).await;
+    let id = message(fx, conv, Some("CS-1"), "customer", "Hi", 50).await;
+    message(fx, conv, Some("CS-1"), "customer", "What does it cost?", 51).await;
+    message(fx, conv, Some("CS-1"), "agent", "an answer", 52).await;
+    let parked = message(fx, conv, Some("CS-1"), "customer", "a parked answer", 53).await;
+    not_admitted(fx, &parked).await;
+    message(fx, conv, Some("CS-2"), "customer", "a later turn", 60).await;
+    let together = "Hi\nWhat does it cost?";
+
+    let o = orchestrator(fx, assistant(fx, &[]));
+    ax.llm.script(vec![final_msg("It is free.")]);
+    o.on_qualified(qualified(&request("CS-1", 0, Some(&id))))
+        .await
+        .unwrap();
+    let reqs = ax.llm.requests();
+    let user: Value =
+        serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["message"], together, "{user}");
+
+    let asked = async |id: &str, case: &str| {
+        let mut c = fx.d.e.owner.acquire().await.unwrap();
+        agent_api::conversations::recent::asked(&mut c, conv, id.parse().unwrap(), case)
+            .await
+            .unwrap()
+    };
+    assert_eq!(asked(&id, "CS-1").await.as_deref(), Some(together));
+    // the first message still counts when the case it opened is another's, and an unknown one asks nothing
+    assert_eq!(asked(&id, "CS-3").await.as_deref(), Some("Hi"));
+    assert_eq!(asked(&uuid::Uuid::nil().to_string(), "CS-1").await, None);
 }
 
 #[tokio::test]

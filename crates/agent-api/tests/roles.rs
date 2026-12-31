@@ -800,6 +800,7 @@ const R1_B1: &[(&str, &str, &str)] = &[
 /// `KNOWLEDGE_REFRESH_KEY` — no person and no tenant role.
 const INTERNAL: &[(&str, &str)] = &[
     ("POST", "/api/internal/knowledge/sources/{id}/resync"),
+    ("GET", "/api/internal/knowledge/sources/{id}/runs/{run}"),
     ("POST", "/api/internal/channel/inbound"),
     ("POST", "/api/internal/channel/attachments"),
     ("POST", "/api/internal/channel/handover/notice-delivered"),

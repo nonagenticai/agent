@@ -1118,3 +1118,83 @@ describe('webchat widget core SSE answers', () => {
 		w.dom.window.close();
 	});
 });
+
+describe('webchat widget slow answers', () => {
+	/** A widget whose one message stays unanswered until `answer` is called. */
+	async function waitingWidget(locale: string) {
+		let answer: (r: MockRes) => void = () => {};
+		const w = loadWidget({
+			htmlLang: locale,
+			fetch: async (url, init) => {
+				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
+					return jsonRes(201, { session_token: 'sess-1', display: {}, csat_enabled: true });
+				}
+				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
+					return new Promise<MockRes>((resolve) => {
+						answer = resolve;
+					});
+				}
+				return jsonRes(404, {});
+			},
+		});
+		w.click(w.$('.launcher') as Element);
+		await flush();
+		w.input().value = 'a slow question';
+		w.$('form')?.dispatchEvent(new w.win.Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		return { w, answer: (r: MockRes) => answer(r) };
+	}
+	const answered = `event: delta\ndata: {"text":"Here it is."}\n\nevent: done\ndata: ${JSON.stringify({
+		status: 'answered',
+		conversation_id: CONV,
+		token: 'conv-token',
+	})}\n\n`;
+
+	// CHAT-WAIT-1
+	it('says once, after 15 s and in every locale, that it is still working', async () => {
+		const seen = new Set<string>();
+		for (const locale of ['en', 'nl', 'pl', 'fr', 'es', 'de', 'ar', 'he', 'zh', 'ru']) {
+			const { w } = await waitingWidget(locale);
+			const line = w.$('[data-waiting]') as HTMLElement;
+			const live = w.$('[data-live]') as HTMLElement;
+			w.clock.advance(14900);
+			expect(line.hidden).toBe(true);
+			w.clock.advance(200);
+			expect(line.hidden).toBe(false);
+			expect(line.textContent).toBeTruthy();
+			expect(live.getAttribute('aria-live')).toBe('polite');
+			expect(live.textContent).toBe(line.textContent);
+			seen.add(line.textContent as string);
+			w.dom.window.close();
+		}
+		expect(seen.size).toBe(10);
+	});
+
+	// CHAT-WAIT-2
+	it('removes the line when the answer arrives and when sending fails', async () => {
+		for (const res of [sseRes(answered), jsonRes(500, { error: { code: 'internal' } })]) {
+			const { w, answer } = await waitingWidget('en');
+			w.clock.advance(15100);
+			const line = w.$('[data-waiting]') as HTMLElement;
+			const said = line.textContent as string;
+			expect(line.hidden).toBe(false);
+			answer(res);
+			await flush();
+			expect(line.hidden).toBe(true);
+			expect(w.$('[data-live]')?.textContent).not.toBe(said);
+			expect(w.list().textContent).not.toContain(said);
+			w.dom.window.close();
+		}
+	});
+
+	it('never shows the line for an answer within 15 s', async () => {
+		const { w, answer } = await waitingWidget('en');
+		w.clock.advance(5000);
+		answer(sseRes(answered));
+		await flush();
+		w.clock.advance(60000);
+		expect((w.$('[data-waiting]') as HTMLElement).hidden).toBe(true);
+		expect(w.list().textContent).toContain('Here it is.');
+		w.dom.window.close();
+	});
+});

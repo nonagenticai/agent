@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::edge_link::{ExcerptLine, NotifyWorkersReq, VisitorCard, WorkerItem, WorkerTarget};
 use super::ownership::{self, Owner};
+use super::visitor_text::{self, Lang};
 use super::{iso, store, visitor_card};
 use crate::design::{CaseDesign, DesignOf, JobRef};
 use crate::error::{ApiError, ApiResult};
@@ -538,10 +539,10 @@ fn csat_json(r: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
-/// The ETA (whole minutes) the handover notice may promise for an item of `priority` of `job`, from the job's current
-/// handover policy (`targets.first_response_min`) and business hours (when closed now, the wait until the next open
-/// time is added): the same policy/business-hours model the queue's SLA clocks use (J21 / crate::handover). `None`
-/// when the job has no policy (or no target for that priority), so the notice stays honest and gives no number.
+/// The reply time (whole minutes) a handover notice may promise for an item of `priority` of `job`: the policy's
+/// first-response target, only when the job has opening hours, is open now and stays open that long. `None`
+/// otherwise, and the notice names no time: with no hours set nobody said when people are there, and a target that
+/// ends after closing time is not met today.
 pub async fn eta_minutes_for(
     conn: &mut PgConnection,
     job: &JobRef,
@@ -555,63 +556,97 @@ pub async fn eta_minutes_for(
         return Ok(None);
     };
     let (hours_cfg, calendar) = policy::hours_of(conn, job, of).await?;
+    let Some(h) = hours_cfg else {
+        return Ok(None);
+    };
     let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *conn)
         .await?;
-    let wait = match hours::closed_now(conn, hours_cfg.as_ref(), calendar.as_ref(), now).await? {
-        Some(closed) => {
-            let secs = (closed.next_open - now).num_seconds().max(0);
-            (secs + 59) / 60
-        }
-        None => 0,
-    };
-    let total = target.first_response_min.saturating_add(wait);
-    Ok(u32::try_from(total.max(0)).ok())
+    let local = hours::local_time(conn, &h.timezone, now).await?;
+    let left = hours::open_minutes_left(&h, calendar.as_ref(), local);
+    Ok(u32::try_from(target.first_response_min)
+        .ok()
+        .filter(|m| *m > 0 && *m <= left))
 }
 
-/// [`eta_minutes_for`] for the job/env/priority of stored handover item `item_id`; `None` when the item is unknown or
-/// the job has no policy.
-pub async fn eta_minutes_for_item(
-    conn: &mut PgConnection,
-    item_id: &str,
-) -> ApiResult<Option<u32>> {
-    let row: Option<(Uuid, String, String)> =
-        sqlx::query_as("SELECT job_id, env, priority FROM agent_handover_items WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((job_id, env, priority)) = row else {
-        return Ok(None);
+/// What the visitor is told about a queued item: the text in their language, and the reply time it names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub eta_minutes: Option<u32>,
+}
+
+/// The [`Notice`] of stored item `item_id`: queued while closed, that a colleague answers after the next opening;
+/// else that a colleague answers here, with a reply time only when [`eta_minutes_for`] gives one. An unknown item
+/// reads as a handover without a time.
+pub async fn notice_of_item(conn: &mut PgConnection, item_id: &str) -> ApiResult<Notice> {
+    let row = sqlx::query(
+        "SELECT job_id, env, priority, conversation_id, callback IS NOT NULL AS callback, \
+                CASE WHEN clock_starts_at > now() THEN clock_starts_at END AS opens \
+           FROM agent_handover_items WHERE id = $1",
+    )
+    .bind(item_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Notice {
+            text: visitor_text::handed_over(Lang::En).into(),
+            eta_minutes: None,
+        });
     };
+    let conversation: String = row.get("conversation_id");
+    let lang = Lang::of(super::state::locale(conn, &conversation).await?.as_deref());
+    let job_id: Uuid = row.get("job_id");
     let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_one(&mut *conn)
         .await?;
     let job = JobRef { id: job_id, key };
-    let of = if env == "prod" {
+    let of = if row.get::<String, _>("env") == "prod" {
         DesignOf::Live
     } else {
         DesignOf::Draft
     };
-    eta_minutes_for(conn, &job, &of, &priority).await
+    if let Some(opens) = row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("opens") {
+        let (h, _) = policy::hours_of(conn, &job, &of).await?;
+        let tz = h.as_ref().map_or("UTC", |h| h.timezone.as_str());
+        let local = hours::local_time(conn, tz, opens).await?;
+        let mode = if row.get("callback") {
+            hours::OutOfHours::Callback
+        } else {
+            hours::OutOfHours::Queue
+        };
+        return Ok(Notice {
+            text: visitor_text::closed(lang, mode, &hours::local_text(local, tz)),
+            eta_minutes: None,
+        });
+    }
+    // an unreadable policy never costs the customer the notice: it then names no time
+    let eta_minutes = eta_minutes_for(conn, &job, &of, row.get("priority"))
+        .await
+        .ok()
+        .flatten();
+    Ok(Notice {
+        text: match eta_minutes {
+            Some(m) => visitor_text::handed_over_within(lang, m),
+            None => visitor_text::handed_over(lang).into(),
+        },
+        eta_minutes,
+    })
 }
 
 /// The `author` of the stored handover notice (an `agent` line, as the CSAT prompt is `csat`).
 pub const NOTICE_AUTHOR: &str = "handover_notice";
 
 /// Store the handover notice the edge sends the customer when an inbound message is queued with `notice` (B13: the
-/// transcript shows what the customer saw). The text is the edge's own (`outbound_text` of `HandoverNotice`).
+/// transcript shows what the customer saw): the same text.
 pub async fn store_notice(
     conn: &mut PgConnection,
     job_id: Uuid,
     conversation_id: &str,
     case_id: &str,
-    eta_minutes: Option<u32>,
+    notice: &Notice,
 ) -> ApiResult<()> {
-    let text = crate::channels::connector::outbound_text(
-        &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
-    )
-    .unwrap_or_default();
     store::append(
         conn,
         store::NewMessage {
@@ -619,7 +654,7 @@ pub async fn store_notice(
             conversation_id,
             role: "agent",
             author: NOTICE_AUTHOR,
-            text: &text,
+            text: &notice.text,
             case_id: Some(case_id),
             external_id: None,
         },
@@ -1523,10 +1558,14 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
         "SELECT h.conversation_id, h.subject, h.customer, h.channel, h.reason, h.priority, \
                 (SELECT pi.subject FROM party_identity pi \
                   WHERE pi.party_id = h.party_id AND pi.channel = 'email' \
-                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email \
+                  ORDER BY pi.verified DESC, pi.last_seen_at DESC LIMIT 1) AS customer_email, \
+                (SELECT c.started_at FROM conversation c \
+                  WHERE c.job_id = $2 AND c.conversation_id = h.conversation_id) AS started_at, \
+                agent_handover_staff_test(h.tenant_id, h.job_id, h.id) AS staff_test \
            FROM agent_handover_items_owned h WHERE h.id = $1",
     )
     .bind(item_id)
+    .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(not_found)?;
@@ -1537,6 +1576,11 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
     let reason: String = r.get("reason");
     let priority: String = r.get("priority");
     let customer_email: Option<String> = r.get("customer_email");
+    let started = r
+        .get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at")
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_default();
+    let staff_test: bool = r.get("staff_test");
     // SW-11: the excerpt is `last_shared`: a staff note is not in it. A rich card shows the legacy transcript tail
     // (up to TRANSCRIPT_MAX lines); the helpdesk ticket body still clips to its own last 5.
     let excerpt: Vec<ExcerptLine> =
@@ -1549,7 +1593,7 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
             })
             .collect();
     // Rich web-chat visitor facts (label, fingerprint, prior counts, presence, intel inputs), read inside the
-    // same scoped transaction. A conversation with no session row keeps the plain card.
+    // same scoped transaction. A conversation with no session row gets the card without them.
     let session = if channel == "web_chat" {
         visitor_card::session_facts(
             &mut tx,
@@ -1604,6 +1648,8 @@ async fn try_notify(st: &AppState, tenant: Uuid, job_id: Uuid, item_id: &str) ->
             excerpt,
             customer_email,
             visitor,
+            started,
+            staff_test,
         },
         targets: targets.clone(),
     };

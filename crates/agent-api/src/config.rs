@@ -156,7 +156,8 @@ pub struct Config {
     pub visitor_geo_timeout_ms: u64,
     /// Poppy 1.0 (Personal Agent Protocol): discovery base, Session lifetimes and the client-document cache.
     pub poppy: PoppyConfig,
-    /// The publish-trigger seam (crate::routes::sources, `POST /api/internal/knowledge/sources/{id}/resync`).
+    /// The publish-trigger seam (crate::routes::sources, `POST /api/internal/knowledge/sources/{id}/resync` and the
+    /// read of its run, `GET …/{id}/runs/{run}`).
     pub refresh: RefreshConfig,
     /// `TELEGRAM_CHANNEL_API_BASE` (B7 T15b, spec 17 F-35): the Bot API base of the tenant channel bots, the same
     /// variable agent-edge reads. Unset = `https://api.telegram.org`. Core reads it for the webhook-repair route only;

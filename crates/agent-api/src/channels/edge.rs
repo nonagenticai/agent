@@ -1033,9 +1033,10 @@ pub fn outbound_of(
             conversation_id,
             item_id,
             eta_minutes,
+            text,
             ..
         }) => (
-            Some(Outbound::HandoverNotice { eta_minutes }),
+            Some(Outbound::HandoverNotice { text, eta_minutes }),
             Some((conversation_id, item_id)).filter(|(c, i)| !c.is_empty() && !i.is_empty()),
         ),
         // `accepted` answers only an `accept_only` call, which goes through [`after_accept`]
@@ -1106,6 +1107,7 @@ async fn deliver(State(st): State<EdgeState>, headers: HeaderMap, body: Bytes) -
     let msg = match req.message.kind {
         DeliverKind::Text => Outbound::Text(req.message.text),
         DeliverKind::HandoverNotice => Outbound::HandoverNotice {
+            text: req.message.text,
             eta_minutes: req.message.eta_minutes,
         },
         DeliverKind::CsatRequest => Outbound::CsatRequest {
@@ -1438,6 +1440,7 @@ mod tests {
             item_id: item_id.into(),
             notice,
             eta_minutes: Some(15),
+            text: "A colleague replies here.".into(),
         })
     }
 
@@ -1449,6 +1452,7 @@ mod tests {
             outbound_of(k, queued("HO-1", true)),
             (
                 Some(Outbound::HandoverNotice {
+                    text: "A colleague replies here.".into(),
                     eta_minutes: Some(15)
                 }),
                 Some(("c-1".to_string(), "HO-1".to_string()))
@@ -1460,6 +1464,7 @@ mod tests {
             outbound_of(k, queued("", true)),
             (
                 Some(Outbound::HandoverNotice {
+                    text: "A colleague replies here.".into(),
                     eta_minutes: Some(15)
                 }),
                 None

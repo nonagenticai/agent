@@ -30,18 +30,12 @@ use crate::job_design::base::{self, Bases};
 use crate::job_design::targets::gate_settings::GateSetting;
 use crate::job_design::types::{
     ApprovedRelease, EffGateOption, EffGateQuestion, GateAction, GateChange, GateChangeField,
-    GateChangeShips, GateDecision, GateFail, GateFireWhen, GateGroup, GatePoint, GateRule,
-    GateType, JobGateReleases, LiveRelease, QuestionOrigin,
+    GateChangeShips, GateFail, GateFireWhen, GateGroup, GatePoint, GateRule, GateType,
+    JobGateReleases, LiveRelease, QuestionOrigin,
 };
 use crate::release::compile::TemplateCompiler;
 use crate::release::overlay::GATE_OPTION;
 
-/// F-16: the customer text of a handover without a question text of its own (care-bus default).
-pub const DEFAULT_HANDOVER_REPLY: &str =
-    "I'm handing this over to a colleague, who will get back to you shortly.";
-/// F-16: the customer text of a block without a question text of its own (care-bus default).
-pub const DEFAULT_BLOCK_REPLY: &str =
-    "I can't continue with this request here. A colleague will follow up with you by email.";
 /// F-17: why a disabled question is not asked (`SkippedQuestion.reason`).
 pub const DISABLED_REASON: &str = "Disabled for this job";
 /// A customer reply is 1–500 characters (`job_gate_question_setting` / `job_gate_question` CHECKs).
@@ -554,20 +548,10 @@ pub fn skip_reason(q: &EffGateQuestion) -> Option<&'static str> {
     (!q.enabled).then_some(DISABLED_REASON)
 }
 
-/// F-16: what the customer reads when `q` decides `decision`: its effective `customer_reply`, else the care-bus
-/// default of a handover / a block; `None` for `allow`.
-pub fn customer_text(q: &EffGateQuestion, decision: GateDecision) -> Option<String> {
-    let default = match decision {
-        GateDecision::Allow => return None,
-        GateDecision::Handover => DEFAULT_HANDOVER_REPLY,
-        GateDecision::Block => DEFAULT_BLOCK_REPLY,
-    };
-    Some(
-        q.customer_reply
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| default.to_owned()),
-    )
+/// F-16: what the customer reads when `q` hands over or blocks: its effective `customer_reply`. `None` when it has
+/// none: the platform's own sentence of a block or a handover stands (crate::conversations::visitor_text).
+pub fn customer_text(q: &EffGateQuestion) -> Option<String> {
+    q.customer_reply.clone().filter(|t| !t.trim().is_empty())
 }
 
 // ---- rule helpers (gateRules.ts) -------------------------------------------------------------------------------------

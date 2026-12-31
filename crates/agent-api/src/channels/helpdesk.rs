@@ -1017,6 +1017,8 @@ mod tests {
             }],
             customer_email: email.map(str::to_string),
             visitor: None,
+            started: String::new(),
+            staff_test: false,
         }
     }
 

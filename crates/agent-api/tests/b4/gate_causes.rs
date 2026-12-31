@@ -390,6 +390,36 @@ async fn gate_unavailable_follows_one_item_per_conversation() {
     assert_eq!(count(&fx, CASES, &a).await, 1);
 }
 
+/// CHAT-HIDE-2: only a message the request gate let through is marked as one a later prompt may show again; one it
+/// blocked or handed over is not, whether or not a handover came of it.
+#[tokio::test]
+async fn only_what_the_gate_let_through_is_admitted() {
+    let fx = setup("t9b-admit").await;
+    let block = GateVerdict {
+        decision: Decision::Block,
+        ..handover_verdict(VerdictCause::Fired)
+    };
+    for (verdict, admitted) in [
+        (GateVerdict::allow(), Some(true)),
+        (block, None),
+        (handover_verdict(VerdictCause::Fired), None),
+        (handover_verdict(VerdictCause::Unavailable), None),
+    ] {
+        let conv = start(&fx).await;
+        let (gates, calls) = stub_gates(verdict.clone());
+        drive(&fx, &conv, "I want to return ORD-10001", gates).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let got: Vec<Option<bool>> = sqlx::query_scalar(
+            "SELECT admitted FROM conversation_message WHERE conversation_id = $1 AND role = 'customer'",
+        )
+        .bind(&conv)
+        .fetch_all(&fx.e.owner)
+        .await
+        .unwrap();
+        assert_eq!(got, [admitted], "{verdict:?}");
+    }
+}
+
 #[tokio::test]
 async fn no_hint_before_b5_serialises_null() {
     let fx = setup("t9b-hint").await;

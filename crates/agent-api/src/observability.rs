@@ -125,6 +125,8 @@ pub const ZERO_COUNTERS: &[(&str, &[(&str, &str)])] = &[
         &[("status", "invalid_target")],
     ),
     ("agent_license_orphan_unrevoked_total", &[]),
+    // one alert per newly overdue handover: increase(agent_handover_overdue_total[5m]) > 0
+    (crate::conversations::overdue::OVERDUE_METRIC, &[]),
     ("agent_licence_parked_held_total", &[]),
     ("agent_licence_revoke_timeouts_total", &[]),
     ("agent_licence_region_unmapped_total", &[]),

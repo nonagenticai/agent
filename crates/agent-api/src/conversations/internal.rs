@@ -550,17 +550,15 @@ async fn inbound_message(
                 && let Some(item) = open_item.as_ref()
                 && handover::queued_by(&mut tx, item, &b.message_id).await?
             {
-                let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item.id)
-                    .await
-                    .ok()
-                    .flatten();
+                let notice = handover::notice_of_item(&mut tx, &item.id).await?;
                 tx.commit().await?;
                 return Ok(Json(InboundResp::Queued {
                     conversation_id: conv.id.clone(),
                     case_id: item.case_id.clone(),
                     item_id: item.id.clone(),
                     notice: true,
-                    eta_minutes,
+                    eta_minutes: notice.eta_minutes,
+                    text: notice.text,
                 }));
             }
             tx.commit().await?;
@@ -923,6 +921,7 @@ async fn inbound_message(
             item_id: item.id,
             notice: false,
             eta_minutes: None,
+            text: String::new(),
         }));
     }
     if silenced {
@@ -934,11 +933,22 @@ async fn inbound_message(
             item_id: String::new(),
             notice: false,
             eta_minutes: None,
+            text: String::new(),
         }));
     }
     // the customer asks for a person (every other message the agent would answer took the runtime branch above)
     let subject: String = text.chars().take(120).collect();
-    let item_id = handover::create(
+    // closed now: the item's clocks start at the next opening and the customer hears when (B4 T16a)
+    let closed = crate::runtime::runner::agent_cases::closed_at_now(
+        &mut tx,
+        &crate::design::JobRef {
+            id: b.job_id,
+            key: scope.job_key.clone(),
+        },
+        &design,
+    )
+    .await?;
+    let item_id = handover::create_with(
         &mut tx,
         handover::NewItem {
             job_id: b.job_id,
@@ -950,6 +960,7 @@ async fn inbound_message(
             actor: "agent",
             design: &design,
         },
+        closed.as_ref().map(|(_, o)| o),
     )
     .await?;
     audit::record(
@@ -962,13 +973,9 @@ async fn inbound_message(
             .detail("channel", kind),
     )
     .await?;
-    // the notice the edge sends for `notice: true`, in the transcript too (B13); the ETA comes from the job's
-    // policy/business hours when configured (None stays honest)
-    let eta_minutes = handover::eta_minutes_for_item(&mut tx, &item_id)
-        .await
-        .ok()
-        .flatten();
-    handover::store_notice(&mut tx, b.job_id, &conv.id, &case_id, eta_minutes).await?;
+    // the notice the edge sends for `notice: true`, in the transcript too (B13)
+    let notice = handover::notice_of_item(&mut tx, &item_id).await?;
+    handover::store_notice(&mut tx, b.job_id, &conv.id, &case_id, &notice).await?;
     let item = handover::view(&mut tx, &item_id).await?;
     tx.commit().await?;
     staff::publish(&st, &scope, &conv.id, "message", frame).await;
@@ -986,7 +993,8 @@ async fn inbound_message(
         case_id,
         item_id,
         notice: true,
-        eta_minutes,
+        eta_minutes: notice.eta_minutes,
+        text: notice.text,
     }))
 }
 
@@ -1133,13 +1141,14 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
         Outcome::Queued {
             case_id,
             item_id,
-            eta_minutes,
+            notice,
         } => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),
             case_id,
             item_id,
             notice: true,
-            eta_minutes,
+            eta_minutes: notice.eta_minutes,
+            text: notice.text,
         },
         Outcome::StaffControl => InboundResp::Queued {
             conversation_id: conversation_id.to_string(),
@@ -1147,6 +1156,7 @@ fn runtime_resp(conversation_id: &str, o: Outcome) -> InboundResp {
             item_id: String::new(),
             notice: false,
             eta_minutes: None,
+            text: String::new(),
         },
     }
 }

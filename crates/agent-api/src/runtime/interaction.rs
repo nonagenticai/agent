@@ -305,7 +305,8 @@ impl Interaction {
         let text = match text_override {
             Some(t) => reply::with_floor(t),
             None => {
-                composed = reply::compose(r);
+                let locale = crate::conversations::state::locale(&mut *tx, conv).await?;
+                composed = reply::compose_in(r, locale.as_deref());
                 reply::with_floor(&composed)
             }
         };
@@ -342,6 +343,7 @@ impl Interaction {
         // or customer-asked handover suppresses it, ARMS the conversation's one request. Nothing is sent now (no
         // prompt line, no `csat` frame): the prompt goes out when the customer's next message acknowledges.
         if case.status == "resolved"
+            && reply::settles(r)
             && csat::askable(&text)
             && store::conversation(tx, conv)
                 .await?

@@ -21,6 +21,9 @@
 //! - [`note_mirror`]: a staff note's private comment on the helpdesk ticket, as a durable outbox (SW-11).
 //! - [`worker_mirror`]: after a handover opened a Telegram topic, the visitor's and the assistant's lines are
 //!   mirrored into it, as a durable outbox (issue #275 follow-up).
+//! - [`overdue`]: reminds staff in the handover's Telegram topic when nobody answered in time (#314).
+//! - [`recent`]: the earlier lines of a conversation the models read with a follow-up message (#314).
+//! - [`visitor_text`]: the fixed block and handover sentences, in every web chat language (#314).
 //!
 //! Customer and staff text is data: never in a log line, an audit detail or a metric label.
 pub mod answer_sweeper;
@@ -34,13 +37,16 @@ pub mod hub;
 pub mod human;
 pub mod internal;
 pub mod note_mirror;
+pub mod overdue;
 pub mod ownership;
+pub mod recent;
 pub mod routes;
 pub mod staff;
 pub mod state;
 pub mod store;
 pub mod surface;
 pub mod visitor_card;
+pub mod visitor_text;
 pub mod webchat_attachments;
 pub mod webchat_identity;
 pub mod webchat_sessions;

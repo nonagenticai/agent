@@ -698,6 +698,53 @@ async fn a_complaint_conversation_is_not_armed() {
     assert_eq!(csat_rows(&fx).await, 0);
 }
 
+/// CHAT-RATE-1: a dispute, a reported problem and a case that found nothing are not rated, though their replies name
+/// no colleague any more; the same conversation is, once a request is settled.
+#[tokio::test]
+async fn a_reply_that_settles_nothing_is_not_armed() {
+    let fx = setup("t8-csat-unsettled", Env::Prod, "resolved").await;
+    on_channel(&fx, "web_chat").await;
+    for (i, (kind, wrote, facts)) in [
+        ("payment_errors", true, json!({})),
+        ("pending_charge", true, json!({})),
+        (
+            "delivery_problem",
+            true,
+            json!({
+                "order": {"status": "shipped", "lines": []},
+                "delivery": {
+                    "status": "in_transit",
+                    "carrier": "PostNL",
+                    "tracking_ref": "3S-1",
+                    "expected_window": {"from": "2026-10-21", "until": "2026-10-23"},
+                },
+                "report": {"case_id": "DP-1", "status": "open"},
+            }),
+        ),
+        ("change_plan", false, json!({})),
+        ("refunds", false, json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("CS-{}", 10 + i);
+        add_case(&fx, &case).await;
+        let env = resolved_case(
+            &fx,
+            &case,
+            json!({"request_type": kind, "wrote": wrote, "facts": facts}),
+        );
+        let d = deliver(&fx, &env).await.unwrap();
+        assert!(
+            matches!(d, Delivery::Replied { written: true, .. }),
+            "{d:?}"
+        );
+        assert_eq!(csat_rows(&fx).await, 0, "{kind}");
+    }
+    deliver(&fx, &resolved(&fx, json!({}))).await.unwrap();
+    assert_eq!(csat_rows(&fx).await, 1);
+}
+
 #[tokio::test]
 async fn a_customer_asked_handover_conversation_is_not_armed() {
     let fx = setup("t8-csat-asked", Env::Prod, "resolved").await;

@@ -614,6 +614,78 @@ async fn a_telegram_close_command_resolves_the_item_and_tells_the_customer() {
     );
 }
 
+/// CHAT-HIDE-1: what the customer wrote to staff reaches no later prompt: not after Resolve, not after `/close`, not
+/// after "back to the assistant". Each message is marked as let through by a gate and the case as resolved, so that the
+/// handover alone keeps them out.
+#[tokio::test]
+async fn a_handovers_messages_reach_no_later_prompt() {
+    use agent_api::conversations::{recent, store};
+    for end in ["resolve", "close", "auto"] {
+        let c = conv::setup().await;
+        let w = telegram_worker_thread(&c).await;
+        let conv_id = c.conversation_of("HO-1").await;
+        let (s, b) = c.inbound("wc-1", "m2", "it is about my mortgage").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b) = if end == "resolve" {
+            let (s, b) = c.take(&conv_id, "u-agent", "queue").await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            c.resolve("HO-1", "u-agent", json!({"outcome": "resolved"}))
+                .await
+        } else {
+            let command =
+                telegram_command(&c, w, Some("agent@alpha.example"), "thread-HO-1", end, "s1");
+            c.internal(STAFF_DOOR, command).await
+        };
+        assert_eq!(s, StatusCode::OK, "{end}: {b}");
+        for sql in [
+            "UPDATE conversation_message SET admitted = true WHERE role = 'customer'",
+            "UPDATE agent_case SET status = 'resolved', escalation_reason = NULL",
+        ] {
+            sqlx::query(sql).execute(&c.e.owner).await.unwrap();
+        }
+        let linked = c
+            .texts(
+                "SELECT m.text FROM conversation_message m JOIN agent_handover_items h USING (job_id, case_id) \
+                  WHERE m.role = 'customer' ORDER BY m.at_ms, m.message_id",
+            )
+            .await;
+        assert_eq!(
+            linked,
+            ["I want a real person", "it is about my mortgage"],
+            "{end}: both messages are of the handover's case"
+        );
+        // an exchange with the assistant since then is given; nothing of the handover is
+        c.customer_case("wc-1", "m8", "What does it cost?").await;
+        sqlx::query("UPDATE conversation_message SET admitted = true WHERE external_id = 'm8'")
+            .execute(&c.e.owner)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_case SET status = 'resolved'")
+            .execute(&c.e.owner)
+            .await
+            .unwrap();
+        let (_, case_id) = c.customer_case("wc-1", "m9", "And per year?").await;
+        let id: Uuid = c
+            .texts("SELECT message_id::text FROM conversation_message WHERE external_id = 'm9'")
+            .await[0]
+            .parse()
+            .unwrap();
+        let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+        for case in [None, Some(case_id.as_str())] {
+            let earlier = recent::before(&mut tx, &conv_id, id, case)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{end}: no earlier lines"));
+            assert_eq!(
+                earlier["lines"],
+                json!([{"from": "customer", "text": "What does it cost?"}]),
+                "{end}"
+            );
+        }
+        tx.commit().await.unwrap();
+    }
+}
+
 /// Issue #303: a Telegram `/auto` command in the handover topic hands the conversation back to the agent.
 #[tokio::test]
 async fn a_telegram_auto_command_hands_the_conversation_back() {
@@ -1191,6 +1263,7 @@ async fn a_handover_notice_the_sweeper_delivered_is_not_sent_again() {
     let conv_id = a["conversation_id"].as_str().unwrap().to_string();
     let item_id = a["item_id"].as_str().unwrap().to_string();
     let resp = InboundResp::Queued {
+        text: "A colleague will reply here.".into(),
         conversation_id: conv_id.clone(),
         case_id: a["case_id"].as_str().unwrap().to_string(),
         item_id: item_id.clone(),

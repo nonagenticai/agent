@@ -1616,6 +1616,7 @@ fn no_prompt_asks_for_a_lookup_key() {
         &cat,
         &BTreeMap::new(),
         &SystemMessage::default(),
+        None,
     );
     let system = body["messages"][0]["content"]
         .as_str()

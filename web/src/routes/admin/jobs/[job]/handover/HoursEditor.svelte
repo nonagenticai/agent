@@ -55,7 +55,7 @@
 			onchange={(e) => setStaffed(e.currentTarget.checked)}
 			{...attrs}
 		/>
-		Always staffed (no business hours)
+		No business hours (staff clocks always run; visitors are told no reply time)
 	</label>
 	{#if value}
 		<label class="field j21-tz">

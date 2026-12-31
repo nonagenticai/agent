@@ -18,20 +18,22 @@ use serde_json::{Map, Value};
 use super::domain::{CaseOutcome, OutOfHoursNote, Resolution};
 use super::orchestrator::DELIVERY_ON_TRACK;
 use super::trace::TraceInput;
+use crate::conversations::visitor_text::{self, Lang};
 use crate::handover::hours::{OutOfHours, out_of_hours_text};
 use crate::knowledge::analytics::ReplyGrounding;
 
 /// What the customer reads for a resolved case of no known type when no write step ran (live CS-53: never a
 /// "done" or an email it did not do).
-pub const CHECKED: &str =
-    "I've checked this for you. If anything else is needed, a colleague will follow up.";
+pub const CHECKED: &str = "I've checked this for you. If you need anything else, let me know here.";
 
 /// What the customer reads for a refund-status case whose payment read found no payment.
-pub const NO_PAYMENT: &str = "I couldn't find a payment for this order. If anything else is needed, a colleague will follow up.";
+pub const NO_PAYMENT: &str =
+    "I couldn't find a payment for this order. If you need anything else, let me know here.";
 
 /// What the customer reads when the knowledge answer cites no source (an ungrounded answer escalates before a
 /// reply in the runtime, spec 12 A9; this covers a resolution that still carries one).
-pub const FAQ_FALLBACK: &str = "I couldn't find an answer. A colleague will follow up here.";
+pub const FAQ_FALLBACK: &str =
+    "I couldn't find an answer. You can rephrase your question or ask for a colleague.";
 
 /// The floor of every customer-visible answer: an empty turn is the can't-help message, never `""`. A published
 /// binding whose release carries no knowledge must still say something (PUB-2, 2026-12-01).
@@ -239,14 +241,14 @@ fn assistant_answer(f: &Map<String, Value>) -> Option<String> {
 /// The out-of-hours reply of a case whose handover was queued while the scope was closed (B4 T16a): the
 /// `case.create` step output of `agent_cases` (`handover_id`, `outside_hours: true`, `next_open_local`,
 /// `out_of_hours`).
-fn out_of_hours(f: &Map<String, Value>) -> Option<String> {
+fn out_of_hours(f: &Map<String, Value>) -> Option<(OutOfHours, String)> {
     let step = f.values().find(|v| {
         v.get("outside_hours") == Some(&Value::Bool(true))
             && v.get("handover_id").is_some_and(Value::is_string)
     })?;
     let when = step.get("next_open_local").and_then(Value::as_str)?;
     let mode = mode_of(step.get("out_of_hours").and_then(Value::as_str));
-    Some(out_of_hours_text(mode, when))
+    Some((mode, when.to_owned()))
 }
 
 /// The out-of-hours mode named `m` (`callback`, else `queue`).
@@ -258,7 +260,7 @@ fn mode_of(m: Option<&str>) -> OutOfHours {
 }
 
 /// What a failed case's reply says after its cause when its J21 item was queued out of hours (B4 T16a): when a
-/// colleague follows up, not "by email today" (no channel is named: email is deferred).
+/// colleague follows up, not "today" (no channel is named: email is deferred).
 fn closed_follow_up(n: &OutOfHoursNote) -> String {
     let when = &n.next_open_local;
     match mode_of(Some(n.out_of_hours.as_str())) {
@@ -748,9 +750,7 @@ pub fn not_eligible_by_code(code: Option<&str>) -> Option<&'static str> {
         "ineligible:PAY-04" => {
             "This charge is still pending, not settled yet. It usually drops off by itself."
         }
-        "ineligible:DIS-02" => {
-            "I can't do that automatically; a colleague will take care of it personally."
-        }
+        "ineligible:DIS-02" => "I can't do that automatically. You can ask for a colleague here.",
         "ineligible:ARR-01" => {
             "Your payment arrangement doesn't allow this change. A colleague can explain the options."
         }
@@ -847,7 +847,7 @@ fn redirected(f: &Map<String, Value>) -> String {
 /// [`FAQ_FALLBACK`] when the knowledge step cited no grounded answer. A `resolved` case with a grounded `facts.faq`
 /// answer (`faq_answer`) or a final `facts.assistant` answer (`assistant_answer`) is a model answer and IS
 /// gated. Live 2026-12-29 (merqi CS-71): R1's F3 fired on the platform's own failed-case notice ("A colleague will
-/// follow up here today.") and the regeneration echoed the failed check to the visitor; the same notice passed on
+/// follow up here.") and the regeneration echoed the failed check to the visitor; the same notice passed on
 /// another site 15 minutes earlier — the judge is flaky on the platform's own template, so it must never see one.
 pub fn is_platform_template(r: &Resolution) -> bool {
     let f = &r.facts;
@@ -860,14 +860,78 @@ pub fn is_platform_template(r: &Resolution) -> bool {
     }
 }
 
+/// Whether the reply [`compose`] gives `r` settles what the customer asked, so a rating may be asked after it
+/// (`crate::conversations::csat`): a grounded or assistant answer, a status that was read, a request that was done.
+/// Not when nothing was found, when the case only looked, and not after a complaint, a dispute or a delivery problem,
+/// which someone still has to act on. Decided by the case's outcome, never by the words of the reply.
+pub fn settles(r: &Resolution) -> bool {
+    let f = &r.facts;
+    if r.outcome != CaseOutcome::Resolved {
+        return false;
+    }
+    if f.contains_key("faq") {
+        return faq_answer(f).is_some();
+    }
+    if assistant_answer(f).is_some() {
+        return true;
+    }
+    match r.request_type.as_str() {
+        "order_status" if !fact(f, "order", "status").is_empty() => true,
+        "delivery_status" | "return" | "warranty_claim" | "payment_error" => true,
+        "track_parcel" => track_parcel(f) != NO_TRACKING,
+        "refunds" | "refund_status" => {
+            !matches!(refund_status(f).as_str(), NO_PAYMENT | RETURN_REJECTED)
+        }
+        "faq" | "delivery_problem" | "payment_errors" | "pending_charge" | "complaint_intake" => {
+            false
+        }
+        s if !r.wrote && names_a_status(s) => read_status(f).is_some(),
+        _ => r.wrote,
+    }
+}
+
+/// [`compose`] in the customer's language (`locale`) for the replies that hand the customer to a colleague; every
+/// other template is English in every language. Outside English a failed case's cause is left out.
+pub fn compose_in(r: &Resolution, locale: Option<&str>) -> String {
+    let lang = Lang::of(locale);
+    let hands_over = matches!(
+        r.outcome,
+        CaseOutcome::Handover | CaseOutcome::IdentityRequired | CaseOutcome::Failed
+    );
+    if lang == Lang::En || !hands_over {
+        return compose(r);
+    }
+    let text = match closed_note(r) {
+        Some((mode, when)) => visitor_text::closed(lang, mode, &when),
+        None => visitor_text::handed_over(lang).to_owned(),
+    };
+    match r.outcome {
+        CaseOutcome::Failed => visitor_text::unfinished(lang, &text),
+        _ => text,
+    }
+}
+
+/// When the case's handover was queued while closed: the mode and the next opening.
+fn closed_note(r: &Resolution) -> Option<(OutOfHours, String)> {
+    r.out_of_hours
+        .as_ref()
+        .map(|n| {
+            (
+                mode_of(Some(n.out_of_hours.as_str())),
+                n.next_open_local.clone(),
+            )
+        })
+        .or_else(|| out_of_hours(&r.facts))
+}
+
 /// The template reply of `r`.
 ///
 /// Customer-safety rule: a `failed` reply never prints `r.reason` or `r.code`. The orchestrator's failure reasons
 /// (`failure_reason`, the case deadline) name the operation ("order.read is unavailable") — safe for staff (the J21
 /// trigger, K50) but internal to the customer — so the reply shows only [`failure_cause`] of the code. A
 /// `not_eligible` reply passes the resolution's `reason` through: the orchestrator keeps it only for the platform's
-/// `rule.evaluate` (the rule's authored, customer-facing text), else [`NOT_ELIGIBLE`]. The templates are English only
-/// (no per-language mechanism exists yet).
+/// `rule.evaluate` (the rule's authored, customer-facing text), else [`NOT_ELIGIBLE`]. English; [`compose_in`] is
+/// what a customer is sent.
 pub fn compose(r: &Resolution) -> String {
     let f = &r.facts;
     let s = |obj: &str, k: &str| fact(f, obj, k);
@@ -880,7 +944,7 @@ pub fn compose(r: &Resolution) -> String {
                     closed_follow_up(n)
                 ),
                 None => format!(
-                    "I couldn't finish this automatically: {cause}. A colleague will follow up here today."
+                    "I couldn't finish this automatically: {cause}. A colleague will follow up here."
                 ),
             }
         }
@@ -892,11 +956,8 @@ pub fn compose(r: &Resolution) -> String {
         }
         CaseOutcome::NotEligible => not_eligible(r),
         // the orchestrator's note of the case's item (any agent path), else a `case.create` step output (a probe)
-        CaseOutcome::Handover => r
-            .out_of_hours
-            .as_ref()
-            .map(|n| out_of_hours_text(mode_of(Some(n.out_of_hours.as_str())), &n.next_open_local))
-            .or_else(|| out_of_hours(f))
+        CaseOutcome::Handover => closed_note(r)
+            .map(|(mode, when)| out_of_hours_text(mode, &when))
             .unwrap_or_else(|| {
                 if r.code.as_deref() == Some("step_up_required") {
                     "A colleague needs to confirm one more thing with you, so I've passed this on."
@@ -976,18 +1037,13 @@ pub fn compose(r: &Resolution) -> String {
             "cancel_order" if r.wrote => cancelled(f),
             "refund_request" if r.wrote => refund_issued(f),
             "redirect" if r.wrote => redirected(f),
-            "delivery_problem" if r.wrote => {
-                "I've reported the problem with your delivery and passed it to a colleague.".into()
-            }
+            "delivery_problem" if r.wrote => "I've reported the problem with your delivery.".into(),
             "payment_errors" | "pending_charge" if r.wrote => {
-                "I've opened a dispute for this charge. A colleague will follow up.".into()
+                "I've opened a dispute for this charge.".into()
             }
-            "complaint_intake" if r.wrote => {
-                "Your complaint is registered. A colleague will contact you.".into()
-            }
-            "data_rights" if r.wrote => {
-                "I've passed your request to our privacy team. They will contact you.".into()
-            }
+            // no colleague is promised here: a case that queued a handover item ends `handover`, never `resolved`
+            "complaint_intake" if r.wrote => "Your complaint is registered.".into(),
+            "data_rights" if r.wrote => "Your request is registered.".into(),
             // A status procedure (`ticket_status`, `order_status`, …) resolved by READING the customer's own
             // record: say what that record says. No id is printed (owner ruling 2026-10-26), and with no status
             // read the generic CHECKED line stays the honest answer.
@@ -1450,28 +1506,24 @@ mod tests {
             (
                 "delivery_problem",
                 json!({}),
-                "I've reported the problem with your delivery and passed it to a colleague.",
+                "I've reported the problem with your delivery.",
             ),
             (
                 "payment_errors",
                 json!({}),
-                "I've opened a dispute for this charge. A colleague will follow up.",
+                "I've opened a dispute for this charge.",
             ),
             (
                 "pending_charge",
                 json!({}),
-                "I've opened a dispute for this charge. A colleague will follow up.",
+                "I've opened a dispute for this charge.",
             ),
             (
                 "complaint_intake",
                 json!({}),
-                "Your complaint is registered. A colleague will contact you.",
+                "Your complaint is registered.",
             ),
-            (
-                "data_rights",
-                json!({}),
-                "I've passed your request to our privacy team. They will contact you.",
-            ),
+            ("data_rights", json!({}), "Your request is registered."),
         ];
         for (t, facts, want) in cases {
             let r = res(
@@ -1770,7 +1822,7 @@ mod tests {
                 let text = compose(&r);
                 assert!(
                     text.starts_with("I couldn't finish this automatically: ")
-                        && text.ends_with(" A colleague will follow up here today."),
+                        && text.ends_with(" A colleague will follow up here."),
                     "{code}: {text}"
                 );
                 assert!(!text.contains('_'), "{code}: {text}");
@@ -1791,13 +1843,13 @@ mod tests {
         assert_eq!(
             compose(&r),
             "I couldn't finish this automatically: a system we need isn't available right now. \
-             A colleague will follow up here today."
+             A colleague will follow up here."
         );
         let none = res(json!({"case_id": "CS-42", "outcome": "failed"}));
         assert_eq!(
             compose(&none),
             "I couldn't finish this automatically: something went wrong on our side. \
-             A colleague will follow up here today."
+             A colleague will follow up here."
         );
         assert_eq!(
             failure_cause(Some("timeout")),
@@ -1810,6 +1862,115 @@ mod tests {
         assert_ne!(
             failure_cause(Some("tool_failed")),
             failure_cause(Some("not_offered"))
+        );
+    }
+
+    /// CHAT-RATE-1: a rating follows the outcome, not the words. The replies that no longer say "colleague" (nothing
+    /// found, only looked, a dispute, a reported problem, a complaint) are still not rated.
+    #[test]
+    fn only_a_settled_request_may_be_rated() {
+        let settled = |t: &str, wrote: bool, facts: Value| {
+            let r = res(
+                json!({"case_id": "CS-1", "request_type": t, "outcome": "resolved",
+                               "wrote": wrote, "facts": facts}),
+            );
+            (settles(&r), compose(&r))
+        };
+        let cited = json!({"faq": {"answer": "Yes.", "citations": ["c-1"], "grounded": true}});
+        for (t, wrote, facts) in [
+            ("faq", false, cited),
+            ("anything", false, json!({"assistant": {"answer": "Sent."}})),
+            (
+                "order_status",
+                false,
+                json!({"order": {"status": "shipped"}}),
+            ),
+            (
+                "ticket_status",
+                false,
+                json!({"ticket": {"status": "open"}}),
+            ),
+            ("refunds", false, json!({"payments": {"status": "paid"}})),
+            ("cancel_order", true, json!({})),
+            ("data_rights", true, json!({})),
+            ("change_plan", true, json!({})),
+        ] {
+            let (ok, text) = settled(t, wrote, facts);
+            assert!(ok, "{t}: {text}");
+        }
+        for (t, wrote, facts, text) in [
+            ("faq", false, json!({"faq": {}}), FAQ_FALLBACK),
+            ("change_plan", false, json!({}), CHECKED),
+            ("ticket_status", false, json!({}), CHECKED),
+            ("refunds", false, json!({}), NO_PAYMENT),
+            ("track_parcel", false, json!({}), NO_TRACKING),
+            (
+                "payment_errors",
+                true,
+                json!({}),
+                "I've opened a dispute for this charge.",
+            ),
+            (
+                "pending_charge",
+                true,
+                json!({}),
+                "I've opened a dispute for this charge.",
+            ),
+            (
+                "delivery_problem",
+                true,
+                json!({
+                    "order": {"status": "shipped", "lines": []},
+                    "delivery": {
+                        "status": "in_transit",
+                        "carrier": "PostNL",
+                        "tracking_ref": "3S-1",
+                        "expected_window": {"from": "2026-10-21", "until": "2026-10-23"},
+                    },
+                    "report": {"case_id": "DP-1", "status": "open"},
+                }),
+                "Your parcel is in transit, expected by 23 October. I've logged your report.",
+            ),
+            (
+                "complaint_intake",
+                true,
+                json!({}),
+                "Your complaint is registered.",
+            ),
+        ] {
+            assert_eq!(settled(t, wrote, facts), (false, text.to_owned()), "{t}");
+        }
+        for outcome in [
+            "not_eligible",
+            "failed",
+            "handover",
+            "confirmation_required",
+        ] {
+            assert!(!settles(&res(
+                json!({"case_id": "CS-1", "outcome": outcome})
+            )));
+        }
+    }
+
+    /// CHAT-ETA-2: the replies that hand over are in the customer's language and promise no time of their own.
+    #[test]
+    fn a_handover_reply_is_in_the_customers_language() {
+        let failed = res(json!({"case_id": "CS-1", "outcome": "failed", "code": "timeout"}));
+        assert_eq!(compose_in(&failed, Some("en")), compose(&failed));
+        assert_eq!(compose_in(&failed, None), compose(&failed));
+        assert!(!compose(&failed).contains("today"));
+        assert_eq!(
+            compose_in(&failed, Some("nl-NL")),
+            "Ik kon dit niet automatisch afronden. Ik heb dit gesprek doorgegeven aan een collega, die hier antwoordt."
+        );
+        let closed = res(
+            json!({"case_id": "CS-1", "outcome": "handover", "out_of_hours":
+            {"handover_id": "HO-1", "next_open": "2026-10-26T08:00:00Z", "out_of_hours": "queue",
+             "next_open_local": "Mon 26 Oct 09:00 (Europe/Amsterdam)"}}),
+        );
+        assert_eq!(
+            compose_in(&closed, Some("nl")),
+            "We zijn nu gesloten; een collega antwoordt na 26/10 09:00 (Europe/Amsterdam)."
         );
     }
 

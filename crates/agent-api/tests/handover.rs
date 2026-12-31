@@ -1067,73 +1067,94 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     assert_eq!(state2, None);
 }
 
-/// The handover ETA comes from the job's handover policy targets and business hours: `None` without a policy, the
-/// first-response target when open, and the wait until the next open window plus the target when closed.
+/// CHAT-ETA-1 / CHAT-ETA-2: a handover notice names a reply time only when the job has opening hours, is open now and
+/// stays open that long; with no hours set, or closed, it names none.
 #[tokio::test]
-async fn handover_eta_follows_policy_and_business_hours() {
+async fn a_reply_time_is_promised_only_within_opening_hours() {
     let c = conv::setup().await;
-    let job = agent_api::design::JobRef {
-        id: c.job,
-        key: "j1".into(),
-    };
-    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
-    assert_eq!(
-        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
-            .await
-            .unwrap(),
-        None,
-        "no policy: no ETA"
-    );
-    tx.commit().await.unwrap();
-    let targets = json!({
-        "high": {"first_response_min": 10, "resolve_min": 60},
-        "normal": {"first_response_min": 30, "resolve_min": 120},
-        "low": {"first_response_min": 60, "resolve_min": 240}
-    });
+    assert_eq!(eta(&c).await, None, "no policy");
     sqlx::query(
         "INSERT INTO handover_policy (tenant_id, job_id, targets, hours, updated_by) \
          VALUES ($1, $2, $3, NULL, 'test')",
     )
     .bind(c.t)
     .bind(c.job)
-    .bind(&targets)
+    .bind(json!({
+        "high": {"first_response_min": 10, "resolve_min": 60},
+        "normal": {"first_response_min": 30, "resolve_min": 120},
+        "low": {"first_response_min": 60, "resolve_min": 240}
+    }))
     .execute(&c.e.owner)
     .await
     .unwrap();
-    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
     assert_eq!(
-        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
-            .await
-            .unwrap(),
-        Some(30),
-        "always staffed: the policy's first-response target"
+        eta(&c).await,
+        None,
+        "a target, but nobody said when people are there"
     );
-    tx.commit().await.unwrap();
-    // business hours open only on TOMORROW's weekday: today has no window, so the scope is closed now and the
-    // ETA includes the wait until the next open window
-    let today = chrono::Datelike::weekday(&chrono::Utc::now()).num_days_from_monday() as usize;
-    let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(today + 1) % 7];
+    let all = json!([{"from": "00:00", "to": "24:00"}]);
+    set_hours(
+        &c,
+        json!({"mon": all, "tue": all, "wed": all, "thu": all, "fri": all, "sat": all, "sun": all}),
+    )
+    .await;
+    assert_eq!(eta(&c).await, Some(30), "open, and still open then");
+    // open only the day after tomorrow: closed now, also when the day turns during the test
+    let day = chrono::Datelike::weekday(&chrono::Utc::now()).num_days_from_monday() as usize;
+    let open = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(day + 2) % 7];
     let mut weekly = serde_json::Map::new();
-    weekly.insert(day.to_string(), json!([{"from": "00:00", "to": "01:00"}]));
-    let hours = json!({
-        "timezone": "UTC",
-        "weekly": weekly,
-        "use_tenant_calendar": false,
-        "out_of_hours": "queue"
-    });
+    weekly.insert(open.to_string(), json!([{"from": "09:00", "to": "17:00"}]));
+    set_hours(&c, weekly.into()).await;
+    assert_eq!(eta(&c).await, None, "closed");
+    // a person is asked for while closed: the visitor reads when a colleague answers, the transcript says the same
+    let (s, b) = c
+        .inbound("wc-closed", "wc-closed-1", "Can I speak to a real person?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued", "{b}");
+    assert_eq!(b.get("eta_minutes"), None, "{b}");
+    let text = b["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("We're closed right now; a colleague will reply after ")
+            && text.contains("09:00 (UTC)"),
+        "{text}"
+    );
+    let stored: String = sqlx::query_scalar(
+        "SELECT text FROM conversation_message WHERE tenant_id = $1 AND author = $2",
+    )
+    .bind(c.t)
+    .bind(handover::NOTICE_AUTHOR)
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(stored, text);
+}
+
+/// The draft reply time of a normal item of j1.
+async fn eta(c: &conv::Ctx) -> Option<u32> {
+    let job = agent_api::design::JobRef {
+        id: c.job,
+        key: "j1".into(),
+    };
+    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
+    let of = agent_api::design::DesignOf::Draft;
+    let m = handover::eta_minutes_for(&mut tx, &job, &of, "normal")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    m
+}
+
+/// Set j1's opening hours (UTC).
+async fn set_hours(c: &conv::Ctx, weekly: serde_json::Value) {
     sqlx::query("UPDATE handover_policy SET hours = $3 WHERE tenant_id = $1 AND job_id = $2")
         .bind(c.t)
         .bind(c.job)
-        .bind(&hours)
+        .bind(
+            json!({"timezone": "UTC", "weekly": weekly, "use_tenant_calendar": false,
+                     "out_of_hours": "queue"}),
+        )
         .execute(&c.e.owner)
         .await
         .unwrap();
-    let mut tx = store::begin_job(&c.e.state.db, c.t, c.job).await.unwrap();
-    let eta =
-        handover::eta_minutes_for(&mut tx, &job, &agent_api::design::DesignOf::Draft, "normal")
-            .await
-            .unwrap()
-            .expect("policy with business hours");
-    tx.commit().await.unwrap();
-    assert!(eta > 30, "closed now: the wait until open is added: {eta}");
 }

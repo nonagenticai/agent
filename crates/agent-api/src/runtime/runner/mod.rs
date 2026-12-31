@@ -1086,9 +1086,9 @@ impl Runner {
     }
 
     /// `knowledge.*` (KH T7): the conversation's channel and, when the step names no question, the customer's words
-    /// (the inbound message the request was qualified from, the step's `message_id`), read in one short
-    /// transaction; then [`builtin::knowledge`]. Every synthesis call is metered (`usage_event`, label
-    /// [`builtin::USAGE_LABEL`], one row per call including an uncited answer's cited-one retry) in its own
+    /// (the message the request was qualified from, the step's `message_id`, and those answered together with it),
+    /// read in one short transaction; then [`builtin::knowledge`]. Every synthesis call is metered (`usage_event`,
+    /// label [`builtin::USAGE_LABEL`], one row per call including an uncited answer's cited-one retry) in its own
     /// transaction.
     async fn knowledge(
         &self,
@@ -1108,19 +1108,19 @@ impl Runner {
                 crate::conversations::store::conversation(&mut tx, &call.conversation_id).await?;
             let text: Option<String> = match message {
                 Some(id) => {
-                    sqlx::query_scalar(
-                        "SELECT text FROM conversation_message \
-                          WHERE message_id = $1 AND conversation_id = $2 AND role IN ('customer', 'caller')",
+                    crate::conversations::recent::asked(
+                        &mut tx,
+                        &call.conversation_id,
+                        id,
+                        &call.case_id,
                     )
-                    .bind(id)
-                    .bind(&call.conversation_id)
-                    .fetch_optional(&mut *tx)
                     .await?
                 }
                 None => None,
             };
             // the turn's resolved locale: a web chat session's locale, else the interaction seam's state
-            let locale = crate::conversations::state::locale(&mut tx, &call.conversation_id).await?;
+            let locale =
+                crate::conversations::state::locale(&mut tx, &call.conversation_id).await?;
             tx.commit().await?;
             anyhow::Ok((conv, text, locale))
         }

@@ -389,15 +389,16 @@ async fn turn(
         }
         .await;
         let notice = gate_handover_notice(&design, &verdict).unwrap_or_else(|| {
-            crate::channels::connector::outbound_text(
-                &crate::channels::connector::Outbound::HandoverNotice { eta_minutes },
-            )
-            .unwrap_or_default()
+            use crate::conversations::visitor_text::{Lang, handed_over, handed_over_within};
+            match eta_minutes {
+                Some(m) => handed_over_within(Lang::En, m),
+                None => handed_over(Lang::En).to_owned(),
+            }
         });
         return Ok(answered(notice, true));
     }
     if verdict.decision == Decision::Block {
-        return Ok(answered(gate_block_text(&design, &verdict), false));
+        return Ok(answered(gate_block_text(&design, &verdict, None), false));
     }
     let hint = opts.gates.hinter.hint(&verdict, &design);
     let assistant_resolved = resolved.clone();
@@ -420,6 +421,7 @@ async fn turn(
         &design.spaces,
         &design.settings,
         &prompt,
+        None,
     )
     .await;
     calls.push(("qualify", usage));
@@ -520,7 +522,7 @@ async fn turn(
             };
             let task = design.job_design.roles.system_prompt(&audience);
             let prompt = assistant_probe_prompt(&design);
-            let user = assistant::turn::user_message(&req, Some(text));
+            let user = assistant::turn::user_message(&req, Some(text), None);
             let body = assistant::turn::body_with_settings(
                 &am.model,
                 &prompt,

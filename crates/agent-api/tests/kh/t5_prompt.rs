@@ -242,6 +242,7 @@ fn demo_retail_customer_care_golden() {
         &SpaceCatalog::default(),
         &BTreeMap::new(),
         &m,
+        None,
     );
     assert_eq!(systems(&q).len(), 1, "{q}");
     assert_eq!(q["messages"][0]["role"], "system");
@@ -516,7 +517,7 @@ async fn the_release_prompt_applies_tenant_refinements_and_never_a_draft_row() {
         layers.contains(&"[layer base@v1]".to_string()),
         "the job's identity section (the offering's job row lives in base): {layers:?}"
     );
-    let body = qualify::body("m", "hi", None, &live.spaces, &live.settings, &m);
+    let body = qualify::body("m", "hi", None, &live.spaces, &live.settings, &m, None);
     assert_eq!(systems(&body).len(), 1, "{body}");
 
     // the test env runs the draft: the draft's tone, never the released one

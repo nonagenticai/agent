@@ -4,8 +4,9 @@
 //! - the agent resolved the case ([`arm`]): nothing is sent; the row waits (`awaiting_confirmation`) for the
 //!   customer's next message. An acknowledgement ([`acknowledges`]: thanks, bedankt, top, 👍, …) is answered with the
 //!   prompt ([`confirm`]); anything else dismisses the request and runs as a normal turn; silence never asks. No
-//!   request is armed after a complaint or a customer-asked handover ([`suppressed`]), nor on a reply that offers a
-//!   colleague or asks a question ([`askable`]);
+//!   request is armed after a complaint or a customer-asked handover ([`suppressed`]), nor after a reply that did
+//!   not settle the request (`crate::runtime::reply::settles`), nor when the answer itself offers a colleague or asks
+//!   a question ([`askable`]);
 //! - staff resolved it ([`ask_staff`]): the prompt is sent with the Resolve, when the Resolve asks for it (its default
 //!   is [`staff_default`]: on, except after a complaint).
 //!
@@ -296,8 +297,9 @@ pub async fn enabled(conn: &mut PgConnection, conversation_id: &str) -> ApiResul
         .unwrap_or(true))
 }
 
-/// Whether a resolved reply may arm a request: not when it offers a colleague (a handover is pending or offered) and
-/// not when it ends with a question (the customer is being asked something else, and "yes" would answer that).
+/// Whether the words of a settled reply allow a request. The outcome decides first (`crate::runtime::reply::settles`);
+/// this reads what a model or a connected system wrote itself: not when it offers a colleague, and not when it ends
+/// with a question (the customer is being asked something else, and "yes" would answer that).
 pub fn askable(reply: &str) -> bool {
     let t = reply.trim_end();
     !t.to_lowercase().contains("colleague") && !t.ends_with('?')
