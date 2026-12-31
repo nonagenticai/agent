@@ -72,7 +72,8 @@ and in `tests/common/classes.rs`.
   the answer key. Strict judge-verdict parser `{score ∈ [0,1], explanation non-empty}` (exactly those two keys); a
   malformed/truncated verdict is a `grader` failure, never a zero. `check_judge_not_subject` (case-insensitive).
 - `judge.rs` — rubric and pairwise prompts (adapted from conveyor `eval_judge_{rubric,pairwise}_v1.md`), pinned
-  hashes folded into the digest, temperature 0 / 1024 tokens, message builders.
+  hashes folded into the digest, temperature 0 / 1024 tokens, message builders, and the live judge call
+  (`invoke`: service resolution, JSON mode, one corrective retry, strict verdict parse, judge≠subject guard).
 - `report.rs` — derived report: per-case mean-of-means (uneven reps never over-weight a case), `truncated` and
   `pending_label` excluded from means and counted apart, 95 % normal CI over case means, noise floor over the
   headline quality metric's test-split cases (fallback: all graded), headroom, per-tag and per-split breakdown,
@@ -84,20 +85,25 @@ and in `tests/common/classes.rs`.
   `comparable` (version/digest/split refusal), `paired_delta_ci`, `exact_mcnemar` / `pair_maps`, `resolved`, the
   cost-walk lever order (`model_choice → prompt_audit → retrieval_effort → instruction_climb → joint_confirm`).
 - `store.rs` — SQL data plane + subject path + inline executor:
-  - `execute_slot` is the one subject entry point; this slice implements the deterministic `scripted` subject
-    (`input.subject_output` / `subject_output_by_round`, `subject_error`, `fail_attempts`, `truncated`). Other
-    subject kinds (`chat_turn`, `gate_point`, `prompt`, `instructions`, `knowledge_retrieval`, `release`) are
-    declared in the model and refused at run start with `422 subject_not_wired`.
+  - `execute_slot` is the one subject entry point: the deterministic `scripted` subject (`input.subject_output` /
+    `subject_output_by_round`, `subject_error`, `fail_attempts`, `truncated`), the isolated test turn `chat_turn`
+    (through B4's probe turn on the job's draft design) and the gate-engine replay `gate_point` (the job's effective
+    questions in its draft design). `prompt`, `instructions`, `knowledge_retrieval` and `release` remain refused at
+    run start with `422 subject_not_wired`.
   - `execute_run` runs every unfilled `(case, rep)` slot inline: skip filled slots (start = resume), failed subject
-    or grader attempts append `eval_attempt_error` (never a slot), success stores the trace and grades every metric.
+    or grader attempts append `eval_attempt_error` (never a slot), success meters the subject (`eval_subject`),
+    stores the trace and grades every metric (judge calls metered as `eval_judge`; perf metrics measured into the
+    grade map).
   - `execute_regrade` re-grades the source run's stored `eval_trace.raw_output` under a new version — no subject
-    call, no new usage.
+    call, no new subject usage (judge calls the new graders need are metered to the new run).
   - `readiness` — recomputed digest + missing list (`version`, `cases`, `metrics`, `split`, `eval_inputs`,
     `eval_grading`); there is no `ready` status.
   - `settle_climb` — recomputes every round's decision/pattern/flat streak/spend from the runs, persisting the
     decision on each run's summary; `best_of` names the winner; `climb_narrative` writes the final report
     (status table + What moved / What did not / Why / What to do next + winner; applying it stays a person's
     draft → cut → apply action).
+- `audit.rs` — the audit controls (`grader_controls`, `judge_guard_control`), the mechanical checklist and one
+  audit's rows (`start`), plus the finding decision (`decide_finding`).
 - `routes.rs` — `/api/jobs/{job}/evals…` (below).
 
 ## Routes
@@ -129,6 +135,11 @@ Reads are `JobMember`; writes are `JobRequires<role::JobDesigner>` unless noted;
 | POST | `/api/jobs/{job}/evals/{id}/climbs/{cid}/round` | job_designer |
 | POST | `/api/jobs/{job}/evals/{id}/climbs/{cid}/compare` | job_designer |
 | POST | `/api/jobs/{job}/evals/{id}/climbs/{cid}/stop` | job_designer |
+| GET | `/api/jobs/{job}/evals/{id}/runs/{run_id}/export` (JSONL; held-out rows hidden from non-approvers; answer key never exported) | member |
+| POST | `/api/jobs/{job}/evals/{id}/runs/{run_id}/results/{case_id}/{rep}/human` `{score, metric?}` (only a `pending_label` slot; 409 `not_pending_label`) | job_designer |
+| GET/POST | `/api/jobs/{job}/evals/{id}/audits` (list / run the checklist and controls; 0316) | member / job_designer |
+| GET | `/api/jobs/{job}/evals/{id}/audits/{aid}` (audit + findings) | member |
+| POST | `/api/jobs/{job}/evals/{id}/audits/{aid}/findings/{fid}/decide` `{decision: accepted\|dismissed, note?}` | job_designer |
 
 Key refusals: `409 eval_not_ready {missing:[…]}` (run and climb start name every missing gate), `409 split_locked`,
 `409 signoff_void` (digest changed at decide), `409 gate_pending`, `409 version_unchanged` /
@@ -171,7 +182,7 @@ intersection and a paired delta 95 % CI. Stop: settles every round, writes the n
 
 ## Subjects and phases
 
-**Implemented in this slice (0315):**
+**Implemented in 0315 (first commit):**
 
 - All ten tables + ledger link + tenant-erasure coverage + class registry.
 - Instrument/case/metric/version CRUD, write-only answer key, split draw/lock, digest freeze, sign-off
@@ -182,21 +193,54 @@ intersection and a paired delta 95 % CI. Stop: settles every round, writes the n
   core (`keep_or_revert`, one-off rule, holds, cost goal, stopping, triage/refusal, delta floor, comparability,
   McNemar, paired delta CI, lever order, narrative, no auto promotion).
 
-**Deferred to the next phases (documented, not stubbed):**
+**Implemented in the follow-up commits (this PR, same branch):**
 
-1. Live subject execution: `chat_turn` through an isolated draft/release test turn (reusing the draft-test turn
-   path), `gate_point` replay over the acceptance-suite fixtures, `prompt`/`instructions` overlay compilation. The
-   subject path is one function (`store::execute_slot`) and run start refuses unwired kinds.
-2. Live judge calls for `rubric`/`pairwise`/`gate_judge` through the tenant `decision_model` / `gate_judge`
-   service (the prompts, hashes, verdict parser and model guard are in place; the runner records `grader`
-   failures `JudgeNotWired` today).
-3. A worker queue for runs (the MVP executes inline in the request); per-case job kinds and dedupe keys.
-4. Audit controls and findings (`eval_audit` / `eval_finding`): the deterministic graders are already pure and
-   oracle/null gradeable (unit-tested), the audit table/route is not built yet.
-5. Test-split cost/latency perf collection from `operation_call` / `gate_evaluation` (the result columns exist and
-   are reported as empty).
-6. UI (`/admin/jobs/[job]/evals`) and export.
-7. Human grading (`human` metrics park results at `pending_label`; a human-score route is not built).
+1. **Live judge calls** (`eval::judge::invoke`) for `rubric`/`pairwise`/`gate_judge` metrics. Per-metric config
+   `grader.judge_service` (`decision_model` | `gate_judge` | `llm_small`; default `decision_model`, or `gate_judge`
+   for the `gate_judge` kind), `grader.model` (alias `judge_model`); temperature 0, `max_tokens` 1024, JSON mode,
+   one corrective retry on a malformed reply, strict `{score ∈ [0,1], explanation non-empty}` parse (a failed call
+   or malformed verdict is a `grader` attempt failure, never a zero), judge≠subject guard on both the configured
+   and the served model. Judge calls are metered as `eval_judge` (`usage_event.source='eval'`, `eval_run_id`),
+   recorded in `eval_case_result.judge_model`/`judge_usage`. The pairwise prompt carries the answer key as
+   `reference_a`; the rubric prompt never sees the answer key.
+2. **Live subjects** (`eval::store::execute_slot`, wired set `scripted | chat_turn | gate_point`):
+   - `chat_turn` — one isolated test turn through B4's probe turn (`probe_turn_with`) on the job's test (draft)
+     design, read-only (no writes; no conversation/case/operation_call rows); output carries `reply`/`answer`,
+     `citations`/`cited`, `operation_calls` (would-call / ok), `handover`, `would_call`, `writes`, `ran`. Subject
+     usage is metered as `eval_subject` from the probe's usage totals.
+   - `gate_point` — a gate-engine replay over the job's effective gate questions in its test (draft) design:
+     `case.input.point` (or the instrument's `entry_point`) names `P1`/`P2`/`R1`; `case.input.state` (else
+     `case.input.message` as the P1 state string) is the state; optional `target_gate` names the deciding gate the
+     output reports. Output: `decision`, `gate`, `deciding`, `asked`, `called`, `model`; graded with
+     `gate_verdict`. The replay writes no gate log (`gate_evaluation_ids` stays empty; the engine meters its own
+     calls under `source='gate'`).
+   - `prompt`, `instructions`, `knowledge_retrieval`, `release` remain honestly refused at run start with
+     `422 subject_not_wired`.
+3. **Audit** (`0316_eval_audit.sql`, `eval::audit`, routes `…/audits`): oracle (answer key × deterministic grader
+   ≈ 1.0), null (empty answer × deterministic grader never > 0; a grader error is rejected, not a zero),
+   judge-guard known-negative control (the subject model offered as judge is refused), checklist `test_split`,
+   `judge_guard`, `digest_matches` (prompt hashes folded in), `delta_above_noise_floor` over the version's climbs;
+   findings are recorded per failed/warned check and a person decides each once (`accepted`/`dismissed`). The
+   audit only reads the instrument's rows: it never edits cases, metrics, versions or the digest.
+4. **Perf metrics, human score, export**: `grader_kind = none` perf metrics are measured into the slot's grade map
+   (`grader.source` defaulting to the metric key: `latency_ms`, `tokens_in`, `tokens_out`, `tokens`, `calls`,
+   `cents` priced from the version's prices, `operation_calls`, `gate_evaluations`, or a numeric field of the
+   output/usage) so the report's `perf` stats populate. `POST …/human` scores a `pending_label` slot for a human
+   metric and moves it to `ok` (report counts it). `GET …/export` returns JSONL (run, results, traces), never the
+   answer key, hiding held-out rows from a non-approver and reporting how many it hid (not gzipped).
+5. **UI** — `/admin/jobs/[job]/evals` (`web/src/routes/admin/jobs/[job]/evals/+page.svelte`): instruments, cases
+   (expected write-only), metrics/graders, split/versions, runs + report tiles/results/human score/regrade/export,
+   sign-offs, climbs, audits/findings; server refusals surface as toasts (`ApiError.code: message`). The API client
+   has `EvalsApi` (`areas/evals.ts`, `http/evals.ts`, `ROUTES`).
+
+**Still deferred (documented, not stubbed):**
+
+1. `prompt`/`instructions` overlay compilation and `knowledge_retrieval`/`release` subject kinds; the BDD chat
+   scenario case bundle import.
+2. A worker queue for runs (runs execute inline in the request); per-case job kinds and dedupe keys.
+3. Gzipped export and conveyor's S09 export plumbing; audit tier-3 LLM review.
+4. A `chat_turn` operation_call/gate_evaluation id capture path (the isolated probe turn records none by design).
+5. Live climbs from the UI beyond create/open/propose/resume/compare/stop.
 
 ## Reuse vs skip from conveyor
 
@@ -215,5 +259,5 @@ intersection and a paired delta 95 % CI. Stop: settles every round, writes the n
 
 The BDD chat scenarios (`@verify` scenarios of the website-assistant plan/runbook, issues #313/#314 and the
 wave1/wave2 stories) are the natural first `chat_turn` case bundle, with tags `locale`, `intent`, `gate`, `routing`
-as strata and the Gherkin `Then` clauses as `expected`. Nothing in this PR imports them yet because `chat_turn`
-execution is phase 1.
+as strata and the Gherkin `Then` clauses as `expected`. `chat_turn` execution is wired (`chat_turn` subject through the isolated probe turn);
+importing the scenarios as cases is still deferred.
