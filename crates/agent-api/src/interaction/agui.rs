@@ -5,8 +5,9 @@
 //! platform produces: a runtime turn is stored and answered whole, so the answer is one `TEXT_MESSAGE_CONTENT`
 //! rather than fake deltas. Surfaces replay as `ACTIVITY_SNAPSHOT`s before any text, so a reload paints the cards
 //! from the store without waiting for a turn; a surface created or changed during the turn is emitted again after
-//! the answer. `STATE_SNAPSHOT` carries the data the run actually knows (thread/run, conversation, surfaces,
-//! citations, available actions, cursor); `RUN_FINISHED` carries citations and attachment references when present;
+//! the answer. `STATE_SNAPSHOT` carries the data the run actually knows (thread/run, the public conversation id,
+//! surfaces, citations, available actions, and a cursor only when the caller supplies a public one);
+//! `RUN_FINISHED` carries citations and attachment references when present;
 //! a failed turn ends with `RUN_ERROR`, never a bare HTTP error once the run has started.
 use serde_json::{Value, json};
 
@@ -22,7 +23,7 @@ pub struct RunOutput<'a> {
     pub answer: Option<&'a str>,
     /// The internal error code of a failed turn; when set the run ends in `RUN_ERROR`.
     pub error: Option<&'a str>,
-    /// Core's conversation id.
+    /// The public conversation id (the widget's `wc_…` id the caller already holds), never core's internal id.
     pub conversation_id: Option<&'a str>,
     /// Stored surfaces before the turn: replayed as `ACTIVITY_SNAPSHOT`s before any text.
     pub surfaces_before: &'a [Value],
@@ -36,7 +37,7 @@ pub struct RunOutput<'a> {
     pub state: Option<Value>,
     /// The turn status (`answered`, `queued`, …), carried in `RUN_FINISHED.result`.
     pub status: Option<&'a str>,
-    /// A real message or surface count for the state snapshot's cursor.
+    /// A public cursor for the state snapshot; omitted from the snapshot when absent (never an internal count).
     pub cursor: Option<String>,
 }
 
@@ -97,11 +98,13 @@ pub fn events(thread: &str, run: &str, out: &RunOutput<'_>) -> Vec<Value> {
         "threadId": thread,
         "runId": run,
         "state": out.state.clone().filter(|v| !v.is_null()).unwrap_or_else(|| json!({})),
-        "cursor": out.cursor.clone().unwrap_or_else(|| effective_surfaces.len().to_string()),
         "surfaceIds": surface_ids,
         "citations": out.citations.to_vec(),
         "actions": surface_actions(effective_surfaces),
     });
+    if let Some(cursor) = &out.cursor {
+        snapshot["cursor"] = json!(cursor);
+    }
     if let Some(id) = out.conversation_id {
         snapshot["conversationId"] = json!(id);
     }
@@ -249,7 +252,7 @@ mod tests {
         let attachments = vec![json!({"id": "a1", "display_name": "bill.pdf"})];
         let out = RunOutput {
             answer: Some("Done."),
-            conversation_id: Some("conv-1"),
+            conversation_id: Some("wc_1"),
             surfaces_before: &before,
             surfaces_after: &after,
             citations: &citations,
@@ -287,7 +290,7 @@ mod tests {
         let snapshot = &evs[1]["snapshot"];
         assert_eq!(snapshot["threadId"], "wc_1");
         assert_eq!(snapshot["runId"], "r1");
-        assert_eq!(snapshot["conversationId"], "conv-1");
+        assert_eq!(snapshot["conversationId"], "wc_1");
         assert_eq!(snapshot["state"], json!({"page": "pricing"}));
         assert_eq!(snapshot["cursor"], "4");
         assert_eq!(snapshot["surfaceIds"], json!(["card", "new"]));
@@ -299,7 +302,7 @@ mod tests {
         let last = evs.last().unwrap();
         assert_eq!(last["type"], "RUN_FINISHED");
         assert_eq!(last["result"]["status"], "answered");
-        assert_eq!(last["result"]["conversationId"], "conv-1");
+        assert_eq!(last["result"]["conversationId"], "wc_1");
         assert_eq!(last["result"]["citations"], json!([{"title": "Returns"}]));
         assert_eq!(
             last["result"]["attachments"],

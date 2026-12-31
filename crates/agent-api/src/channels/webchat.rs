@@ -2373,7 +2373,8 @@ async fn agui(
             tracing::warn!(channel = CHANNEL, code = %e.code, "agui_turn_failed");
             let out = crate::interaction::agui::RunOutput {
                 error: Some(e.code.as_str()),
-                conversation_id: Some(core_conv.as_str()),
+                // the public `wc_…` conversation id the caller already holds — never core's internal id
+                conversation_id: Some(id.as_str()),
                 surfaces_before: &surfaces_before,
                 state: b.state.clone(),
                 ..Default::default()
@@ -2388,9 +2389,8 @@ async fn agui(
         .await
         .unwrap_or_else(|_| surfaces_before.clone());
     let citations = public_citations(&done.citations);
-    // the reply's attachment references (and the real message count for the state cursor) when core can list them
+    // the reply's attachment references when core can list them (no internal message count goes on the wire)
     let history = core.history(&core_conv, scope, None).await.ok();
-    let message_count = history.as_ref().map(|h| h.messages.len());
     let attachments: Vec<serde_json::Value> = history
         .as_ref()
         .and_then(|h| {
@@ -2405,14 +2405,16 @@ async fn agui(
     let out = crate::interaction::agui::RunOutput {
         answer: done.text.as_deref(),
         error: None,
-        conversation_id: Some(core_conv.as_str()),
+        // the public `wc_…` conversation id the caller already holds — never core's internal id
+        conversation_id: Some(id.as_str()),
         surfaces_before: &surfaces_before,
         surfaces_after: &surfaces_after,
         citations: &citations,
         attachments: &attachments,
         state: b.state.clone(),
         status: Some(done.status),
-        cursor: message_count.map(|n| n.to_string()),
+        // no internal cursor (message count) on the public surface
+        cursor: None,
     };
     let events = crate::interaction::agui::events(&id, &run, &out);
     cors_opt(agui_sse(events), origin)

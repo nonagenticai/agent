@@ -231,7 +231,10 @@ thread_mismatch` otherwise), and `a2uiAction` is validated like the action POST.
 (`activityType: "a2ui-surface"`, `messageId: "a2ui-surface-<thread>-<surfaceId>"`,
 `content: {"a2ui_operations": [...]}` with `replace: true`), the answer's
 `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END` (absent when the turn
-produced no text), and exactly one terminal event last: `RUN_FINISHED`. The event builder
+produced no text), and exactly one terminal event last: `RUN_FINISHED`. The public AG-UI
+events name only the public conversation id (`STATE_SNAPSHOT.snapshot.conversationId` and
+`RUN_FINISHED.result.conversationId` equal `threadId`, the `wc_…` id); the internal core
+conversation id and the internal message-count cursor are never emitted. The event builder
 encodes a failed run as `RUN_ERROR {message: "assistant_unavailable", code}` as the sole
 terminal event instead (never both); a turn that cannot be opened refuses before the stream
 starts with an HTTP error. The route answers CORS preflight (`OPTIONS`, `204` with

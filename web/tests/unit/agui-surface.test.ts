@@ -71,7 +71,7 @@ function runSse(): string {
 		sseFrame({ type: 'RUN_STARTED', threadId: 'wc_1', runId: 'run-1' }),
 		sseFrame({
 			type: 'STATE_SNAPSHOT',
-			snapshot: { threadId: 'wc_1', runId: 'run-1', state: {}, cursor: '0', actions: [] },
+			snapshot: { threadId: 'wc_1', runId: 'run-1', state: {}, actions: [] },
 		}),
 		sseFrame(surfaceSnapshot(envelope('contact_card', { name: 'Ada <b>Lovelace</b>' }), 'contact_card')),
 		sseFrame({ type: 'TEXT_MESSAGE_START', messageId: 'msg-run-1', role: 'assistant' }),

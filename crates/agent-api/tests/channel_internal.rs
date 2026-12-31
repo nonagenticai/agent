@@ -2072,6 +2072,41 @@ async fn web_presence_agui_run_lifecycle() {
     assert!(seen.contains("\"type\":\"TEXT_MESSAGE_END\""), "{seen}");
     let last = seen.rsplit("data: ").next().unwrap_or_default();
     assert!(last.contains("RUN_FINISHED"), "not terminal-last: {seen}");
+    // public AG-UI events carry only the public `wc_…` conversation id and no internal cursor/delivery count
+    assert!(
+        !seen.contains("conv-"),
+        "the internal conversation id leaked: {seen}"
+    );
+    assert!(!seen.contains(&core), "the core id leaked: {seen}");
+    assert!(
+        !seen.contains("\"cursor\""),
+        "an internal cursor leaked: {seen}"
+    );
+    let events: Vec<Value> = seen
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .collect();
+    let snapshot = events
+        .iter()
+        .find(|e| e["type"] == "STATE_SNAPSHOT")
+        .unwrap_or_else(|| panic!("no STATE_SNAPSHOT: {seen}"));
+    assert_eq!(
+        snapshot["snapshot"]["conversationId"],
+        wire.as_str(),
+        "snapshot conversationId is the public id: {seen}"
+    );
+    assert_eq!(snapshot["snapshot"]["threadId"], wire.as_str(), "{seen}");
+    let finished = events
+        .iter()
+        .find(|e| e["type"] == "RUN_FINISHED")
+        .unwrap_or_else(|| panic!("no RUN_FINISHED: {seen}"));
+    assert_eq!(
+        finished["result"]["conversationId"],
+        wire.as_str(),
+        "finished conversationId is the public id: {seen}"
+    );
+    assert_eq!(finished["threadId"], wire.as_str(), "{seen}");
 }
 
 /// A run naming another thread is refused before any turn opens.
@@ -2277,8 +2312,16 @@ async fn web_presence_agui_standard_run_input_and_state_snapshot() {
     assert!(seen.contains("\"type\":\"TEXT_MESSAGE_END\""), "{seen}");
     assert!(seen.contains("\"messageId\":\"msg-run-std\""), "{seen}");
     assert!(
-        seen.contains(&format!("\"conversationId\":\"{core}\"")),
-        "{seen}"
+        seen.contains(&format!("\"conversationId\":\"{wire}\"")),
+        "public conversation id in the snapshot: {seen}"
+    );
+    assert!(
+        !seen.contains(&core),
+        "internal conversation id leaked: {seen}"
+    );
+    assert!(
+        !seen.contains("\"cursor\""),
+        "internal cursor leaked: {seen}"
     );
     assert!(seen.contains("\"surfaceIds\":[\"card\"]"), "{seen}");
     assert!(
@@ -2306,7 +2349,7 @@ async fn web_presence_agui_standard_run_input_and_state_snapshot() {
 async fn web_presence_agui_turn_failure_is_a_run_error_event() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-agui-error").await).await;
     let edge = edge_and_core(&c).await;
-    let (session, wire, token, _core) = conversation(&edge, "v-agui-err-1").await;
+    let (session, wire, token, core) = conversation(&edge, "v-agui-err-1").await;
     // the edge cache still names the binding, so the pre-turn checks pass and core refuses the turn itself
     sqlx::query("UPDATE connector_bindings SET enabled = false WHERE id = $1")
         .bind(c.wc)
@@ -2336,6 +2379,16 @@ async fn web_presence_agui_turn_failure_is_a_run_error_event() {
     );
     assert!(seen.contains("\"code\":\"upstream_error\""), "{seen}");
     assert!(!seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
+    // even an error run exposes only the public conversation id
+    assert!(
+        seen.contains(&format!("\"conversationId\":\"{wire}\"")),
+        "{seen}"
+    );
+    assert!(!seen.contains(&core), "the core id leaked: {seen}");
+    assert!(
+        !seen.contains("conv-"),
+        "an internal conv id leaked: {seen}"
+    );
 }
 
 /// A session locale is validated against the job's served languages, with Accept-Language and the job primary as
