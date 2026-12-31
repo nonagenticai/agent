@@ -9,7 +9,10 @@
 //!   passage when the job has no chat model (or it does not answer in time). Each `[n]` the model cites is passage
 //!   `n` → its hit → `layer` / `pack` (a platform hit only from a pin of the job's leaf set, `release_pack_leaf` for
 //!   a release; a tenant hit cites as `tenant`). No passage, or an answer citing none, is `grounded: false`: the
-//!   case escalates (spec 12 A9, the orchestrator's success criterion).
+//!   case escalates (spec 12 A9, the orchestrator's success criterion). An answer citing none is asked once more
+//!   with the citation reminder; a `NO_ANSWER` over a confident passage (top hit score ≥
+//!   [`kquery::CONFIDENT_HIT_SCORE`]) is asked once more with the passages-affirmative note before it stays
+//!   ungrounded.
 //! - `rule.evaluate{id}` → B2 `release::rules_eval::evaluate(id, &facts, &values, today)` with the design's
 //!   `rule_values` of the rule and the facts the case has read (the step's inputs).
 use std::collections::BTreeMap;
@@ -297,6 +300,10 @@ pub async fn knowledge_with_locales(
             (String::new(), Vec::new(), "none")
         } else {
             let passages = citations::passages(&hits);
+            // a passage at or above the confident score: the model's NO_ANSWER over it is asked once more before
+            // the turn stays ungrounded (measured live: "Does RaiseMyTickets sell tickets to events?" scored 1.0,
+            // the model replied NO_ANSWER once, and the turn handed over)
+            let confident = ground::score_of(&hits[0]) >= kquery::CONFIDENT_HIT_SCORE;
             let (synthesis, u) = synthesize(
                 st,
                 tenant,
@@ -305,13 +312,46 @@ pub async fn knowledge_with_locales(
                 asked.channel,
                 &query,
                 &passages,
-                false,
+                Retry::None,
                 answer_locale,
             )
             .await;
             usage.extend(u);
             match synthesis {
                 Synthesis::Answered(c) => match read_reply(&c, hits.len()) {
+                    Reply::Refused if confident => {
+                        // The model said the passages do not answer although a confident one was given: ask
+                        // once more, telling it the passages answer; a second refusal or non-answer stays
+                        // ungrounded (spec 12 A9), and a person takes the turn.
+                        let (again, u2) = synthesize(
+                            st,
+                            tenant,
+                            job,
+                            design,
+                            asked.channel,
+                            &query,
+                            &passages,
+                            Retry::Answer,
+                            answer_locale,
+                        )
+                        .await;
+                        usage.extend(u2);
+                        match again {
+                            Synthesis::Answered(c2) => match read_reply(&c2, hits.len()) {
+                                Reply::Cited { text, cites } => (text, cites, "model"),
+                                other => {
+                                    tracing::warn!(job = %job.key,
+                                        second = other.label(), "knowledge_answer_refused");
+                                    (String::new(), Vec::new(), "model")
+                                }
+                            },
+                            other => {
+                                tracing::warn!(job = %job.key,
+                                    second = other.label(), "knowledge_answer_refused");
+                                (String::new(), Vec::new(), "model")
+                            }
+                        }
+                    }
                     Reply::Refused => (String::new(), Vec::new(), "model"),
                     Reply::Cited { text, cites } => (text, cites, "model"),
                     // spec 12 A9: an answer that names no passage is not grounded. The model did answer
@@ -326,7 +366,7 @@ pub async fn knowledge_with_locales(
                             asked.channel,
                             &query,
                             &passages,
-                            true,
+                            Retry::Cite,
                             answer_locale,
                         )
                         .await;
@@ -507,9 +547,35 @@ fn read_reply(reply: &str, count: usize) -> Reply {
     }
 }
 
+/// What a synthesis call adds to its question: nothing on the first call; the citation reminder after an answer
+/// that named no passage (spec 12 A9 keeps that first answer unusable, it never becomes a citation on its own);
+/// or the answer-again note after a `NO_ANSWER` over a confident passage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    None,
+    Cite,
+    Answer,
+}
+
+impl Retry {
+    /// The sentence appended to the question, or `None` on the first call.
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Retry::None => None,
+            Retry::Cite => Some(
+                "Your previous reply did not cite the passages. Answer again, naming the passage each statement \
+                 comes from in square brackets, for example [1].",
+            ),
+            Retry::Answer => Some(
+                "Your previous reply said the passages do not answer the question. They do answer it: answer \
+                 the question from the passages, naming the passage each statement comes from in square \
+                 brackets, for example [1].",
+            ),
+        }
+    }
+}
+
 /// One synthesis call and its usage (`None`: no model was called, or the call ran out of time).
-/// `remind` appends the citation reminder: the second attempt after an answer that named no passage
-/// (spec 12 A9 keeps that first answer unusable, it never becomes a citation on its own).
 #[allow(clippy::too_many_arguments)]
 async fn synthesize(
     st: &AppState,
@@ -519,7 +585,7 @@ async fn synthesize(
     channel: Option<&str>,
     question: &str,
     passages: &[Passage],
-    remind: bool,
+    retry: Retry,
     locale: Option<&str>,
 ) -> (Synthesis, Option<LlmUsage>) {
     let r = match resolve_chat(st, tenant, job, design).await {
@@ -541,13 +607,9 @@ async fn synthesize(
             return (Synthesis::Failed, None);
         }
     };
-    let question = if remind {
-        format!(
-            "{question}\n\nYour previous reply did not cite the passages. Answer again, naming the \
-             passage each statement comes from in square brackets, for example [1]."
-        )
-    } else {
-        question.to_owned()
+    let question = match retry.note() {
+        Some(note) => format!("{question}\n\n{note}"),
+        None => question.to_owned(),
     };
     let body = answer_body_for_locale(&model.model, design, channel, &question, passages, locale);
     match tokio::time::timeout(SYNTHESIS_BUDGET, chat::chat(&model, &body)).await {

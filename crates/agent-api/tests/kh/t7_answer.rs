@@ -705,6 +705,64 @@ async fn an_uncited_answer_is_asked_once_more_and_a_cited_reply_grounds() {
     );
 }
 
+/// A `NO_ANSWER` over a confident passage (the top hit is at or above the confident score) is asked once more,
+/// telling the model the passages do answer; a cited second reply grounds the turn and each call is metered on
+/// its own. (Measured live: "Does RaiseMyTickets sell tickets to events?" hit a 1.0 passage, the model replied
+/// NO_ANSWER once, and the turn handed over.)
+#[tokio::test]
+async fn a_no_answer_over_a_confident_passage_is_asked_once_more_and_a_cited_reply_grounds() {
+    let llm = fake_model(|body| {
+        let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+        if user.contains("Your previous reply said the passages do not answer the question") {
+            (200, format!("{RETURNS} [1]"))
+        } else {
+            (200, "NO_ANSWER".to_owned())
+        }
+    })
+    .await;
+    let w = world(Some(&llm)).await;
+    let d = w.design().await;
+    let run = w.answer(&d).await;
+    let out = &run.outcome.output;
+    assert_eq!(run.outcome.outcome_code, None, "{:?}", run.outcome.detail);
+    assert_eq!(out["grounded"], true, "{out:?}");
+    assert_eq!(out["synthesis"], "model");
+    assert_eq!(out["answer"], RETURNS);
+    assert_eq!(out["citations"][0]["cite"], 1);
+    assert_eq!(llm.bodies.lock().unwrap().len(), 2, "the retry is a call");
+    assert_eq!(run.usage.len(), 2, "each model call is metered");
+    assert!(
+        conditions::failed(&knowledge_checks().success_criteria, &facts(out)).is_empty(),
+        "a grounded answer passes the plan's criterion"
+    );
+}
+
+/// A `NO_ANSWER` over a passage below the confident score (0.5: above the 0.35 floor, below 0.6) is not retried:
+/// one call, ungrounded, handover.
+#[tokio::test]
+async fn a_no_answer_over_a_weak_passage_is_not_retried() {
+    let llm = fake_llm("NO_ANSWER").await;
+    let w = world(Some(&llm)).await;
+    let d = w.design().await;
+    lock(&w.fake.rag).hits = vec![hit(4, "tenant", None, GIFT, "Gift cards", 0.5)];
+    let run = w.answer(&d).await;
+    let out = &run.outcome.output;
+    assert_eq!(run.outcome.outcome_code, None, "{:?}", run.outcome.detail);
+    assert_eq!(out["grounded"], false, "{out:?}");
+    assert_eq!(out["answer"], "");
+    assert_eq!(out["citations"], json!([]));
+    assert_eq!(
+        llm.bodies.lock().unwrap().len(),
+        1,
+        "a weak passage: a refusal is not asked again"
+    );
+    assert_eq!(
+        conditions::failed(&knowledge_checks().success_criteria, &facts(out)),
+        vec![ANSWER_GROUNDED.to_owned()],
+        "an ungrounded answer fails the plan's criterion: handover"
+    );
+}
+
 fn folded(stage: &str, kind: &str, departments: &[&str]) -> FoldedKind {
     FoldedKind {
         stage: stage.into(),
@@ -1827,6 +1885,11 @@ async fn a_refusal_with_a_marker_is_ungrounded() {
             "{reply}: hands over"
         );
         assert_eq!(reply::compose(&resolution(out)), FAQ_FALLBACK, "{reply}");
+        assert_eq!(
+            llm.bodies.lock().unwrap().len(),
+            2,
+            "{reply}: a confident passage is asked once more, then left ungrounded"
+        );
     }
 }
 
