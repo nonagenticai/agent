@@ -335,11 +335,17 @@ impl W {
         let (s, run) = self.resync(id, Value::Null).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{run}");
         let parent = run["ingest_job_ids"][0].as_str().unwrap().to_string();
+        let store = lock(&self.fake.ingest)
+            .jobs
+            .iter()
+            .find(|(_, j)| j["id"].as_str() == Some(parent.as_str()))
+            .and_then(|(_, j)| j["store_id"].as_str()?.parse::<Uuid>().ok())
+            .unwrap();
         for d in new {
             lock(&self.fake.rag)
                 .documents
                 .retain(|(_, x)| x["id"].as_str() != Some(d));
-            self.put_doc(rag_doc(d, self.sid, id, d, run["id"].as_str()));
+            self.put_doc(rag_doc(d, store, id, d, run["id"].as_str()));
         }
         let child = Uuid::new_v4().to_string();
         {
@@ -368,6 +374,30 @@ impl W {
         let now = self.runs(id).await["items"][0].clone();
         assert_eq!(now["id"], run["id"]);
         now
+    }
+
+    /// A second leaf bound to its own strata store: its agent id.
+    async fn second_store(&self) -> Uuid {
+        let sid = lock(&self.fake.rag).add_store(self.tenant, None, "leaf", "faq.new");
+        let leaf = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO knowledge_store (tenant_id, id, key, label, kind, strata_store_id, region, updated_by) \
+             VALUES ($1, $2, 'faq.new', 'FAQ new', 'leaf', $3, 'eu', 'test')",
+        )
+        .bind(self.tenant)
+        .bind(leaf)
+        .bind(sid)
+        .execute(&self.e.owner)
+        .await
+        .unwrap();
+        leaf
+    }
+
+    async fn save(&self, id: &str, body: Value) {
+        let (s, b) = self
+            .call(&self.km, "PUT", &src_uri(JOB, &format!("/{id}")), body)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
     }
 
     async fn run_detail(&self, id: &str, run: &Value) -> Value {
@@ -1089,6 +1119,13 @@ async fn an_approval_does_not_reach_past_a_newer_run() {
         "{e}"
     );
     w.settle(going["ingest_job_ids"][0].as_str().unwrap(), "failed", &[]);
+    // that run failed before it saw a page: the list is still the earlier run's
+    w.runs(&id).await;
+    assert_eq!(left_ids(&w.run_detail(&id, &run).await), [b.clone()]);
+    // a run that did look again takes over
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    w.crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
     let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
     assert_eq!(
         (s, code(&e)),
@@ -1096,6 +1133,135 @@ async fn an_approval_does_not_reach_past_a_newer_run() {
         "{e}"
     );
     assert!(w.has_doc(&b) && w.rag_calls("DELETE", "/").is_empty());
+}
+
+#[tokio::test]
+async fn a_changed_store_shows_the_old_copies_and_never_the_live_pages() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    let first = w
+        .crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let mut moved = crawl_of(&w, "Help centre");
+    moved["target_store_id"] = json!(w.second_store().await);
+    w.save(&id, moved).await;
+    // nothing has been written to the new store yet: the old pages are the only ones
+    assert!(left_ids(&w.run_detail(&id, &first).await).is_empty());
+    let (a2, b2) = (doc_id(), doc_id());
+    let second = w
+        .crawl_run(&id, &[&a2, &b2], &[], json!({}), json!({"removed": 0}))
+        .await;
+    assert_eq!(second["replace_report"]["to_review"], 2, "{second}");
+    assert_eq!(
+        w.scalar_i64(
+            "SELECT count(*) FROM source_run WHERE id = $1::uuid AND documents_removed",
+            first["id"].as_str().unwrap()
+        )
+        .await,
+        0,
+        "its documents still exist"
+    );
+    let detail = w.run_detail(&id, &second).await;
+    assert_eq!(left_ids(&detail), sorted(&[&a, &b]));
+    assert_eq!(detail["left_pages"][0]["why"], "other_store");
+    assert_eq!(detail["left_pages"][0]["store"], "FAQ policy");
+    let (s, r) = w.remove_pages(&w.km, &id, &second, &[&a]).await;
+    assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(1)), "{r}");
+    assert!(!w.has_doc(&a) && w.has_doc(&b) && w.has_doc(&a2) && w.has_doc(&b2));
+
+    // moved back without a run: the newest run wrote to the other store, so it says nothing about this one
+    w.save(&id, crawl_of(&w, "Help centre")).await;
+    assert!(left_ids(&w.run_detail(&id, &second).await).is_empty());
+    for d in [&b, &a2] {
+        let (s, e) = w.remove_pages(&w.km, &id, &second, &[d]).await;
+        assert_eq!(
+            (s, code(&e)),
+            (StatusCode::CONFLICT, "pages_changed"),
+            "{e}"
+        );
+    }
+    assert!(w.has_doc(&b) && w.has_doc(&a2) && w.has_doc(&b2));
+}
+
+#[tokio::test]
+async fn no_resync_starts_while_pages_are_being_removed() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    let claim = |until: &'static str| {
+        sqlx::query(
+            "UPDATE source_run SET replace_report = replace_report || \
+                jsonb_build_object('removing_until', now() + $2::text::interval) WHERE id = $1::uuid",
+        )
+        .bind(run["id"].as_str().unwrap().to_string())
+        .bind(until)
+        .execute(&w.e.owner)
+    };
+    // the claim another request holds while it deletes
+    claim("5 minutes").await.unwrap();
+    let creates = w.ingest_creates().len();
+    let (s, e) = w.resync(&id, Value::Null).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "pages_being_removed"),
+        "{e}"
+    );
+    assert_eq!(w.ingest_creates().len(), creates, "nothing was sent");
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "pages_being_removed"),
+        "{e}"
+    );
+    assert!(w.has_doc(&b));
+    // a claim whose process died ends by itself, and a removal ends its own
+    claim("-1 second").await.unwrap();
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (s, going) = w.resync(&id, Value::Null).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{going}");
+}
+
+#[tokio::test]
+async fn a_crawl_changed_to_a_list_of_urls_keeps_its_pages_for_review() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b, c) = (doc_id(), doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b, &c], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let held = json!({"held": {"known": 3, "to_remove": 2}});
+    let out = json!({"removed": 0, "held": true});
+    w.crawl_run(&id, &[&a], &[&b, &c], held, out).await;
+    w.save(&id, w.website("Help centre")).await;
+    // the listed page is delivered, stamped with its run
+    let (_, going) = w.resync(&id, Value::Null).await;
+    let d = doc_id();
+    w.put_doc(rag_doc(&d, w.sid, &id, "Returns", going["id"].as_str()));
+    w.settle(
+        going["ingest_job_ids"][0].as_str().unwrap(),
+        "completed",
+        &[&d],
+    );
+    let run = w.runs(&id).await["items"][0].clone();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(w.rag_calls("DELETE", "/").is_empty(), "nothing deleted");
+    assert_eq!(run["replace_report"]["to_review"], 3, "{run}");
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), sorted(&[&a, &b, &c]));
+    assert_eq!(detail["left_pages"][0]["why"], "earlier_crawl");
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&a, &b]).await;
+    assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(2)), "{r}");
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), [c.clone()]);
+    assert!(detail["run"]["pages"].is_null(), "still not a crawl run");
+    assert_eq!(detail["run"]["replace_report"]["to_review"], 1);
 }
 
 #[tokio::test]

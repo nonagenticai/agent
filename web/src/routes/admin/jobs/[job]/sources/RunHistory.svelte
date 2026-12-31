@@ -94,7 +94,7 @@
 			{isFile
 				? 'Each re-sync uploads the full set of files: one ingest job per file; when every file is ingested, their documents replace the previous run’s.'
 				: source.config.mode === 'crawl' || source.config.mode === 'sitemap'
-					? 'Each run reads the site again. Pages that are gone are removed; when many are missing at once, nothing is removed until you approve it.'
+					? 'Each run reads the site again. Pages that are gone are removed. When many are missing at once nothing is removed: open the run to review them.'
 					: 'Each run hands one ingest job to strata_ingest; its documents replace the previous run’s in the store.'}
 		</span>
 		<button
@@ -163,8 +163,8 @@
 											? `${fmt.n(r.replace_report.deleted)} removed`
 											: replaceSummary(r.replace_report)}
 									</span>{/if}
-								{#if leftSummary(r.pages)}<Chip
-										text={leftSummary(r.pages)}
+								{#if leftSummary(r)}<Chip
+										text={leftSummary(r)}
 										variant={r.pages?.held ? 'warn' : 'muted'}
 									/>{/if}
 								{#each r.ingest_job_ids.slice(0, 3) as id (id)}<a

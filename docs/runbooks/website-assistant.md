@@ -284,7 +284,7 @@ comparing or reporting it, never from a copied value.
 - **Pages that disappear from a site (crawl and sitemap sources):** strata_ingest removes them, the app never does. When
   a run misses many known pages at once it removes none and the run carries `pages.held`; pages it is not sure about are
   counted in `pages.kept`. The newest run's `left_pages` lists the pages still in the knowledge that the run did not
-  deliver. A knowledge manager picks the ones that are really gone in the run's details, or
+  deliver, and those in the store the source wrote to before or from a crawl it no longer does. A knowledge manager picks the ones that are really gone in the run's details, or
   POST `/api/jobs/website_chat/sources/{id}/runs/{run}/remove-pages` with `{"document_ids": [...]}`. Do not send
   strata_ingest `accept_removals` for this: it lets a new crawl remove any number of pages, also ones nobody reviewed.
 - **Surface templates:** per-job overlay object `surface_template`, key regex
