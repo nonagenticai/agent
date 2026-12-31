@@ -595,8 +595,12 @@ pub async fn notice_of_item(conn: &mut PgConnection, item_id: &str) -> ApiResult
         });
     };
     let conversation: String = row.get("conversation_id");
-    let lang = Lang::of(super::state::locale(conn, &conversation).await?.as_deref());
     let job_id: Uuid = row.get("job_id");
+    // the notice speaks the visitor's message language when the job serves it (B6 answer, else detection), else
+    // the session locale (live 2026-12-31: an English session with a Dutch "Kan ik met iemand spreken?" got English)
+    let served = super::state::job_languages(conn, job_id).await?;
+    let locale = super::state::reply_locale(conn, &conversation, None, &served).await?;
+    let lang = Lang::of(locale.as_deref());
     let key: String = sqlx::query_scalar("SELECT key FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_one(&mut *conn)
@@ -1740,6 +1744,7 @@ mod tests {
         assert!(v.get("utm_term").is_none());
     }
 
+    /// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
     #[test]
     fn handover_sink_args_carries_the_visitor_facts_and_attribution() {
         let attr = SinkAttribution {
@@ -1775,6 +1780,7 @@ mod tests {
         assert_eq!(v["utm_content"], "hero");
     }
 
+    /// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
     #[test]
     fn crm_outbox_backoff_is_bounded() {
         assert_eq!(crm_retry_after(0), None);

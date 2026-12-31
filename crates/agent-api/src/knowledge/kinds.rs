@@ -174,6 +174,187 @@ pub fn language_name(locale: &str) -> String {
     }
 }
 
+/// The common words the Latin-script detector scores, per language (space-separated). A word shared by several
+/// languages is listed in each: the highest score wins and a tie is no answer (the caller keeps the session
+/// locale).
+const LANGUAGE_WORDS: [(&str, &str); 6] = [
+    (
+        "en",
+        "the is are was were be been what how can could would should do does did i you we they he she it my your our their this that these those with for from about where when why who which whose there here have has had get got make need want like please thank thanks hello hi hey yes no not and or but of to in on at by will just any some more much many price pricing cost costs contact touch speak talk person human demo work works time times shipping delivery order orders return returns refund support help account policy information know tell say says explain question answer",
+    ),
+    (
+        "nl",
+        "de het een en van is zijn wat hoe waar wanneer waarom wie ik jij je u hij zij wij jullie ze met voor naar op aan bij uit over kan kunnen kun kost kosten prijs prijzen werkt werk graag wil wilt hebben heeft heb iemand spreken praten contact bedankt dank hallo goedemorgen goedemiddag goedenavond demo aanvragen stuur sturen vraag vragen hoeveel betalen bestelling levering retour terug hulp medewerker persoon welke welk deze dit dat die niet geen maar ook nog er als dan zoals mijn jouw ons onze hun",
+    ),
+    (
+        "de",
+        "der die das den dem des und ist sind war waren sein bin bist was wie wo wann warum wer wen wem ich du sie er es wir ihr ein eine einen einem einer eines mit für von vom zu zum zur auf im am an bei aus nach über unter nicht kein keine keinen keinem kann können konnte muss müssen will willst wollen kostet kosten preis preise bitte danke hallo guten tag morgen abend mich mir mein meine meinen ihre ihren haben habe hat habt gibt oder aber auch noch schon sehr mehr viel viele welche welcher welches diese dieser dieses diesem bestellung lieferung versand rücksendung zurück hilfe mitarbeiter mitarbeiterin mensch menschen sprechen reden kontakt demo anfragen zeigen funktioniert funktionieren kaufen bezahlen zahlung konto datenschutz richtlinie information frage fragen antwort antworten erklären sagen sagt",
+    ),
+    (
+        "fr",
+        "le la les un une des de du et est sont été être que qui quoi combien comment pourquoi quand où je tu il elle on nous vous ils elles ce cette ces cet dans sur pour par avec sans pas ne plus coûte coute coût cout prix tarif tarifs bonjour merci svp plaît plait vais veux veut peux peut pouvez parler contact demander besoin avoir ai as avons avez ont fait faire fonctionne marche commande livraison retour remboursement aide conseiller collègue personne monde mon ma mes votre vos notre nos leur leurs ça afficher envoyer envoyez trouver obtenir savoir dire expliquer question réponse politique information données compte paiement payer acheter démonstration démo",
+    ),
+    (
+        "es",
+        "el la los las un una unos unas de del y es son fue ser estar está esta están que qué quién quien cómo como cuánto cuanto cuántos cuantos cuesta cuestan precio precios por para con sin no sí si hola gracias buenos buenas días dias tardes noches puedo puede pueden hablar contacto donde dónde cuando cuándo porque porqué quiero quiere necesito necesita tengo tiene tienen hay hacer funciona pedido envío envio entrega devolución devolucion ayuda persona compañero colega mi mis tu tus su sus nuestro nuestra vuestro este estos estas ese esa más mas muy también tambien pero sobre entre hasta desde información informacion pregunta preguntas respuesta política politica cuenta pago pagar comprar demostración demo servicio servicios soporte reembolso cambio",
+    ),
+    (
+        "pl",
+        "i w we na z ze do od po za się sie jest są sa być byc to co jak gdzie kiedy dlaczego kto ile kosztuje koszt koszty cena ceny cen dzień dzien dobry dobra dobre cześć czesc dziękuję dziekuje dzięki dzieki proszę prosze chcę chce mogę moge można mozna możesz mozesz mam masz ma mamy mają maja kontakt rozmawiać rozmawiac pracownik pracownika pracownikiem osoba osobę osobe człowiek czlowiek demo działa dziala działają dzialaja pokazać pokazac wysyłka wysylka dostawa zamówienie zamowienie zwrot pomoc wsparcie konto płatność platnosc płacić placic kupić kupic informacje informacja pytanie pytania odpowiedź odpowiedz polityka usługa usluga usługi uslugi cennik czy ale też tez już juz tylko bardzo więcej wiecej jaki jaka jakie który ktory która ktora które ktore ten ta te tę mój moj moja moje twój twoj twoja twoje nasz nasza nasze pański panski pani państwa panstwa",
+    ),
+];
+
+/// The primary language tag of `text` when it can be told from its writing system (Hebrew, Arabic, Cyrillic,
+/// Chinese) or from common words (en, nl, de, fr, es, pl); `None` when the text is too short, ambiguous, or a
+/// language not carried here. The tags are the primary subtags gate B6's options use; callers apply the result
+/// only when the job serves that language ([`message_language`]).
+pub fn detect_language(text: &str) -> Option<String> {
+    let mut latin = 0usize;
+    let mut hebrew = 0usize;
+    let mut arabic = 0usize;
+    let mut cyrillic = 0usize;
+    let mut han = 0usize;
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        let u = c as u32;
+        if (0x0590..=0x05FF).contains(&u) {
+            hebrew += 1;
+        } else if (0x0600..=0x06FF).contains(&u)
+            || (0x0750..=0x077F).contains(&u)
+            || (0x08A0..=0x08FF).contains(&u)
+            || (0xFB50..=0xFDFF).contains(&u)
+            || (0xFE70..=0xFEFF).contains(&u)
+        {
+            arabic += 1;
+        } else if (0x0400..=0x04FF).contains(&u) {
+            cyrillic += 1;
+        } else if (0x3400..=0x4DBF).contains(&u)
+            || (0x4E00..=0x9FFF).contains(&u)
+            || (0xF900..=0xFAFF).contains(&u)
+        {
+            han += 1;
+        } else if c.is_ascii_alphabetic()
+            || (0x00C0..=0x024F).contains(&u)
+            || (0x1E00..=0x1EFF).contains(&u)
+        {
+            latin += 1;
+        }
+    }
+    let scripts = [
+        ("he", hebrew),
+        ("ar", arabic),
+        ("ru", cyrillic),
+        ("zh", han),
+    ];
+    if let Some((tag, count)) = scripts.iter().max_by_key(|(_, n)| *n)
+        && *count >= 2
+        && *count >= latin
+    {
+        return Some(tag.to_string());
+    }
+    if latin == 0 {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut scores: Vec<(&str, usize)> = LANGUAGE_WORDS
+        .iter()
+        .map(|(lang, words)| {
+            let score = words
+                .split_whitespace()
+                .filter(|w| tokens.contains(w))
+                .count();
+            (*lang, score)
+        })
+        .collect();
+    let bump = |scores: &mut Vec<(&str, usize)>, lang: &str, n: usize| {
+        if let Some(s) = scores.iter_mut().find(|s| s.0 == lang) {
+            s.1 += n;
+        }
+    };
+    if lower.contains('ß') || lower.contains('ä') || lower.contains('ö') || lower.contains('ü')
+    {
+        bump(&mut scores, "de", 2);
+    }
+    if lower.contains('ñ') || lower.contains('¿') || lower.contains('¡') {
+        bump(&mut scores, "es", 2);
+    }
+    if lower.contains('ą')
+        || lower.contains('ć')
+        || lower.contains('ę')
+        || lower.contains('ł')
+        || lower.contains('ń')
+        || lower.contains('ś')
+        || lower.contains('ź')
+        || lower.contains('ż')
+    {
+        bump(&mut scores, "pl", 2);
+    }
+    if lower.contains('ç') || lower.contains('œ') || lower.contains('ë') || lower.contains('ï')
+    {
+        bump(&mut scores, "fr", 2);
+    }
+    scores.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let (lang, best) = scores[0];
+    let second = scores.get(1).map_or(0, |(_, n)| *n);
+    if best > 0 && best > second {
+        Some(lang.to_string())
+    } else {
+        None
+    }
+}
+
+/// The language of a visitor message when the job serves it: a valid gate B6 answer naming a served language
+/// (`b6`, the answer's option key — `other` names none) wins; else [`detect_language`] of `text`, when the job
+/// serves that language. `None` when the job serves no language list, the message's language cannot be told, or it
+/// is not served.
+pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Option<String> {
+    let served: Vec<String> = served
+        .iter()
+        .filter_map(|s| language_tag(s))
+        .filter(|s| s != "und")
+        .collect();
+    if served.is_empty() {
+        return None;
+    }
+    if let Some(tag) = b6.and_then(language_tag)
+        && let Some(found) = served.iter().find(|s| s.as_str() == tag.as_str())
+    {
+        return Some(found.clone());
+    }
+    let tag = detect_language(text)?;
+    served.into_iter().find(|s| *s == tag)
+}
+
+/// The reply locale of a turn: the visitor's message language when the job serves more than one language (the job
+/// whose config asks replies in the visitor's language, e.g. merqi's format override; an English-only job such as
+/// raisemytickets keeps its session locale unchanged), else `session` (the conversation's session/interaction
+/// locale). `None` only when neither names a language.
+pub fn reply_locale(
+    text: Option<&str>,
+    served: &[String],
+    b6: Option<&str>,
+    session: Option<&str>,
+) -> Option<String> {
+    let served_tags: std::collections::BTreeSet<String> = served
+        .iter()
+        .filter_map(|s| language_tag(s))
+        .filter(|s| s != "und")
+        .collect();
+    if served_tags.len() > 1
+        && let Some(text) = text.map(str::trim).filter(|t| !t.is_empty())
+        && let Some(lang) = message_language(text, served, b6)
+    {
+        return Some(lang);
+    }
+    session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// The language maps the knowledge documents list uses (G5): upload id → language, source id → language, read in
 /// one job-scoped transaction.
 pub async fn language_maps(
@@ -1817,6 +1998,92 @@ mod tests {
     }
 
     #[test]
+    fn detects_the_visitors_message_language_from_script_and_common_words() {
+        for (text, want) in [
+            ("Was kostet das?", "de"),
+            ("Wie viel kostet der Versand?", "de"),
+            ("Kan ik met iemand spreken?", "nl"),
+            ("Hoe werkt Merqi?", "nl"),
+            ("Hoeveel kost het?", "nl"),
+            ("Combien ça coûte ?", "fr"),
+            ("¿Cuánto cuesta?", "es"),
+            ("Ile to kosztuje?", "pl"),
+            ("How can I get in touch?", "en"),
+            ("What is RaiseMyTickets?", "en"),
+            ("How does the demo work?", "en"),
+            ("כמה זה עולה?", "he"),
+            ("كم يكلف؟", "ar"),
+            ("Привет, как дела?", "ru"),
+            ("你好，多少钱？", "zh"),
+        ] {
+            assert_eq!(detect_language(text).as_deref(), Some(want), "{text}");
+        }
+        // too short, shared-only or untellable text is no answer, never a guess
+        assert_eq!(detect_language("Hallo"), None);
+        assert_eq!(detect_language("Merqi"), None);
+        assert_eq!(detect_language("12345"), None);
+        assert_eq!(detect_language("こんにちは"), None);
+    }
+
+    #[test]
+    fn a_served_message_language_beats_the_session_locale_but_not_an_english_only_job() {
+        let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let english_only: Vec<String> = ["en".to_string()].to_vec();
+        // B6 answered "other" with low confidence live: the detector decides for a served language
+        assert_eq!(
+            message_language("Was kostet das?", &merqi, Some("other")).as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            message_language("כמה זה עולה?", &merqi, Some("other")).as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            message_language("Kan ik met iemand spreken?", &merqi, None).as_deref(),
+            Some("nl")
+        );
+        // a valid B6 answer (its option key) wins over the text
+        assert_eq!(
+            message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("fr")
+        );
+        // the visitor's message language is the reply locale when the job serves it; session locale is the fallback
+        assert_eq!(
+            reply_locale(Some("Was kostet das?"), &merqi, Some("other"), Some("en")).as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            reply_locale(Some("כמה זה עולה?"), &merqi, None, Some("en")).as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            reply_locale(Some("Kan ik met iemand spreken?"), &merqi, None, Some("en")).as_deref(),
+            Some("nl")
+        );
+        // an English-only job (raisemytickets): a German message does not override its session locale, and a
+        // single-language job keeps the session locale exactly (also when it is absent)
+        assert_eq!(
+            reply_locale(Some("Was kostet das?"), &english_only, None, Some("en")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            reply_locale(Some("Was kostet das?"), &english_only, None, None),
+            None
+        );
+        // a language the job does not serve keeps the session locale
+        let en_nl: Vec<String> = ["en", "nl"].into_iter().map(str::to_string).collect();
+        assert_eq!(
+            reply_locale(Some("Was kostet das?"), &en_nl, None, Some("nl")).as_deref(),
+            Some("nl")
+        );
+        // no session and nothing detected: no locale, as before
+        assert_eq!(reply_locale(Some("Merqi"), &merqi, None, None), None);
+    }
+
+    #[test]
     fn live_hits_filter_to_the_locale_keeping_platform_and_und() {
         let en_src = Uuid::from_u128(11);
         let fr_src = Uuid::from_u128(12);
@@ -1909,6 +2176,7 @@ mod tests {
             .collect()
     }
 
+    /// @verify=KNOW-LOCALE-FLOOR-1: a weak passage in the session language does not remove the answer
     /// The live scores of a German question about a public site in a session whose locale is `en`.
     #[test]
     fn a_weak_hit_in_the_locale_does_not_drop_a_grounded_hit_in_another_language() {
@@ -1916,6 +2184,7 @@ mod tests {
         assert_eq!(kept, [10]);
     }
 
+    /// @verify=KNOW-LOCALE-FLOOR-2: a usable passage in the session language is still preferred
     #[test]
     fn a_grounded_hit_in_the_locale_is_still_preferred() {
         let kept = filtered_for_en(&[(10, "de", 0.774), (11, "en", 0.599)]);

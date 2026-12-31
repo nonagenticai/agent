@@ -684,6 +684,8 @@ mod tests {
         );
     }
 
+    /// @verify=WSA-ATTR.1: website attribution is stored on the session and reaches the CRM lead
+    /// @verify=WSA-CRM.1: a commercial enquiry captures a CRM lead on the site's own board
     #[test]
     fn attribution_is_injected_only_for_declared_inputs_and_non_blank_values() {
         let attr = crate::conversations::webchat_sessions::WebChatAttribution {
@@ -739,6 +741,7 @@ mod tests {
         assert!(narrow.is_empty());
     }
 
+    /// @verify=WSA-CRM.1: a commercial enquiry captures a CRM lead on the site's own board
     #[test]
     fn verified_visitor_email_fills_only_a_blank_lead_capture_email() {
         let declared: Vec<String> = ["name", "email", "company_name"]

@@ -195,6 +195,7 @@ async fn two_releases(app: &Router, f: &ContractJob, tok: &str) -> (String, Stri
 
 // ---- apply --------------------------------------------------------------------------------------------------------
 
+/// @verify=WSA-RELEASE.1: all three website tenants run the current release
 #[tokio::test]
 async fn apply_makes_snapshot_live_and_publishes_bundle() {
     let (e, f, tok) = setup().await;
@@ -1574,4 +1575,80 @@ async fn draft_rows_and_previews_show_values_not_placeholders() {
     assert_eq!(s, StatusCode::OK, "{diff}");
     let row = row_of(&diff["rows"], &format!("overlay:context_space:{space}"));
     assert_eq!(row["live"], format!("base “{label}”"), "{diff}");
+}
+
+/// @verify=WSA-RELEASE.1: all three website tenants run the current release
+/// WSA-RELEASE.1: a seeded job with an applied release reads that release as its current release on every
+/// read (the job read, the release list, the live design and the overview), and its selection reads back
+/// saved with no selection error.
+#[tokio::test]
+async fn a_released_job_reads_its_current_release_and_selection_without_error() {
+    let (e, f, tok) = setup().await;
+    let at = put_target(&e.app, &f, &tok).await;
+    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
+    let b = approve(&e.app, &f, &tok, &at, true).await;
+    assert_eq!(b["created"], true, "{b}");
+    let id = b["release"]["id"].as_str().expect("release id").to_string();
+    assert_eq!(b["release"]["state"], "current", "{b}");
+
+    // the job read reports the release as current
+    let (s, job) = send(
+        &e.app,
+        get(&format!("/api/jobs/{}", f.job.job_key), Some(&tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{job}");
+    assert_eq!(job["current_release"]["id"], id.as_str(), "{job}");
+    // the release list names it current
+    let (s, list) = send(
+        &e.app,
+        get(&format!("/api/jobs/{}/releases", f.job.job_key), Some(&tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let row = list["items"]
+        .as_array()
+        .expect("release items")
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .expect("the release is listed");
+    assert_eq!(row["state"], "current", "{list}");
+    // the live design is the applied release
+    let (s, live) = send(
+        &e.app,
+        get(
+            &format!("/api/jobs/{}/design/live", f.job.job_key),
+            Some(&tok),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{live}");
+    assert_eq!(live["release_id"], id.as_str(), "{live}");
+    // the selection read: saved as written, no selection error
+    let (s, target) = send(
+        &e.app,
+        get(&format!("/api/jobs/{}/target", f.job.job_key), Some(&tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{target}");
+    assert_eq!(target["selection"], sel(), "{target}");
+    assert_eq!(target["selection_error"], Value::Null, "{target}");
+    let (s, status) = send(
+        &e.app,
+        get(
+            &format!("/api/jobs/{}/releases/status", f.job.job_key),
+            Some(&tok),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    assert_eq!(status["selection_error"], Value::Null, "{status}");
+    // the overview reports the current release
+    let (s, overview) = send(
+        &e.app,
+        get(&format!("/api/jobs/{}/overview", f.job.job_key), Some(&tok)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{overview}");
+    assert_eq!(overview["current_release"]["id"], id.as_str(), "{overview}");
 }

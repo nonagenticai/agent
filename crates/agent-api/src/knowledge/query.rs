@@ -1174,6 +1174,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-PRICE-2: a price question about a named product is not rewritten
     #[test]
     fn a_question_with_no_site_reference_is_never_expanded() {
         let site = SiteName {
@@ -1283,6 +1284,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-PRICE-1: a generic price question is rewritten to the wording that finds the pricing page
     #[test]
     fn a_generic_price_question_asks_how_the_pricing_works() {
         let acme = SiteName {
@@ -1314,6 +1316,7 @@ mod tests {
         );
     }
 
+    /// @verify=KNOW-PRICE-3: a generic price question in another published language is rewritten in that language
     #[test]
     fn a_generic_price_question_is_rewritten_in_its_own_language() {
         let site = SiteName {
@@ -1385,6 +1388,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-REACH-1: a question about reaching the site names the site
     #[test]
     fn a_question_about_reaching_the_site_names_the_site() {
         let site = SiteName {
@@ -1412,6 +1416,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-PRICE-5: a price question with a general qualifier is rewritten with the qualifier
     #[test]
     fn a_price_question_with_a_general_qualifier_is_rewritten_with_it() {
         let site = SiteName {
@@ -1435,6 +1440,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-PRICE-4: a question that is not a known price form is not rewritten
     #[test]
     fn a_question_that_is_not_a_known_price_form_is_not_rewritten() {
         let site = SiteName {
@@ -1465,6 +1471,7 @@ mod tests {
         }
     }
 
+    /// @verify=KNOW-PRICE-6: a price question that was rewritten before is still rewritten
     /// Everything the previous English forms rewrote is still rewritten, except "how much is it?", which points at an
     /// earlier topic.
     #[test]

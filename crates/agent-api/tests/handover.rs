@@ -1013,6 +1013,7 @@ struct CrmAttemptRow {
     crm_claim: Option<Uuid>,
 }
 
+/// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
 #[tokio::test]
 async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     let c = conv::setup().await;
@@ -1067,6 +1068,8 @@ async fn a_mapped_handovers_crm_card_is_queued_and_retried() {
     assert_eq!(state2, None);
 }
 
+/// @verify=CHAT-ETA-2: a handover outside opening hours
+/// @verify=CHAT-ETA-1: no opening hours are set
 /// CHAT-ETA-1 / CHAT-ETA-2: a handover notice names a reply time only when the job has opening hours, is open now and
 /// stays open that long; with no hours set, or closed, it names none.
 #[tokio::test]
@@ -1130,6 +1133,68 @@ async fn a_reply_time_is_promised_only_within_opening_hours() {
     assert_eq!(stored, text);
 }
 
+/// Live 2026-12-31 (merqi.nl): the visitor asked in Dutch "Kan ik met iemand spreken?" in an English web chat
+/// session (the session locale is the page/Accept-Language language) and the handover notice came back in English
+/// ("I've passed this conversation to a colleague, who will reply here."). The notice now speaks the visitor's
+/// message language when the job serves it (B6's answer, else detection), the session locale as the fallback.
+#[tokio::test]
+async fn the_handover_notice_speaks_the_visitors_message_language() {
+    let c = conv::setup().await;
+    let languages: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(c.job)
+        .bind(languages)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    // the first inbound opens the web chat session: its locale is the job's primary served language, English
+    let (s, b) = c
+        .inbound("wc-nl", "wc-nl-1", "Kan ik met iemand spreken?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued", "{b}");
+    assert_eq!(b["notice"], true, "{b}");
+    let nl = "Ik heb dit gesprek doorgegeven aan een collega, die hier antwoordt.";
+    assert_eq!(b["text"], nl, "{b}");
+    let id = b["conversation_id"].as_str().unwrap().to_string();
+    let session_locale: Option<String> =
+        sqlx::query_scalar("SELECT locale FROM web_chat_session WHERE conversation_id = $1")
+            .bind(&id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        session_locale.as_deref(),
+        Some("en"),
+        "the session locale stays English; the message language decides the notice"
+    );
+    // the transcript shows the same text the customer saw
+    let (s, t) = c
+        .get(&format!("/api/jobs/j1/conversations/{id}"), "u-obs")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert!(
+        t["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["author"] == handover::NOTICE_AUTHOR && m["text"] == nl),
+        "{t}"
+    );
+    // an English message in the same job still gets the English notice
+    let (s, b) = c
+        .inbound("wc-en", "wc-en-1", "Can I speak to a real person?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["text"], "I've passed this conversation to a colleague, who will reply here.",
+        "{b}"
+    );
+}
+
 /// The draft reply time of a normal item of j1.
 async fn eta(c: &conv::Ctx) -> Option<u32> {
     let job = agent_api::design::JobRef {
@@ -1157,4 +1222,232 @@ async fn set_hours(c: &conv::Ctx, weekly: serde_json::Value) {
         .execute(&c.e.owner)
         .await
         .unwrap();
+}
+
+/// Everything the fake MCP builtin surface saw: `(tool name, arguments)` of each `tools/call`.
+type McpCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// A minimal streamable-HTTP MCP server for the builtin surface: answers `server/discover`, `tools/list`
+/// (empty, so no schema validation) and records each `tools/call` name and arguments.
+async fn fake_mcp(calls: McpCalls) -> String {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::IntoResponse;
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::any(move |method: Method, headers: HeaderMap, body: String| {
+            let calls = calls.clone();
+            async move {
+                if method != Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let m = req["method"].as_str().unwrap_or("").to_string();
+                let id = req["id"].clone();
+                if m == "tools/call" {
+                    calls.lock().unwrap().push((
+                        req["params"]["name"].as_str().unwrap_or("").to_string(),
+                        req["params"]["arguments"].clone(),
+                    ));
+                }
+                let reply = match m.as_str() {
+                    "server/discover" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "resultType": "complete", "supportedVersions": ["2026-07-28"], "ttlMs": 0, "cacheScope": "private",
+                        "capabilities": {"tools": {}},
+                        "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "stub", "version": "0"}}}}),
+                    "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}),
+                    "tools/call" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{"type": "text", "text": "{\"ok\":true}"}], "isError": false}}),
+                    _ => return StatusCode::ACCEPTED.into_response(),
+                };
+                let mut resp = axum::Json(reply).into_response();
+                if m == "server/discover" {
+                    let tenant = headers
+                        .get(agent_api::mcp_client::client::TENANT_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    let licence = tenant.strip_prefix("Bearer ").unwrap_or("none");
+                    resp.headers_mut()
+                        .insert("mcp-session-id", format!("sess-{licence}").parse().unwrap());
+                }
+                resp
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// @verify=WSA-HO.1: a handover turn records one CRM card via crm_record_handover
+/// @verify=WSA-ROUTE.1: commercial and handover wording take the right path
+/// WSA-HO.1: a public webchat turn that asks for a person on a job mapped in `conversation_export_target`
+/// queues one handover item, and the handover sink calls the MCP builtin `crm_record_handover` once with the
+/// handover id, reason, visitor facts, a transcript excerpt and the session attribution — one CRM card, no
+/// other tool call (no helpdesk path). The outbox row ends `sent`.
+#[tokio::test]
+async fn a_handover_turn_records_one_crm_card_through_the_mcp_sink() {
+    let calls: McpCalls = Default::default();
+    let url = fake_mcp(calls.clone()).await;
+    let c = conv::setup_with(|v| {
+        v.insert("MCP_URL".into(), url.clone());
+    })
+    .await;
+    common::minter::grant_shared(c.t, "agent", "lic-agent-builtin-test");
+    sqlx::query(
+        "INSERT INTO conversation_export_target (tenant_id, job_id, conveyor_tenant_id) VALUES ($1, $2, $3)",
+    )
+    .bind(c.t)
+    .bind(c.job)
+    .bind(Uuid::new_v4())
+    .execute(&c.e.owner)
+    .await
+    .unwrap();
+    // the visitor opened a session with a landing page and referrer on the site's origin
+    let ip = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"wsa-ho-1"));
+    let (s, b) = c
+        .internal(
+            "/api/internal/channel/webchat/sessions",
+            json!({
+                "binding_id": c.wc, "widget_key": "wk_test",
+                "origin": "https://chat.nonagentic.ai", "ip_hash": ip,
+                "page_url": "https://chat.nonagentic.ai/pricing?utm_source=newsletter&utm_medium=email&utm_campaign=launch&utm_term=crm&utm_content=hero",
+                "referrer": "https://search.example/",
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let sid = b["session_id"].as_str().expect("session_id").to_string();
+    let tok = b["session_token"]
+        .as_str()
+        .expect("session_token")
+        .to_string();
+    c.sessions
+        .lock()
+        .unwrap()
+        .insert("wc-ho".to_string(), (sid, tok, ip));
+
+    let (s, b) = c
+        .inbound("wc-ho", "wc-ho-1", "Can I speak to a real person please?")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued", "{b}");
+    let item = b["item_id"].as_str().expect("handover item id").to_string();
+    let conv_id = b["conversation_id"]
+        .as_str()
+        .expect("conversation id")
+        .to_string();
+
+    // wait for the CRM outbox attempt to finish
+    let mut state = None;
+    for _ in 0..common::DETACHED_POLLS {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let row: Option<String> =
+            sqlx::query_scalar("SELECT crm_state FROM agent_handover_items WHERE id = $1")
+                .bind(&item)
+                .fetch_one(&c.e.owner)
+                .await
+                .unwrap();
+        if matches!(row.as_deref(), Some("sent") | Some("failed")) {
+            state = row;
+            break;
+        }
+    }
+    assert_eq!(
+        state.as_deref(),
+        Some("sent"),
+        "the CRM card was recorded through the MCP builtin"
+    );
+    // exactly one handover item for the conversation, reason customer_asked
+    let items: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, reason FROM agent_handover_items WHERE tenant_id = $1 AND conversation_id = $2",
+    )
+    .bind(c.t)
+    .bind(&conv_id)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(items, vec![(item.clone(), "customer_asked".to_string())]);
+
+    let seen = calls.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "one CRM tool call and nothing else (no helpdesk path): {seen:?}"
+    );
+    let (tool, args) = &seen[0];
+    assert_eq!(tool, "crm_record_handover");
+    assert_eq!(args["conversation_id"], conv_id.as_str());
+    assert_eq!(args["handover_id"], item.as_str());
+    assert_eq!(args["reason"], "customer_asked");
+    assert_eq!(args["name"], "Femke");
+    let summary = args["summary"].as_str().expect("transcript excerpt");
+    assert!(summary.contains("real person"), "{summary}");
+    assert_eq!(args["origin"], "https://chat.nonagentic.ai");
+    assert_eq!(args["landing_page"], "https://chat.nonagentic.ai/pricing");
+    assert_eq!(args["referrer"], "https://search.example/");
+    assert_eq!(args["utm_source"], "newsletter");
+    assert_eq!(args["utm_medium"], "email");
+    assert_eq!(args["utm_campaign"], "launch");
+    assert_eq!(args["utm_term"], "crm");
+    assert_eq!(args["utm_content"], "hero");
+}
+
+/// @verify=WSA-ROUTE.1: commercial and handover wording take the right path
+/// WSA-ROUTE.1: the routing boundary between commercial wording and a request for a person. An ordinary
+/// commercial enquiry on a live website job is a runtime turn — no handover item is queued — while explicit
+/// wording that asks for a person queues exactly one handover (reason customer_asked) on the same job.
+#[tokio::test]
+async fn commercial_wording_does_not_hand_over_and_handover_wording_does() {
+    use agent_api::turn::TURN_FAILED;
+    let c = conv::setup_runtime(crate::redis_env::api_vars("wsa-route").await).await;
+    let commercial = "I would like to hire you for a project. Can you send me a quote?";
+    assert!(
+        !agent_api::conversations::human::asks_for_person(commercial),
+        "commercial wording is not a request for a person"
+    );
+    let (s, b) = c.inbound("wc-commerce", "m-commerce-1", commercial).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["status"], "answered",
+        "a commercial enquiry is a runtime turn, not a handover: {b}"
+    );
+    assert_eq!(b["text"], TURN_FAILED, "{b}");
+    let items: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_handover_items WHERE tenant_id = $1 AND conversation_id = $2",
+    )
+    .bind(c.t)
+    .bind(b["conversation_id"].as_str().unwrap())
+    .fetch_one(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(items, 0, "no handover for a commercial enquiry");
+
+    let (s, b) = c
+        .inbound(
+            "wc-human",
+            "m-human-1",
+            "Can I speak to a real person please?",
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "queued", "{b}");
+    let conv_id = b["conversation_id"].as_str().unwrap();
+    let items: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, reason FROM agent_handover_items WHERE tenant_id = $1 AND conversation_id = $2",
+    )
+    .bind(c.t)
+    .bind(conv_id)
+    .fetch_all(&c.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "one handover for the request for a person: {items:?}"
+    );
+    assert_eq!(items[0].0, b["item_id"].as_str().unwrap());
+    assert_eq!(items[0].1, "customer_asked");
 }

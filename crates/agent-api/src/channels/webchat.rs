@@ -1061,7 +1061,7 @@ async fn sessions(
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_session` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_session(&st, &wc, peer, &headers, body, &mut origin).await;
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 /// The widget's view of a session: the creation response and the resume response share it byte for byte, so a
@@ -1349,7 +1349,7 @@ async fn messages(
     let peer = peer.map(|Extension(ConnectInfo(a))| a);
     // the body names the binding; `handle_message` clears `origin` when it does not allow this Origin (S-03)
     let r = handle_message(&st, &wc, peer, &headers, body, &mut origin).await;
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 async fn handle_message(
@@ -1935,7 +1935,7 @@ async fn core_message(
         resp.headers_mut()
             .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(s));
     }
-    resp
+    no_store(resp)
 }
 
 /// The session admission check a streaming core message runs before its stream opens: `inbound` answers the JSON
@@ -2540,6 +2540,16 @@ fn cors_opt(r: Response, origin: Option<HeaderValue>) -> Response {
     }
 }
 
+/// Visitor JSON responses carry private conversation data (and, on the message answer, the conversation token):
+/// never let a cache store them (EDGE-03). An existing `Cache-Control` (SSE, AG-UI, attachments) is kept as set.
+fn no_store(mut r: Response) -> Response {
+    if !r.headers().contains_key(CACHE_CONTROL) {
+        r.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    r
+}
+
 /// The edge binding a verified conversation token's id names (`<core conversation id>~<binding id>`); `None` when
 /// the binding is no longer known.
 fn token_binding(st: &EdgeState, token_core_id: &str) -> Option<bindings::Binding> {
@@ -3017,6 +3027,10 @@ async fn history(
                 }
             }
             if let Some(o) = body.as_object_mut() {
+                // EDGE-02: the internal case reference never reaches a visitor (an older core may still send it)
+                if let Some(csat) = o.get_mut("csat").and_then(|c| c.as_object_mut()) {
+                    csat.remove("case_id");
+                }
                 o.insert("attachments".into(), json!(customer_files));
             }
             Json(body).into_response()
@@ -3026,7 +3040,7 @@ async fn history(
             error(StatusCode::BAD_GATEWAY, "upstream_error")
         }
     };
-    cors_opt(r, origin)
+    no_store(cors_opt(r, origin))
 }
 
 /// The customer-facing code of a backend failure (no operator detail).
@@ -3048,6 +3062,8 @@ fn public_code(e: &BackendError) -> &'static str {
 /// http(s) one. Never the excerpt (customer data), the chunk id or the store path. A tenant's uploaded document
 /// has no published URL, so its title alone is the source the visitor is shown, unlinked.
 fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    // several passages of one source can be cited: one citation per (title, url) pair, in first-seen order
+    let mut seen = std::collections::HashSet::new();
     sources
         .iter()
         .filter_map(|s| {
@@ -3062,6 +3078,10 @@ fn public_citations(sources: &[serde_json::Value]) -> Vec<serde_json::Value> {
                 .and_then(serde_json::Value::as_str)
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
             let title: String = title.or(url)?.chars().take(300).collect();
+            let url = url.map(str::to_owned);
+            if !seen.insert((title.clone(), url.clone())) {
+                return None;
+            }
             let mut out = json!({ "title": title });
             if let Some(url) = url {
                 out["provenance"] = json!({ "source_url": url });
@@ -3485,6 +3505,7 @@ mod tests {
         assert!(allowed_origin_for(&wc, &headers("https://chat.nonagentic.ai"), &empty).is_some());
     }
 
+    /// @verify=site-agui-token-encoded: a percent-encoded conversation token names the same conversation
     #[test]
     fn raw_param_accepts_percent_encoded_values() {
         let q = "token=abc~2ef.zz%7E1&after_ms=12";
@@ -3690,6 +3711,31 @@ mod tests {
                 json!({"title": "Fork bomb"}),
                 json!({"title": "Remote access troubleshooting"}),
                 json!({"title": "https://shop.example/no-title", "provenance": {"source_url": "https://shop.example/no-title"}}),
+            ]
+        );
+    }
+
+    /// Live 2026-12-31 (raisemytickets.com "How can I get in touch?"): two passages of the same source were cited
+    /// and the visitor saw `Contact — RaiseMyTickets` twice. Identical (title, url) pairs are one citation, in
+    /// first-seen order; a different title or a different url is still its own.
+    #[test]
+    fn public_citations_dedupe_identical_title_and_url_pairs() {
+        let out = public_citations(&[
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+            json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+            json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact-2"}}),
+            json!({"title": "Remote access troubleshooting"}),
+            json!({"title": " Remote access troubleshooting "}),
+            json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact"}}),
+                json!({"title": "Pricing", "provenance": {"source_url": "https://shop.example/pricing"}}),
+                json!({"title": "Contact — RaiseMyTickets", "provenance": {"source_url": "https://raisemytickets.com/contact-2"}}),
+                json!({"title": "Remote access troubleshooting"}),
             ]
         );
     }

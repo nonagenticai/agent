@@ -66,6 +66,7 @@ mod tests {
         PoppyConfig::from_lookup(&|_: &str| None::<String>).expect("defaults")
     }
 
+    /// @verify=poppy-identity-discovery: the discovery documents are served and agree on one issuer and domain
     /// The three documents must agree on one issuer and one domain, or a Personal Agent cannot resolve us.
     #[test]
     fn the_documents_name_one_issuer_and_one_domain() {

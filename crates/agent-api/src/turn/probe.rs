@@ -388,17 +388,24 @@ async fn turn(
             eta
         }
         .await;
+        let lang = crate::conversations::visitor_text::Lang::of(
+            crate::knowledge::kinds::message_language(text, &design.languages, None).as_deref(),
+        );
         let notice = gate_handover_notice(&design, &verdict).unwrap_or_else(|| {
-            use crate::conversations::visitor_text::{Lang, handed_over, handed_over_within};
+            use crate::conversations::visitor_text::{handed_over, handed_over_within};
             match eta_minutes {
-                Some(m) => handed_over_within(Lang::En, m),
-                None => handed_over(Lang::En).to_owned(),
+                Some(m) => handed_over_within(lang, m),
+                None => handed_over(lang).to_owned(),
             }
         });
         return Ok(answered(notice, true));
     }
     if verdict.decision == Decision::Block {
-        return Ok(answered(gate_block_text(&design, &verdict, None), false));
+        let locale = crate::knowledge::kinds::message_language(text, &design.languages, None);
+        return Ok(answered(
+            gate_block_text(&design, &verdict, locale.as_deref()),
+            false,
+        ));
     }
     let hint = opts.gates.hinter.hint(&verdict, &design);
     let assistant_resolved = resolved.clone();

@@ -32,6 +32,8 @@ metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 quick-xml = "0.43.0"
 # B4 T1: the runtime bus (crate::runtime): Redis Streams, Pub/Sub nudges, Lua scripts, a reconnecting manager.
 redis = { version = "1.8.2", features = ["tokio-comp", "streams", "script", "aio", "connection-manager"] }
+# 0315 eval platform: the deterministic `regex` grader (grader.check = "regex").
+regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "multipart"] }
 ring = "0.17.14"
 # MCP client (crate::mcp_client): streamable HTTP to nonagenticai_mcp_server, tasks extension.

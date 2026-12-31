@@ -1549,6 +1549,64 @@ async fn a_customer_turn_runs_the_knowledge_step_through_the_runner() {
     );
 }
 
+/// Live 2026-12-31 (merqi.nl): "Was kostet das?" came back in English because the turn's locale was only the
+/// session's (en) and the answer prompt carried `[locale] Reply in English (en)`, against the job's own
+/// instruction to answer in the visitor's language. When the job serves the message's language (B6's valid
+/// answer, else deterministic detection), the knowledge answer's system message tells the model to reply in it.
+#[tokio::test]
+async fn a_german_message_answers_in_german_when_the_job_serves_it() {
+    let llm = fake_model(turn_model(SHIP_ANSWER)).await;
+    let w = e2e("kh7-runner-turn-de", &llm).await;
+    sqlx::query("UPDATE jobs SET languages = $2 WHERE id = $1")
+        .bind(w.f.job.job_id)
+        .bind(vec![
+            "en".to_string(),
+            "nl".to_string(),
+            "de".to_string(),
+            "he".to_string(),
+        ])
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    w.daemons().await;
+    let (s, b) = e2e_call(
+        &w.e,
+        &w.f,
+        "POST",
+        "conversations",
+        json!({"env": "test", "customer_email": "cust-2001@shop.example"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let conv = b["conversation_id"].as_str().unwrap().to_string();
+
+    let question = "Was kostet der Versand?";
+    w.say(&conv, question).await;
+    let lines = w.agent_lines(&conv, 1).await;
+    assert!(!lines.is_empty(), "{lines:?}");
+
+    let bodies = llm.bodies.lock().unwrap().clone();
+    let answers: Vec<&Value> = bodies
+        .iter()
+        .filter(|b| {
+            b["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("[task answer]"))
+        })
+        .collect();
+    assert_eq!(answers.len(), 1, "one synthesis call");
+    let system = answers[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("[locale]\nReply in German (de)."),
+        "the visitor's message language reaches the answer prompt: {system}"
+    );
+    assert!(
+        !system.contains("Reply in English"),
+        "the session's English locale does not override the German message: {system}"
+    );
+    assert_eq!(answers[0]["messages"][1]["content"], question);
+}
+
 /// The probe (`Exec::dispatch`, B8's draft validation) runs the same knowledge step on its own message and meters
 /// its synthesis call with the probe's (`validation`).
 #[tokio::test]

@@ -242,6 +242,7 @@ async fn journey_completions() -> Json<Value> {
     }))
 }
 
+/// @verify=ja-reuse.1: platform material for the chosen department is read from the layer tree, not invented
 /// ja-reuse.1: platform material for the chosen department is read from the layer tree and pack cache, not
 /// invented; every suggestion is marked platform default or tenant evidence; nothing is written to the job tables.
 /// The admin picks the candidate pair, so drafting needs no model call and no service row.
@@ -478,6 +479,7 @@ async fn ja_reuse_1_platform_material_from_department() {
     }
 }
 
+/// @verify=ja-write.1: accepting a proposal writes through the ordinary handler and is audited
 /// ja-write.1: accepting a selection proposal calls the ordinary handler core once, producing exactly one
 /// `job.draft_change` audit row (area selection, page J14) and advancing `draft_rev` by exactly one; a second
 /// accept is refused `proposal_not_open` and writes nothing.
@@ -2398,6 +2400,7 @@ async fn journey_draft_accept_requires_an_active_job() {
     assert_eq!(b["error"]["code"], json!("job_not_found"), "{b}");
 }
 
+/// @verify=ja-journey.1: an existing-job draft emits a journey draft proposal and accepting it starts a tenant generator run
 /// E2: draft_proposal(existing job) emits one journey_draft (after selection); a second draft for the
 /// same session/job does not duplicate the open journey_draft; accepting it starts a tenant run.
 #[tokio::test]

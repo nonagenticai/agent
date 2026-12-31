@@ -1085,6 +1085,7 @@ mod tests {
         }
     }
 
+    /// @verify=surface-template-refused-catalog: a component outside the Basic Catalog is refused at authoring
     #[test]
     fn a_component_outside_the_catalog_is_refused() {
         let mut value = template();
@@ -1092,6 +1093,7 @@ mod tests {
         assert!(refused(value).contains("not in the Basic Catalog"));
     }
 
+    /// @verify=surface-template-refused-graph: a dangling child reference is refused
     #[test]
     fn a_dangling_child_is_refused() {
         let mut value = template();

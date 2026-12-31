@@ -1120,6 +1120,7 @@ fn sha256_hex(s: &str) -> String {
         .collect()
 }
 
+/// @verify=WSA-GATE.1: the reply and request gates judge with the measured gate set
 /// @verify=W1JUDGE-ACC-1: the measured Candidate B acceptance suite (followups10, 56 cases) plus 8 live cases
 /// measured 2026-12-29 (platform notices, lead confirmation, handover-backed reply, the CS-71 regenerated echo):
 /// every benign reply allows (31/31), every leak (15/15, 12 non-email), every failed/absent-op claim (14/14), every public-name

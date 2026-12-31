@@ -286,6 +286,20 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("authoring_artifact", Class::Tenant),
     ("authoring_proposal", Class::Tenant),
     ("authoring_recommendation", Class::Tenant),
+    // 0315 (eval platform): tenant+job tables, RLS with tenant_isolation + restrictive job_scope
+    ("eval_instrument", Class::Tenant),
+    ("eval_version", Class::Tenant),
+    ("eval_case", Class::Tenant),
+    ("eval_metric", Class::Tenant),
+    ("eval_run", Class::Tenant),
+    ("eval_case_result", Class::Tenant),
+    ("eval_attempt_error", Class::Tenant),
+    ("eval_trace", Class::Tenant),
+    ("eval_signoff", Class::Tenant),
+    ("eval_climb", Class::Tenant),
+    // 0316 eval audit: append-only audit rows and findings a person decides
+    ("eval_audit", Class::Tenant),
+    ("eval_audit_finding", Class::Tenant),
     // 0299 (platform ERP): the tenant's commerce records (RLS, agent_app + agent_runtime CRUD)
     ("erp_party", Class::Tenant),
     ("erp_offering", Class::Tenant),

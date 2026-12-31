@@ -2,7 +2,9 @@
 //!
 //! - Each says only what is true: a block creates no handover, so it promises no follow-up; a handover names a time
 //!   only when the caller worked one out from the job's opening hours ([`super::handover::notice_of_item`]).
-//! - The language is the turn's locale ([`super::state::locale`]); an unknown or absent one reads English.
+//! - The language is the turn's reply locale ([`crate::knowledge::kinds::reply_locale`]): the visitor's message
+//!   language when the job serves it (B6's answer, else detection), else the session locale
+//!   ([`super::state::locale`]); an unknown or absent one reads English.
 //! - A text the tenant wrote itself (a gate question's `customer_reply`) always wins over these.
 use crate::handover::hours::{OutOfHours, out_of_hours_text};
 
@@ -252,6 +254,7 @@ mod tests {
         assert_eq!(Lang::of(None), Lang::En);
     }
 
+    /// @verify=CHAT-BLOCK-1: the default block text promises no follow-up
     /// CHAT-BLOCK-1: a block creates no handover, so no language promises a follow-up, an email or a time.
     #[test]
     fn a_block_promises_nothing_in_any_language() {
@@ -278,6 +281,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-1: no opening hours are set
     /// CHAT-ETA-1: without a worked-out time no language names one; with one, every language does.
     #[test]
     fn a_handover_names_a_time_only_when_given_one() {
@@ -287,6 +291,7 @@ mod tests {
         }
     }
 
+    /// @verify=CHAT-ETA-2: a handover outside opening hours
     /// CHAT-ETA-2: every language says when a colleague answers, without English day or month names.
     #[test]
     fn closed_names_the_next_opening_in_every_language() {

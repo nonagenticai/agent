@@ -422,7 +422,8 @@ pub struct HistoryResp {
     /// The conversation's stored A2UI surfaces (base-first envelopes), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfaces: Vec<StoredSurface>,
-    /// Latest CSAT request state: `{case_id, state, rating, open}`; absent when the conversation never asked.
+    /// Latest CSAT request state: `{state, rating, open}`; absent when the conversation never asked. The internal
+    /// `case_id` is never included: this object is relayed to the visitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csat: Option<serde_json::Value>,
 }
