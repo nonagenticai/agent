@@ -1593,7 +1593,7 @@ pub async fn execute_slot(
         .to_owned();
     let by_round = input
         .get("subject_output_by_round")
-        .and_then(|m| m.get(&round.to_string()))
+        .and_then(|m| m.get(round.to_string()))
         .cloned();
     let output = by_round
         .or_else(|| input.get("subject_output").cloned())

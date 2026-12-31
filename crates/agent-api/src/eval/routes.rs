@@ -717,58 +717,59 @@ struct MetricIn {
     ordinal: Option<i32>,
 }
 
-fn check_metric(
-    role: &str,
-    kind: &str,
-    better: &str,
-    label: &str,
-    grader_kind: &str,
-    grader: &Value,
-    rubric: Option<&str>,
-    ordinal: i32,
-) -> ApiResult<()> {
-    if !matches!(role, "quality" | "perf") {
+fn check_metric(row: &MetricRow) -> ApiResult<()> {
+    if !matches!(row.role.as_str(), "quality" | "perf") {
         return Err(bad("invalid_role", "role must be quality or perf."));
     }
-    if !matches!(kind, "binary" | "judge" | "float") {
+    if !matches!(row.kind.as_str(), "binary" | "judge" | "float") {
         return Err(bad("invalid_kind", "kind must be binary, judge or float."));
     }
-    if !matches!(better, "higher" | "lower") {
+    if !matches!(row.better.as_str(), "higher" | "lower") {
         return Err(bad("invalid_better", "better must be higher or lower."));
     }
-    let label = label.trim();
+    let label = row.label.trim();
     if label.is_empty() || label.chars().count() > 40 {
         return Err(bad("invalid_label", "label must be 1..40 characters."));
     }
-    if !GRADER_KINDS.contains(&grader_kind) {
+    if let Some(unit) = row.unit.as_deref()
+        && unit.chars().count() > 20
+    {
+        return Err(bad("invalid_unit", "unit must be at most 20 characters."));
+    }
+    if !GRADER_KINDS.contains(&row.grader_kind.as_str()) {
         return Err(bad(
             "invalid_grader_kind",
             format!("grader_kind must be one of {}.", GRADER_KINDS.join(", ")),
         ));
     }
-    if role == "perf" && grader_kind != "none" {
+    if row.role == "perf" && row.grader_kind != "none" {
         return Err(bad(
             "perf_ungraded",
             "A perf metric is measured, never graded: grader_kind must be none.",
         ));
     }
-    if !grader.is_object() {
+    if !row.grader.is_object() {
         return Err(bad("invalid_grader", "grader must be a JSON object."));
     }
-    if grader.to_string().len() > 8192 {
+    if row.grader.to_string().len() > 8192 {
         return Err(bad(
             "invalid_grader",
             "grader must be at most 8192 bytes of JSON.",
         ));
     }
-    if matches!(grader_kind, "rubric" | "pairwise") {
-        if rubric.is_none_or(|text| text.trim().is_empty()) {
+    if matches!(row.grader_kind.as_str(), "rubric" | "pairwise") {
+        if row
+            .rubric
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+        {
             return Err(bad(
                 "rubric_required",
                 "A rubric or pairwise metric needs its rubric text.",
             ));
         }
-        let model = grader
+        let model = row
+            .grader
             .get("model")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -780,8 +781,8 @@ fn check_metric(
             ));
         }
     }
-    if grader_kind == "deterministic" {
-        let check = grader.get("check").and_then(Value::as_str);
+    if row.grader_kind == "deterministic" {
+        let check = row.grader.get("check").and_then(Value::as_str);
         if !check.is_some_and(|c| CHECKS.contains(&c)) {
             return Err(bad(
                 "invalid_grader",
@@ -792,7 +793,7 @@ fn check_metric(
             ));
         }
     }
-    if ordinal < 0 {
+    if row.ordinal < 0 {
         return Err(bad("invalid_ordinal", "ordinal must be at least 0."));
     }
     Ok(())
@@ -824,19 +825,6 @@ async fn create_metric(
     let better = input.better.unwrap_or_else(|| "higher".to_owned());
     let grader = input.grader.unwrap_or_else(|| json!({}));
     let ordinal = input.ordinal.unwrap_or(0);
-    check_metric(
-        &input.role,
-        &input.kind,
-        &better,
-        &input.label,
-        &input.grader_kind,
-        &grader,
-        input.rubric.as_deref(),
-        ordinal,
-    )?;
-    if let Some(unit) = input.unit.as_deref() {
-        check_len("unit", "invalid_unit", unit, 20)?;
-    }
     let mut tx = j.begin(&st.db).await?;
     let inst = store::get_instrument(&mut tx, instrument_id).await?;
     let new = MetricRow {
@@ -853,6 +841,7 @@ async fn create_metric(
         rubric: input.rubric,
         ordinal,
     };
+    check_metric(&new)?;
     let row = store::insert_metric(&mut tx, inst.id, &new).await?;
     audit::record(
         &mut tx,
@@ -913,7 +902,6 @@ async fn update_metric(
         row.label = value.trim().to_owned();
     }
     if let Some(value) = input.unit {
-        check_len("unit", "invalid_unit", &value, 20)?;
         row.unit = Some(value);
     }
     if let Some(value) = input.grader_kind {
@@ -928,16 +916,7 @@ async fn update_metric(
     if let Some(value) = input.ordinal {
         row.ordinal = value;
     }
-    check_metric(
-        &row.role,
-        &row.kind,
-        &row.better,
-        &row.label,
-        &row.grader_kind,
-        &row.grader,
-        row.rubric.as_deref(),
-        row.ordinal,
-    )?;
+    check_metric(&row)?;
     let saved = store::save_metric(&mut tx, &row).await?;
     audit::record(
         &mut tx,
@@ -1671,7 +1650,7 @@ async fn regrade_run(
                 }
                 slots.push(RegradeSlot {
                     source_case_id: row.case_id,
-                    target_case: (*case).clone(),
+                    target_case: CaseRow::clone(case),
                     rep: row.rep,
                 });
             }
@@ -2188,7 +2167,7 @@ async fn climb_round(
         ));
     }
 
-    let mut state = store::settle_climb(&mut tx, &climb, &goal, &version).await?;
+    let state = store::settle_climb(&mut tx, &climb, &goal, &version).await?;
     store::persist_round_decisions(&mut tx, &state.settled).await?;
     // The cost staircase moves on kept rounds, derived from the settled rows (never incremented in place).
     if goal.is_cost() {

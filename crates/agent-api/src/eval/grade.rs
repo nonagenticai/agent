@@ -937,7 +937,7 @@ mod tests {
             grade_metric("q", "rubric", &rubric, None, &json!("x"), "model-b"),
             Err(GradingError::JudgeNotWired)
         );
-        assert_eq!(
+        assert!(matches!(
             grade_metric(
                 "q",
                 "rubric",
@@ -947,7 +947,7 @@ mod tests {
                 "model-b"
             ),
             Err(GradingError::Misconfigured { .. })
-        );
+        ));
         assert!(
             grade_metric(
                 "q",

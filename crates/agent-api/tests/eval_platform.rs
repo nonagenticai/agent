@@ -931,16 +931,18 @@ async fn climb_guards_keep_revert_triage_refusal_stop_and_compare() {
     let goal = json!({"target": "acc", "direction": "higher"});
     let create = |extra: Value| {
         let mut body = json!({
-            "goal": goal,
+            "goal": goal.clone(),
             "stopping": "manual",
             "delta": 1.0,
             "reps": 1,
             "approve_each_round": false,
             "off_limits": ["forbidden/"]
         });
-        if let Some(obj) = extra.as_object() {
-            for (k, v) in obj {
-                body[k] = v.clone();
+        if let Some(extra) = extra.as_object()
+            && let Some(obj) = body.as_object_mut()
+        {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
             }
         }
         body
