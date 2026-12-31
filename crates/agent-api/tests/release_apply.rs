@@ -613,7 +613,7 @@ async fn rollback_restores_older_snapshot_and_working_rows_follow() {
 async fn rollback_flags_live_moved_on_unpublished_change() {
     let (e, f, tok) = setup().await;
     let (r1, _r2, _) = two_releases(&e.app, &f, &tok).await;
-    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
+    put_languages(&e.app, &f, &tok, json!(["en"])).await;
 
     apply(&e.app, &f, &tok, &r1).await;
     assert_eq!(
@@ -696,7 +696,7 @@ async fn reapply_direction() {
 async fn rollback_preview_matches_apply_effects() {
     let (e, f, tok) = setup().await;
     let (r1, r2, _) = two_releases(&e.app, &f, &tok).await;
-    put_languages(&e.app, &f, &tok, json!(["en", "de"])).await;
+    put_languages(&e.app, &f, &tok, json!(["en"])).await;
 
     let (s, b) = preview(&e.app, &f, &tok, &r2).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
