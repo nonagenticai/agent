@@ -1,0 +1,1320 @@
+{
+  "version": 1,
+  "feature": "bdd/chat.feature",
+  "updated": "2026-12-31",
+  "statuses": {
+    "covered": "a named test in this repo exercises the scenario's outcome",
+    "partial": "the repo covers a part; the rest is live, tenant-layer data or a sibling service",
+    "live-measurement": "outcome measured on the deployed estate; not reproducible as a repo test",
+    "external": "verified outside this repo (Conveyor / MCP server)",
+    "unimplemented": "scenario accepted in an open or pruned issue; no code or test exists"
+  },
+  "scenarios": [
+    {
+      "id": "WSA-TENANT.1",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Live measurement only: the three dedicated website tenants (agent tenant UUIDs, job UUIDs, Conveyor board UUIDs, widget keys) are operational data, not seeded by this repo. Measured 2026-12-16 on the production agent API and the three Conveyor boards (docs/plans/web-presence/website-assistant.md 'Measured evidence')."
+    },
+    {
+      "id": "WSA-CRM.1",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_commercial_enquiry_turn_captures_the_lead_with_session_attribution"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/assistant/tools.rs",
+          "test": "attribution_is_injected_only_for_declared_inputs_and_non_blank_values"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/assistant/tools.rs",
+          "test": "verified_visitor_email_fills_only_a_blank_lead_capture_email"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/orchestrator.rs",
+          "test": "runtime_inputs_carry_attribution_and_verified_email_for_crm_tools"
+        }
+      ],
+      "notes": "Turn-level: a scripted model calls tool_crm_capture_lead with name/email/company_name/source; the runtime fills conversation_id and session attribution; the executor answers ok; operation_call is ok. The crm_lead/crm_contact/crm_company cards, two traces and idempotency on conversation_id are created Conveyor-side by the MCP builtin crm_capture_lead (nonagenticai_mcp_server + Conveyor), live-verified; that half is not in this repo."
+    },
+    {
+      "id": "WSA-CRM.2",
+      "status": "external",
+      "tests": [],
+      "notes": "Conveyor-side end-to-end: the crm_lead.READY gate, evidence comments, human_approval by a human member, the move to Active and the two-turn transcript export run in Conveyor and the MCP server. The repo's export outbox half is covered under WSA-EXPORT.1; the full scenario is live-verified (website-assistant.md 'Measured evidence')."
+    },
+    {
+      "id": "WSA-CRM.3",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_name_only_turn_creates_no_lead_and_the_follow_up_captures_it"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_follow_up_reaches_the_model_with_the_lines_it_answers"
+        }
+      ],
+      "notes": "Turn-level: a name-only turn produces no tool_crm_capture_lead call and no operation_call row; the follow-up turn (email + company supplied) calls crm_capture_lead once with name, email and company_name, confirmed by that message. Whether the deployed prompt actually asks for the missing email/company is prompt text and was live-verified, not asserted here."
+    },
+    {
+      "id": "WSA-ROUTE.1",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "commercial_wording_does_not_hand_over_and_handover_wording_does"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_commercial_enquiry_turn_captures_the_lead_with_session_attribution"
+        },
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "a_handover_turn_records_one_crm_card_through_the_mcp_sink"
+        }
+      ],
+      "notes": "Repo proves the two paths at the routing boundary: a web chat message with commercial wording does not hand over (it becomes a runtime turn; the commercial turn invokes tool_crm_capture_lead), and explicit human wording queues one handover (reason customer_asked) which records one CRM card through crm_record_handover. The tenant-layer routing policy (site_actions / commercial rule) is layer data on the live tenants, not in this repo; no Frappe Helpdesk path exists for website chat."
+    },
+    {
+      "id": "WSA-HO.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "a_handover_turn_records_one_crm_card_through_the_mcp_sink"
+        },
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "a_mapped_handovers_crm_card_is_queued_and_retried"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/handover.rs",
+          "test": "handover_sink_args_carries_the_visitor_facts_and_attribution"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/handover.rs",
+          "test": "crm_outbox_backoff_is_bounded"
+        }
+      ],
+      "notes": "Full public webchat handover turn against a fake MCP server: one handover item, one tools/call to crm_record_handover carrying conversation_id, handover_id, reason, visitor name and transcript excerpt and the session attribution, crm_state sent, and no other MCP call (no helpdesk path). The Conveyor card row with source=website_chat_handover is written by the MCP builtin server-side."
+    },
+    {
+      "id": "WSA-ATTR.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_commercial_enquiry_turn_captures_the_lead_with_session_attribution"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/webchat_sessions.rs",
+          "test": "attribution_keeps_same_origin_landing_and_utm_only"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/webchat_sessions.rs",
+          "test": "attribution_decodes_utm_and_drops_foreign_or_malformed_urls"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/webchat_sessions.rs",
+          "test": "origin_host_drops_scheme_and_port"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/orchestrator.rs",
+          "test": "runtime_inputs_carry_attribution_and_verified_email_for_crm_tools"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/assistant/tools.rs",
+          "test": "attribution_is_injected_only_for_declared_inputs_and_non_blank_values"
+        }
+      ],
+      "notes": "Session creation stores the normalised landing_url, referrer_url and UTM values on web_chat_session; the turn-level test proves a scripted crm_capture_lead call from a conversation with a web_chat_session row receives origin, landing_page, referrer and the UTM inputs from the session (a model-supplied origin is dropped). The Conveyor lead card's attribution custom fields live on the Conveyor board (external)."
+    },
+    {
+      "id": "WSA-EXPORT.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/export_outbox.rs",
+          "test": "a_web_chat_conversation_exports_to_its_own_conveyor_tenant_with_attribution"
+        },
+        {
+          "file": "crates/agent-api/src/conversation_export.rs",
+          "test": "export_meta_carries_origin_and_attribution_and_omits_blanks"
+        }
+      ],
+      "notes": "Fake Conveyor captures conversations.upsert and conversations.import_turns: the upsert meta carries origin, landing_url, referrer_url and the UTM values from the session (blanks omitted), authenticated with the per-tenant bearer for the job's conversation_export_target tenant; the outbox row ends sent."
+    },
+    {
+      "id": "WSA-SURFACE.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "the_contact_card_surface_is_shown_on_a_website_chat_turn"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_shown_surface_is_stored_and_published"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "the_tool_offer_names_the_jobs_templates"
+        }
+      ],
+      "notes": "The contact_card template (slots name, email, company; Card/Column/Text/Button action contact_request) on a web_chat conversation: surface.show returns ok, the contact_card surface is stored in conversation_surface with the params as dataModel and a kind:surface frame is published."
+    },
+    {
+      "id": "WSA-GATE.1",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b5/r1_judge.rs",
+          "test": "r1_acceptance_suite_56_cases"
+        },
+        {
+          "file": "crates/agent-api/tests/b5/p1_judge.rs",
+          "test": "p1_acceptance_suite_fixture"
+        },
+        {
+          "file": "crates/agent-api/tests/b5/p1_judge.rs",
+          "test": "it1_acceptance_suite_fixture"
+        },
+        {
+          "file": "crates/agent-api/tests/b5/p1_judge.rs",
+          "test": "gfrustr_acceptance_suite_fixture"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/gate_causes.rs",
+          "test": "only_what_the_gate_let_through_is_admitted"
+        }
+      ],
+      "notes": "Repo covers the measured R1/P1/IT1/GFRUSTR judge acceptance suites and gate admission of replies. The live three-tenant gate set (decision_model laya-english, gate_judge local-llm, GCREDS rule options, enabled gate keys, platform templates never gated by R1) is tenant configuration measured live on 2026-12-29, not repo config."
+    },
+    {
+      "id": "WSA-RELEASE.1",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/release_apply.rs",
+          "test": "a_released_job_reads_its_current_release_and_selection_without_error"
+        },
+        {
+          "file": "crates/agent-api/tests/release_apply.rs",
+          "test": "apply_makes_snapshot_live_and_publishes_bundle"
+        }
+      ],
+      "notes": "A job with an applied release reports it as current on the job read, the releases list (state current), the live design and the overview, and the target/release-status reads carry no selection error. The three live tenants' current cut ids are live state read per tenant via GET /api/jobs/website_chat."
+    },
+    {
+      "id": "site-stream-replay",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_stream_replays_after_the_cursor"
+        }
+      ],
+      "notes": "The core replays the stored deliveries after a msg/<id> cursor."
+    },
+    {
+      "id": "site-surface-frame",
+      "status": "partial",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_shown_surface_is_stored_and_published"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_staff_test_chat_surface_is_published_on_the_test_chat_feed"
+        },
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_stream_replays_after_the_cursor"
+        }
+      ],
+      "notes": "The kind:surface frame shape (cumulative envelopes, empty text) and replay are covered by the surface and stream tests; 'text frames carry no markup' is a client/widget rendering property covered by the web unit tests, not asserted in the Rust frame test."
+    },
+    {
+      "id": "site-action-accepted",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_action_carries_its_context"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-action-refused",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_action_undeclared_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-action-malformed",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_action_oversized_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-action-foreign-surface",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_action_foreign_surface"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-agui-run",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_agui_run_lifecycle"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-agui-thread-mismatch",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_agui_thread_mismatch"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-agui-cors-preflight",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_agui_cors_preflight_and_encoded_token"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-agui-token-encoded",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "web_presence_agui_cors_preflight_and_encoded_token"
+        },
+        {
+          "file": "crates/agent-api/src/channels/webchat.rs",
+          "test": "raw_param_accepts_percent_encoded_values"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-template-refused-catalog",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/interaction/surface_template.rs",
+          "test": "a_component_outside_the_catalog_is_refused"
+        }
+      ],
+      "notes": "Authoring validation unit test."
+    },
+    {
+      "id": "surface-template-refused-graph",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/interaction/surface_template.rs",
+          "test": "a_dangling_child_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-offered",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "the_tool_offer_names_the_jobs_templates"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-emitted",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_shown_surface_is_stored_and_published"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-persisted",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_shown_surface_is_stored_and_published"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-unknown-template",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "an_undeclared_template_is_refused_and_publishes_nothing"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-invalid-params",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "params_outside_the_schema_are_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "surface-show-unsupported-channel",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_conversation_that_is_not_a_web_chat_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "site-voice-bargein",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Wave 1 A4 (streaming voice with barge-in) was never built: voice/routes.rs is one turn-based JobCaller route with no stream or barge-in frame; no code or test exists in this repo."
+    },
+    {
+      "id": "poppy-identity-discovery",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "the_discovery_documents_are_served_and_agree_on_one_issuer"
+        },
+        {
+          "file": "crates/agent-api/src/poppy/discovery.rs",
+          "test": "the_documents_name_one_issuer_and_one_domain"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-client-assertion-once",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_client_assertion_is_accepted_once_and_its_replay_is_refused"
+        },
+        {
+          "file": "crates/agent-api/src/poppy/jose.rs",
+          "test": "thumbprints_are_the_rfc_7638_form"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-client-per-tenant",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_session_resolves_its_own_client_tenant_and_job"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-session-bound-request",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_session_bound_to_another_request_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-session-root-key-refused",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_root_key_signed_session_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-client-unmapped-refused",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "an_unmapped_client_is_refused_and_a_foreign_version_is_refused"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-conversation-start",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_conversation_starts_reads_its_events_and_closes"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-conversation-events",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_conversation_starts_reads_its_events_and_closes"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-request-id-conflict",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_request_id_reused_with_another_body_conflicts"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-conversation-foreign",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "another_clients_conversation_is_not_found"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-conversation-closed",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_conversation_starts_reads_its_events_and_closes"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-tasks-feedback",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "tasks_name_the_feedback_endpoint_and_a_report_is_filed"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-sweep",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "the_sweep_drops_expired_replay_rows_and_old_request_records"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-handoff",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_handoff_queues_exactly_one_item_and_its_request_replays"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-handoff-cancel",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_handoff_cancel_before_a_person_joins_returns_it_to_the_agent"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-direct-open",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_direct_conversation_opens_linked_to_its_parent"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-direct-requested-event",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "the_same_requested_event_returns_the_same_direct_conversation"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "poppy-direct-close",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "closing_a_parent_closes_its_direct_conversation_on_both_streams"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-scope.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "ja_scope_1_ranked_candidates_with_evidence_and_no_write"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-doubt.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "ja_doubt_1_blocking_question_prevents_complete"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-doubt.2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "ja_doubt_2_waive_is_recorded"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-doubt.3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "answer_question_tool_resolves_blocking_doubt_and_unblocks_accept"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-files.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/files.rs",
+          "test": "ja_files_1_pptx_accepted_chat_and_existing_route_still_refuses"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-files.2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/files.rs",
+          "test": "ja_files_2_mp3_queued_not_ingested"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-files.3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/classify.rs",
+          "test": "ja_files_3_document_instructions_are_not_followed"
+        },
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "ja_files_3_engine_document_fence_and_tool_injection"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-reuse.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/synthesis.rs",
+          "test": "ja_reuse_1_platform_material_from_department"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-write.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/synthesis.rs",
+          "test": "ja_write_1_accept_selection_writes_once_audited"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-journey.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/synthesis.rs",
+          "test": "draft_proposal_existing_job_emits_journey_draft_and_accept_starts_run"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-portfolio.1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/portfolio.rs",
+          "test": "ja_portfolio_1_overlapping_jobs_combine_recommendation"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "ja-portfolio.2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/authoring/portfolio.rs",
+          "test": "ja_portfolio_2_analysis_is_read_only"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-LOCALE-FLOOR-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/kinds.rs",
+          "test": "a_weak_hit_in_the_locale_does_not_drop_a_grounded_hit_in_another_language"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-LOCALE-FLOOR-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/kinds.rs",
+          "test": "a_grounded_hit_in_the_locale_is_still_preferred"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-PRICE-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_generic_price_question_asks_how_the_pricing_works"
+        }
+      ],
+      "notes": "Covers the named brand and the host-only fallback."
+    },
+    {
+      "id": "KNOW-PRICE-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_question_with_no_site_reference_is_never_expanded"
+        }
+      ],
+      "notes": "Includes 'What is the price of the Growth plan?'."
+    },
+    {
+      "id": "KNOW-PRICE-3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_generic_price_question_is_rewritten_in_its_own_language"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-PRICE-4",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_question_that_is_not_a_known_price_form_is_not_rewritten"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-PRICE-5",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_price_question_with_a_general_qualifier_is_rewritten_with_it"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-PRICE-6",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_price_question_rewritten_before_is_still_rewritten"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-PRICE-7",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/pk/query.rs",
+          "test": "an_answer_to_the_asked_price_wording_is_kept_over_a_better_scoring_rewrite"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "KNOW-REACH-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/knowledge/query.rs",
+          "test": "a_question_about_reaching_the_site_names_the_site"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-BOOK-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_follow_up_reaches_the_model_with_the_lines_it_answers"
+        },
+        {
+          "file": "crates/agent-api/src/turn/qualify.rs",
+          "test": "earlier_lines_are_in_the_request_only_when_there_are_some"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-BOOK-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_yes_reaches_the_models_with_the_question_it_answers"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-HIDE-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/channel_internal.rs",
+          "test": "a_handovers_messages_reach_no_later_prompt"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-HIDE-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/gate_causes.rs",
+          "test": "only_what_the_gate_let_through_is_admitted"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "a_follow_up_reaches_the_model_with_the_lines_it_answers"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-BLOCK-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/conversations/visitor_text.rs",
+          "test": "a_block_promises_nothing_in_any_language"
+        },
+        {
+          "file": "crates/agent-api/src/turn/drain.rs",
+          "test": "block_without_a_configured_reply_says_the_platforms_sentence_in_the_visitors_language"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-ETA-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "a_reply_time_is_promised_only_within_opening_hours"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/visitor_text.rs",
+          "test": "a_handover_names_a_time_only_when_given_one"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "a_failed_reply_out_of_hours_names_the_next_open_time"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-ETA-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover.rs",
+          "test": "a_reply_time_is_promised_only_within_opening_hours"
+        },
+        {
+          "file": "crates/agent-api/src/conversations/visitor_text.rs",
+          "test": "closed_names_the_next_opening_in_every_language"
+        },
+        {
+          "file": "crates/agent-api/src/handover/hours.rs",
+          "test": "open_closed_and_next_open"
+        },
+        {
+          "file": "crates/agent-api/src/handover/hours.rs",
+          "test": "open_minutes_left_counts_to_the_first_gap"
+        },
+        {
+          "file": "crates/agent-api/src/handover/hours.rs",
+          "test": "holiday_is_closed_all_day_only_with_the_calendar"
+        },
+        {
+          "file": "crates/agent-api/src/handover/hours.rs",
+          "test": "texts_name_the_local_time"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "a_handover_queued_out_of_hours_names_the_next_open_time"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "an_overdue_handover_is_reminded_once_and_repeated_once"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "an_overdue_handover_is_reminded_once_and_repeated_once"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "an_item_nobody_waits_for_is_not_reminded"
+        },
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "a_test_environment_item_is_not_reminded"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-5",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "a_staff_test_chat_in_production_is_not_reminded"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-6",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "an_item_without_a_due_time_is_due_after_four_hours"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-OVERDUE-7",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/handover_overdue.rs",
+          "test": "shipping_the_reminder_announces_nothing_old"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-TRUE-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "templates_per_outcome_and_type"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "a_resolved_case_with_no_write_claims_no_completion"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "an_empty_turn_is_the_help_message_never_empty"
+        }
+      ],
+      "notes": "The fixed replies for resolved/not-found/read-only outcomes in reply.rs assert no colleague-follow-up promise; the qualify fixed replies are exercised in the turn::qualify unit tests."
+    },
+    {
+      "id": "CHAT-RATE-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "only_a_settled_request_may_be_rated"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/interaction.rs",
+          "test": "a_reply_that_settles_nothing_is_not_armed"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-WAIT-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "web/tests/unit/webchat-widget.test.ts",
+          "test": "says once, after 15 s and in every locale, that it is still working"
+        }
+      ],
+      "notes": "Vitest (web job)."
+    },
+    {
+      "id": "CHAT-WAIT-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "web/tests/unit/webchat-widget.test.ts",
+          "test": "removes the line when the answer arrives and when sending fails"
+        },
+        {
+          "file": "web/tests/unit/webchat-widget.test.ts",
+          "test": "never shows the line for an answer within 15 s"
+        }
+      ],
+      "notes": "Vitest (web job)."
+    },
+    {
+      "id": "CHAT-ETA-3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/runtime/assistant/loop.rs",
+          "test": "the_task_forbids_saying_when_a_person_replies"
+        }
+      ],
+      "notes": "The test lives in runtime/assistant/loop.rs, mounted as runtime::assistant::turn."
+    },
+    {
+      "id": "CHAT-CARD-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/channels/telegram_worker.rs",
+          "test": "a_staff_test_chat_is_marked_in_the_one_format"
+        },
+        {
+          "file": "crates/agent-api/src/channels/telegram_worker.rs",
+          "test": "a_topic_name_is_one_clipped_line"
+        }
+      ],
+      "notes": "Also exercised by the b4::orchestrator_notify handover-notify tests."
+    },
+    {
+      "id": "CHAT-CARD-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/channels/telegram_worker.rs",
+          "test": "an_item_of_another_channel_says_its_email_channel_and_priority"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-CARD-3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/src/channels/telegram_worker.rs",
+          "test": "a_web_chat_without_visitor_facts_leaves_their_lines_out"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-RUN-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b3/source_refresh.rs",
+          "test": "the_key_reads_the_run_it_started_with_every_document"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-RUN-2",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b3/source_refresh.rs",
+          "test": "the_run_read_is_guarded_and_names_what_is_missing"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-RUN-3",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b3/source_refresh.rs",
+          "test": "another_tenants_run_is_not_read_through_ones_own_source"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "CHAT-MULTI-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/b4/assistant.rs",
+          "test": "messages_answered_together_are_all_asked"
+        }
+      ],
+      "notes": ""
+    },
+    {
+      "id": "SAFE-TEXT-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-TEXT-2",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-TEXT-3",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-WORDS-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-PERSON-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-OPEN-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-OPEN-2",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-OUTAGE-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "SAFE-HELPDESK-1",
+      "status": "unimplemented",
+      "tests": [],
+      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+    },
+    {
+      "id": "GEMERG-3",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #270: deployed-build GEMERG measurement suite re-measured on the live build via POST /api/jobs/{job}/gates/evaluate; not a repo test."
+    },
+    {
+      "id": "P1JUDGE-4",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #270: the deployed build's P1 acceptance suite measurement and judge latency sample; the repo fixture replay is tests/b5/p1_judge.rs::p1_acceptance_suite_fixture, the deployed measurement is live."
+    },
+    {
+      "id": "GFRUSTR-3",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #272: deployed-build GFRUSTR measurement suite; live measurement."
+    },
+    {
+      "id": "TW-5",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #275: live proof on the website jobs with the real Telegram bot and the three worker bindings; requires deployed build and Telegram admin configuration."
+    },
+    {
+      "id": "JUDGE-ORDER-5",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #289: deployed re-measure of the IT1 and P1 suites on the public websites; live measurement."
+    },
+    {
+      "id": "KNOW-DEICTIC-3",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #294: 'What does this site offer?' asked through the public webchat edge on the three deployed sites; live probe."
+    },
+    {
+      "id": "TG-RELAY-4",
+      "status": "live-measurement",
+      "tests": [],
+      "notes": "Issue #295: live signup-button callback relay through the deployed Telegram webhook and the three worker bindings; live proof."
+    }
+  ]
+}

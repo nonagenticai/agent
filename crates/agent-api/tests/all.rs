@@ -24,6 +24,7 @@ mod b5;
 mod b6b;
 mod b7e_migration_order;
 mod b8;
+mod bdd_manifest;
 mod channel_attachment_settings;
 mod channel_bindings;
 mod channel_internal;
