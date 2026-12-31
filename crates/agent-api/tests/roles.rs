@@ -863,6 +863,18 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/evals/{id}/climbs/{cid}/stop",
         "job_designer",
     ),
+    // 0316 eval audit, human scoring and export
+    ("POST", "/api/jobs/{job}/evals/{id}/audits", "job_designer"),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/audits/{aid}/findings/{fid}/decide",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/runs/{run_id}/results/{case_id}/{rep}/human",
+        "job_designer",
+    ),
 ];
 
 /// The keyed internal doors: `crate::conversations::internal`'s `EdgeKey`, and the publish trigger's

@@ -8,7 +8,7 @@
 /// a B4 test that needs a job with a design uses it rather than a seeded template.
 use crate::b5::support as b5_support;
 #[allow(dead_code)]
-mod support;
+pub(crate) mod support;
 
 mod agent_cases_t6a;
 mod assistant;

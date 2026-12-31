@@ -14,7 +14,8 @@
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,18 +25,20 @@ use super::climb::{
     self, BucketReport, Decision, Goal, Prediction, Stopping, content_round_refused,
     delta_above_floor, pair_maps, paired_delta_ci, resolved, stopping_reached, triage_required,
 };
-use super::grade::{CHECKS, GRADER_KINDS};
+use super::grade::{CHECKS, GRADER_KINDS, judge_model_of};
+use super::judge::JUDGE_SERVICES;
 use super::report;
 use super::store::{
     self, CaseRow, ClimbRow, MetricRow, NewCase, NewClimb, NewRun, NewSignoff, PlanDigestInput,
-    RegradeSlot,
+    RegradeSlot, RunCtx,
 };
 use super::{
     CASE_SOURCES, CLIMB_PLAN_GATE, CLIMB_ROUND_GATE, GOLD_PROVENANCES, INSTRUMENT_GATES,
-    SUBJECT_KINDS, Z_95, json_sha256,
+    SUBJECT_KINDS, Z_95, json_sha256, subject_wired,
 };
 use crate::audit::{self, Event};
 use crate::auth::Role;
+use crate::design::JobRef;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::state::AppState;
 use crate::tenancy::{JobMember, JobRequires, missing_role, role};
@@ -121,6 +124,23 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/jobs/{job}/evals/{id}/climbs/{cid}/stop",
             post(climb_stop),
+        )
+        .route(
+            "/api/jobs/{job}/evals/{id}/runs/{run_id}/export",
+            get(export_run),
+        )
+        .route(
+            "/api/jobs/{job}/evals/{id}/runs/{run_id}/results/{case_id}/{rep}/human",
+            post(set_human_score),
+        )
+        .route(
+            "/api/jobs/{job}/evals/{id}/audits",
+            get(list_audits).post(start_audit),
+        )
+        .route("/api/jobs/{job}/evals/{id}/audits/{aid}", get(get_audit))
+        .route(
+            "/api/jobs/{job}/evals/{id}/audits/{aid}/findings/{fid}/decide",
+            post(decide_finding),
         )
 }
 
@@ -757,24 +777,33 @@ fn check_metric(row: &MetricRow) -> ApiResult<()> {
             "grader must be at most 8192 bytes of JSON.",
         ));
     }
-    if matches!(row.grader_kind.as_str(), "rubric" | "pairwise") {
-        if row
-            .rubric
-            .as_deref()
-            .is_none_or(|text| text.trim().is_empty())
+    if let Some(service) = row.grader.get("judge_service").and_then(Value::as_str)
+        && !JUDGE_SERVICES.contains(&service)
+    {
+        return Err(bad(
+            "invalid_judge_service",
+            format!(
+                "grader.judge_service must be one of {}.",
+                JUDGE_SERVICES.join(", ")
+            ),
+        ));
+    }
+    if matches!(
+        row.grader_kind.as_str(),
+        "rubric" | "pairwise" | "gate_judge"
+    ) {
+        if matches!(row.grader_kind.as_str(), "rubric" | "pairwise")
+            && row
+                .rubric
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
         {
             return Err(bad(
                 "rubric_required",
                 "A rubric or pairwise metric needs its rubric text.",
             ));
         }
-        let model = row
-            .grader
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-        if model.is_none() {
+        if judge_model_of(&row.grader).is_none() {
             return Err(bad(
                 "judge_model_required",
                 "A judge metric names its judge model in grader.model (and it must differ from the subject model).",
@@ -1359,15 +1388,26 @@ async fn start_run(
             "cost_ceiling_cents cannot be negative.",
         ));
     }
+    let job_ref = JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
     let mut tx = j.begin(&st.db).await?;
+    let ctx = RunCtx {
+        st: &st,
+        tenant: &j.t,
+        job: &job_ref,
+        actor: &j.t.caller.sub,
+    };
     let inst = store::get_instrument(&mut tx, instrument_id).await?;
     let version = store::resolve_version(&mut tx, &inst, input.version_id).await?;
-    if inst.subject_kind != "scripted" {
+    if !subject_wired(&inst.subject_kind) {
         return Err(bad(
             "subject_not_wired",
             format!(
-                "subject kind `{}` is not wired in this slice; only the built-in `scripted` subject executes here.",
-                inst.subject_kind
+                "subject kind `{}` is not wired in this executor; wired kinds are {}.",
+                inst.subject_kind,
+                super::WIRED_SUBJECT_KINDS.join(", ")
             ),
         ));
     }
@@ -1401,7 +1441,7 @@ async fn start_run(
         }
         // A partial run is resumable: only a terminal status skips execution.
         if !matches!(run.status.as_str(), "complete" | "void" | "cancelled") {
-            store::execute_run(&mut tx, &inst, &version, &run).await?;
+            store::execute_run(&mut tx, &ctx, &inst, &version, &run).await?;
         }
         let run = store::get_run(&mut tx, inst.id, run_id).await?;
         tx.commit().await?;
@@ -1439,7 +1479,7 @@ async fn start_run(
             "That variant already exists on another version of this instrument.".into(),
         ));
     }
-    store::execute_run(&mut tx, &inst, &version, &run).await?;
+    store::execute_run(&mut tx, &ctx, &inst, &version, &run).await?;
     let run = store::get_run(&mut tx, inst.id, run.id).await?;
     audit::record(
         &mut tx,
@@ -1600,7 +1640,17 @@ async fn regrade_run(
     if let Some(md) = input.change_md.as_deref() {
         check_len("change_md", "invalid_change_md", md, 8000)?;
     }
+    let job_ref = JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
     let mut tx = j.begin(&st.db).await?;
+    let ctx = RunCtx {
+        st: &st,
+        tenant: &j.t,
+        job: &job_ref,
+        actor: &j.t.caller.sub,
+    };
     let inst = store::get_instrument(&mut tx, instrument_id).await?;
     let source = store::get_run(&mut tx, inst.id, source_id).await?;
     if !store::finished(&source.status) {
@@ -1723,7 +1773,7 @@ async fn regrade_run(
         created_by: &j.t.caller.sub,
     };
     let (run, created) = store::insert_run(&mut tx, &new).await?;
-    store::execute_regrade(&mut tx, &inst, &source, &run, &slots).await?;
+    store::execute_regrade(&mut tx, &ctx, &inst, &version.prices, &source, &run, &slots).await?;
     let run = store::get_run(&mut tx, inst.id, run.id).await?;
     audit::record(
         &mut tx,
@@ -2027,7 +2077,17 @@ async fn climb_round(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let instrument_id = id_of(&id, store::instrument_not_found)?;
     let climb_uuid = id_of(&cid, store::climb_not_found)?;
+    let job_ref = JobRef {
+        id: j.job_id,
+        key: j.job_key.clone(),
+    };
     let mut tx = j.begin(&st.db).await?;
+    let ctx = RunCtx {
+        st: &st,
+        tenant: &j.t,
+        job: &job_ref,
+        actor: &j.t.caller.sub,
+    };
     let inst = store::get_instrument(&mut tx, instrument_id).await?;
     let climb = store::lock_climb(&mut tx, inst.id, climb_uuid).await?;
     if climb.status == "stopped" {
@@ -2106,7 +2166,7 @@ async fn climb_round(
             }
         }
         let run = run.clone();
-        store::execute_run(&mut tx, &inst, &version, &run).await?;
+        store::execute_run(&mut tx, &ctx, &inst, &version, &run).await?;
         let run = store::get_run(&mut tx, inst.id, run.id).await?;
         let state = store::settle_climb(&mut tx, &climb, &goal, &version).await?;
         store::persist_round_decisions(&mut tx, &state.settled).await?;
@@ -2453,7 +2513,7 @@ async fn climb_round(
         .await?;
         awaiting_approval = Some(signoff.id);
     } else {
-        store::execute_run(&mut tx, &inst, &version, &run).await?;
+        store::execute_run(&mut tx, &ctx, &inst, &version, &run).await?;
         let state = store::settle_climb(&mut tx, &climb, &goal, &version).await?;
         store::persist_round_decisions(&mut tx, &state.settled).await?;
         let best = store::best_of(&state.settled, &goal);
@@ -2703,4 +2763,375 @@ fn input_digests(cases: &[CaseRow]) -> Value {
         map.insert(case.id.to_string(), json!(json_sha256(&case.input)));
     }
     Value::Object(map)
+}
+
+// ── human scoring, export and audits ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanIn {
+    score: f64,
+    #[serde(default)]
+    metric: Option<String>,
+}
+
+/// `POST …/runs/{run_id}/results/{case_id}/{rep}/human` — a person scores a `pending_label` result for one human
+/// metric of the instrument. A slot that is not `pending_label` is 409 `not_pending_label`; the slot becomes `ok`
+/// with the human score in its grade map (the report then counts it).
+async fn set_human_score(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id, run_id, case_id, rep)): ApiPath<(String, String, String, String, String)>,
+    ApiJson(input): ApiJson<HumanIn>,
+) -> ApiResult<Json<Value>> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let run_uuid = id_of(&run_id, store::run_not_found)?;
+    let case_uuid = id_of(&case_id, store::case_not_found)?;
+    let rep_no: i32 = rep
+        .parse()
+        .map_err(|_| ApiError::Missing("not_found", "No result for that slot.".into()))?;
+    if !input.score.is_finite() || !(0.0..=1.0).contains(&input.score) {
+        return Err(bad(
+            "invalid_score",
+            "score must be a number between 0 and 1.",
+        ));
+    }
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let case = store::get_case(&mut tx, inst.id, case_uuid).await?;
+    let run = store::get_run(&mut tx, inst.id, run_uuid).await?;
+    let metrics = store::list_metrics(&mut tx, inst.id).await?;
+    let humans: Vec<&MetricRow> = metrics
+        .iter()
+        .filter(|m| m.grader_kind == "human")
+        .collect();
+    if humans.is_empty() {
+        return Err(ApiError::Conflict(
+            "no_human_metric",
+            "This instrument has no human metric to score.".into(),
+        ));
+    }
+    let metric = match input.metric.as_deref() {
+        Some(key) => humans
+            .iter()
+            .find(|m| m.key == key)
+            .copied()
+            .ok_or_else(|| {
+                bad(
+                    "unknown_metric",
+                    "metric must name a human metric of this instrument.",
+                )
+            })?,
+        None if humans.len() == 1 => humans[0],
+        None => {
+            return Err(bad(
+                "metric_required",
+                "This instrument has more than one human metric; name the metric to score.",
+            ));
+        }
+    };
+    let row: Option<(String, Value, Value)> = sqlx::query_as(
+        "SELECT status, grade, explanation FROM eval_case_result \
+         WHERE run_id = $1 AND case_id = $2 AND rep = $3",
+    )
+    .bind(run.id)
+    .bind(case.id)
+    .bind(rep_no)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, grade, explanation)) = row else {
+        return Err(ApiError::Missing(
+            "result_not_found",
+            "No result row for that case and rep.".into(),
+        ));
+    };
+    if status != "pending_label" {
+        return Err(ApiError::Conflict(
+            "not_pending_label",
+            format!(
+                "Only a pending_label result can be scored by a person; this slot is {status}."
+            ),
+        ));
+    }
+    let mut grade_map = grade.as_object().cloned().unwrap_or_default();
+    grade_map.insert(metric.key.clone(), json!(input.score));
+    let mut expl_map = explanation.as_object().cloned().unwrap_or_default();
+    expl_map.insert(
+        metric.key.clone(),
+        json!({"human": true, "by": j.t.caller.sub}),
+    );
+    let grade = Value::Object(grade_map);
+    let explanation = Value::Object(expl_map);
+    sqlx::query(
+        "UPDATE eval_case_result SET status = 'ok', grade = $1, explanation = $2, human_score = $3 \
+         WHERE run_id = $4 AND case_id = $5 AND rep = $6 AND status = 'pending_label'",
+    )
+    .bind(&grade)
+    .bind(&explanation)
+    .bind(input.score)
+    .bind(run.id)
+    .bind(case.id)
+    .bind(rep_no)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "eval.result.human",
+            "eval_case_result",
+            format!("{}:{}", run.id, case.id),
+        )
+        .job(&j.job_key)
+        .detail("instrument", inst.id.to_string())
+        .detail("run", run.id.to_string())
+        .detail("metric", metric.key.clone())
+        .detail("score", input.score),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "run_id": run.id,
+        "case_id": case.id,
+        "rep": rep_no,
+        "status": "ok",
+        "metric": metric.key,
+        "human_score": input.score,
+        "grade": grade,
+        "explanation": explanation,
+    })))
+}
+
+/// `GET …/runs/{run_id}/export` — the run, its results and traces as JSONL (`application/x-ndjson`). The
+/// write-only answer key is never exported; a non-approver's export omits held-out (`test`-split) results and
+/// traces and says how many it hid.
+async fn export_run(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiPath((_job, id, run_id)): ApiPath<(String, String, String)>,
+) -> ApiResult<Response> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let run_uuid = id_of(&run_id, store::run_not_found)?;
+    let can_approve = j.t.effective.has(Role::JobDesigner);
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let run = store::get_run(&mut tx, inst.id, run_uuid).await?;
+    let cases = store::list_cases(&mut tx, inst.id).await?;
+    let results = store::results_of(&mut tx, run.id).await?;
+    let traces: Vec<store::TraceRow> = sqlx::query_as(
+        "SELECT id, run_id, case_id, rep, turns, raw_output, sha256, bytes, created_at \
+         FROM eval_trace WHERE run_id = $1 ORDER BY case_id, rep",
+    )
+    .bind(run.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let case_map: std::collections::HashMap<Uuid, &CaseRow> =
+        cases.iter().map(|c| (c.id, c)).collect();
+    let mut hidden = 0_i64;
+    let mut lines: Vec<String> = Vec::new();
+    for row in &results {
+        let Some(case) = case_map.get(&row.case_id) else {
+            continue;
+        };
+        if case.split == "test" && !can_approve {
+            hidden += 1;
+            continue;
+        }
+        lines.push(
+            json!({
+                "type": "result",
+                "case_id": row.case_id,
+                "rep": row.rep,
+                "split": case.split,
+                "tags": case.tags,
+                "input": case.input,
+                "status": row.status,
+                "grade": row.grade,
+                "explanation": row.explanation,
+                "served_model": row.served_model,
+                "usage": row.usage,
+                "latency_ms": row.latency_ms,
+                "judge_usage": row.judge_usage,
+                "judge_model": row.judge_model,
+                "human_score": row.human_score,
+            })
+            .to_string(),
+        );
+    }
+    for trace in &traces {
+        let Some(case) = case_map.get(&trace.case_id) else {
+            continue;
+        };
+        if case.split == "test" && !can_approve {
+            continue;
+        }
+        lines.push(
+            json!({
+                "type": "trace",
+                "case_id": trace.case_id,
+                "rep": trace.rep,
+                "turns": trace.turns,
+                "raw_output": trace.raw_output,
+                "sha256": trace.sha256,
+                "bytes": trace.bytes,
+            })
+            .to_string(),
+        );
+    }
+    let mut all = vec![
+        json!({
+            "type": "export",
+            "format": "eval-run-export-v1",
+            "held_out_hidden": hidden,
+            "run": run.view(),
+        })
+        .to_string(),
+    ];
+    all.extend(lines);
+    let body = format!("{}\n", all.join("\n"));
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/x-ndjson; charset=utf-8".to_owned(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"eval-run-{}.jsonl\"", run.id),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditIn {
+    #[serde(default)]
+    version_id: Option<Uuid>,
+}
+
+/// `POST …/audits` — run the mechanical checklist and grader controls against the version and record the audit
+/// and its findings. The audit never edits the instrument.
+async fn start_audit(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, String)>,
+    ApiJson(input): ApiJson<AuditIn>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let version = store::resolve_version(&mut tx, &inst, input.version_id).await?;
+    let (audit_row, findings) =
+        super::audit::start(&mut tx, &inst, &version, &j.t.caller.sub).await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new("eval.audit.start", "eval_audit", audit_row.id.to_string())
+            .job(&j.job_key)
+            .detail("instrument", inst.id.to_string())
+            .detail("version", version.id.to_string())
+            .detail("findings", findings.len() as i64),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"audit": audit_row, "findings": findings})),
+    ))
+}
+
+/// `GET …/audits` — the instrument's audits, newest first.
+async fn list_audits(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiPath((_job, id)): ApiPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let audits = super::audit::list_audits(&mut tx, inst.id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "items": audits })))
+}
+
+/// `GET …/audits/{aid}` — one audit and its findings.
+async fn get_audit(
+    JobMember(j): JobMember,
+    State(st): State<AppState>,
+    ApiPath((_job, id, aid)): ApiPath<(String, String, String)>,
+) -> ApiResult<Json<Value>> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let audit_id = id_of(&aid, super::audit::audit_not_found)?;
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let audit = super::audit::get_audit(&mut tx, inst.id, audit_id).await?;
+    let findings = super::audit::findings_of(&mut tx, audit.id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "audit": audit, "findings": findings })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindingDecideIn {
+    decision: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// `POST …/audits/{aid}/findings/{fid}/decide` — a person accepts or dismisses one open finding.
+async fn decide_finding(
+    JobRequires(j, _): JobRequires<role::JobDesigner>,
+    State(st): State<AppState>,
+    ApiPath((_job, id, aid, fid)): ApiPath<(String, String, String, String)>,
+    ApiJson(input): ApiJson<FindingDecideIn>,
+) -> ApiResult<Json<Value>> {
+    let instrument_id = id_of(&id, store::instrument_not_found)?;
+    let audit_id = id_of(&aid, super::audit::audit_not_found)?;
+    let finding_id = id_of(&fid, super::audit::finding_not_found)?;
+    if !matches!(input.decision.as_str(), "accepted" | "dismissed") {
+        return Err(bad(
+            "invalid_decision",
+            "decision must be accepted or dismissed.",
+        ));
+    }
+    let note = input
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if let Some(n) = note {
+        check_len("note", "invalid_note", n, 4000)?;
+    }
+    let mut tx = j.begin(&st.db).await?;
+    let inst = store::get_instrument(&mut tx, instrument_id).await?;
+    let _audit = super::audit::get_audit(&mut tx, inst.id, audit_id).await?;
+    let row = super::audit::decide_finding(
+        &mut tx,
+        audit_id,
+        finding_id,
+        &input.decision,
+        note,
+        &j.t.caller.sub,
+    )
+    .await?;
+    audit::record(
+        &mut tx,
+        &j.t.actor(),
+        Event::new(
+            "eval.audit.finding.decide",
+            "eval_audit_finding",
+            row.id.to_string(),
+        )
+        .job(&j.job_key)
+        .detail("audit", audit_id.to_string())
+        .detail("decision", row.decision.clone()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"finding": row})))
 }

@@ -5,12 +5,14 @@
 //! every table enforce them). No function here writes a derived value: the report is built in [`super::report`]
 //! from the rows, the digest in [`super::instrument_digest`] from the rows, and spend from `usage_event`.
 //!
-//! **The subject path is one function**: [`execute_slot`]. This slice wires the built-in deterministic `scripted`
-//! subject (output from `case.input.subject_output` or the input message; deterministic failures through
-//! `subject_error` / `fail_attempts` for testing resume and failure accounting). Other subject kinds are refused
-//! at run start (`422 subject_not_wired`) and documented as the next phase.
+//! **The subject path is one function**: [`execute_slot`]. It executes the deterministic `scripted` subject
+//! (output from `case.input.subject_output` or the input message; deterministic failures through `subject_error` /
+//! `fail_attempts` for testing resume and failure accounting), an isolated test turn (`chat_turn`, through B4's
+//! probe turn) and a gate-engine replay (`gate_point`). Other subject kinds are refused at run start
+//! (`422 subject_not_wired`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -23,15 +25,26 @@ use super::climb::{
     Stopping, comparable,
 };
 use super::grade;
+use super::judge::{self, JudgeRequest};
 use super::report::{
     self, AttemptRow, CaseMeta, MetricDef, Report, ReportRun, ResultRow, UsageRow,
 };
 use super::split::{self, SplitAssignment, SplitCase};
 use super::{
-    DigestCase, DigestMetric, InstrumentDigest, SIGNAL_GATES, instrument_digest, json_sha256,
-    sha256_hex,
+    DigestCase, DigestMetric, InstrumentDigest, SIGNAL_GATES, WIRED_SUBJECT_KINDS,
+    instrument_digest, json_sha256, sha256_hex,
 };
+use crate::design::{DesignOf, Env, JobRef, case_design};
 use crate::error::{ApiError, ApiResult};
+use crate::job_design::gates::engine::{self, EvalInput, UsageBy};
+use crate::job_design::types::{EffGateQuestion, GateDecision, GatePoint};
+use crate::providers::llm::{self, Use};
+use crate::state::AppState;
+use crate::tenancy::TenantCtx;
+use crate::turn::probe::{self, ProbeOpts};
+
+/// The per-attempt budget of a `chat_turn` case's isolated probe turn (the draft-validation probe budget).
+const CHAT_TURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The largest `eval_trace.raw_output` stored (0315 CHECK: 1 MiB).
 pub const MAX_TRACE_BYTES: usize = 1_048_576;
@@ -1492,6 +1505,27 @@ pub async fn build_run_report(
 
 // ── the subject path ─────────────────────────────────────────────────────────────────────────────
 
+/// What the inline executor needs besides the rows: the app state, the caller's tenant context, the job and the
+/// acting caller. Built by the routes from `JobRequires<JobDesigner>`.
+pub struct RunCtx<'a> {
+    pub st: &'a AppState,
+    pub tenant: &'a TenantCtx,
+    pub job: &'a JobRef,
+    pub actor: &'a str,
+}
+
+/// One usage ledger row a subject or judge call made (written with `source = 'eval'` and `eval_run_id`).
+pub struct MeteredUsage {
+    pub use_: &'static str,
+    pub provider_id: String,
+    pub model: String,
+    pub funding: String,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub calls: i32,
+    pub latency_ms: i64,
+}
+
 /// A successful subject execution.
 pub struct SubjectOk {
     /// The output document the graders read.
@@ -1502,6 +1536,18 @@ pub struct SubjectOk {
     pub turns: Vec<Value>,
     /// Whether the subject stopped at its token limit.
     pub truncated: bool,
+    /// The model that served the subject (empty for the deterministic `scripted` subject).
+    pub served_model: String,
+    /// The result row's `usage` document.
+    pub usage: Value,
+    /// The slot's wall latency in milliseconds.
+    pub latency_ms: i32,
+    /// The `operation_call.id`s the turn recorded (empty for the probe, which records none).
+    pub operation_call_ids: Vec<String>,
+    /// The `gate_evaluation.id`s the run logged (empty: the eval replay writes no gate log).
+    pub gate_evaluation_ids: Vec<i64>,
+    /// The `usage_event` row the subject's model calls bill (none for `scripted`).
+    pub meter: Option<MeteredUsage>,
 }
 
 /// What executing one slot's subject produced.
@@ -1515,6 +1561,47 @@ pub enum SubjectOutcome {
         /// What happened (bounded to 2000 chars).
         message: String,
     },
+}
+
+impl SubjectOk {
+    /// The result columns carried from the subject (not the grader).
+    fn meta(&self) -> ResultMeta {
+        ResultMeta {
+            served_model: self.served_model.clone(),
+            usage: self.usage.clone(),
+            latency_ms: self.latency_ms,
+            operation_call_ids: self.operation_call_ids.clone(),
+            gate_evaluation_ids: self.gate_evaluation_ids.clone(),
+        }
+    }
+}
+
+/// What the result row carries about the subject call itself.
+struct ResultMeta {
+    served_model: String,
+    usage: Value,
+    latency_ms: i32,
+    operation_call_ids: Vec<String>,
+    gate_evaluation_ids: Vec<i64>,
+}
+
+impl Default for ResultMeta {
+    fn default() -> Self {
+        ResultMeta {
+            served_model: String::new(),
+            usage: json!({}),
+            latency_ms: 0,
+            operation_call_ids: Vec::new(),
+            gate_evaluation_ids: Vec::new(),
+        }
+    }
+}
+
+fn failed(failure_class: &'static str, message: impl Into<String>) -> SubjectOutcome {
+    SubjectOutcome::Failed {
+        failure_class,
+        message: bounded(message.into()),
+    }
 }
 
 fn bounded(text: String) -> String {
@@ -1537,29 +1624,42 @@ fn failure_class(raw: &str) -> &'static str {
 /// **The one subject entry point.** Executes one `(case, rep)` slot for `instrument` at 1-based `attempt` and
 /// `round` (the run's climb round; 0 outside a climb).
 ///
-/// This slice implements the built-in deterministic `scripted` subject:
-/// - `case.input.subject_output_by_round[<round>]` (when present for this round) else
-///   `case.input.subject_output` (any JSON value) is the answer; absent, the answer is `case.input.message`;
-/// - `case.input.subject_error = {failure_class, message}` simulates a permanent subject failure;
-/// - `case.input.fail_attempts = n` fails attempts `1..=n` with `harness` (resume succeeds on attempt `n+1`);
-/// - `case.input.truncated = true` marks the result `truncated` (counted, never averaged).
+/// - `scripted` — the deterministic test fixture:
+///   - `case.input.subject_output_by_round[<round>]` (when present for this round) else
+///     `case.input.subject_output` (any JSON value) is the answer; absent, the answer is `case.input.message`;
+///   - `case.input.subject_error = {failure_class, message}` simulates a permanent subject failure;
+///   - `case.input.fail_attempts = n` fails attempts `1..=n` with `harness` (resume succeeds on attempt `n+1`);
+///   - `case.input.truncated = true` marks the result `truncated` (counted, never averaged).
+/// - `chat_turn` — one isolated test turn through B4's probe turn on the job's test (draft) design, no writes:
+///   `case.input.message` is what the customer types; the output carries `reply`/`answer`, `citations`/`cited`,
+///   `operation_calls` (would-call / writes / ran), `handover`, `would_call`, `writes`, `ran`.
+/// - `gate_point` — a gate-engine replay over the job's effective questions in its test (draft) design:
+///   `case.input.point` (or the instrument's `entry_point`) names `P1`/`P2`/`R1`, `case.input.state` (else
+///   `case.input.message` as the P1 state string) is the state, optional `target_gate` names the deciding gate
+///   the output reports; the output carries `decision`, `gate`, `deciding`, `asked`, `called`, `model`.
 ///
-/// Every other `subject_kind` is refused at run start (`422 subject_not_wired`); it is the next phase.
+/// Every other `subject_kind` is refused at run start (`422 subject_not_wired`) and fails here too.
 pub async fn execute_slot(
+    c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
     instrument: &InstrumentRow,
     case: &CaseRow,
     attempt: i32,
     round: i32,
 ) -> SubjectOutcome {
-    if instrument.subject_kind != "scripted" {
-        return SubjectOutcome::Failed {
-            failure_class: "harness",
-            message: bounded(format!(
-                "subject kind `{}` is not wired in this slice",
-                instrument.subject_kind
-            )),
-        };
+    match instrument.subject_kind.as_str() {
+        "scripted" => scripted_slot(case, attempt, round),
+        "chat_turn" => chat_turn_slot(c, ctx, instrument, case).await,
+        "gate_point" => gate_point_slot(c, ctx, instrument, case).await,
+        other => failed(
+            "harness",
+            format!("subject kind `{other}` is not wired in this executor"),
+        ),
     }
+}
+
+/// The built-in deterministic `scripted` subject (see [`execute_slot`]).
+fn scripted_slot(case: &CaseRow, attempt: i32, round: i32) -> SubjectOutcome {
     let input = &case.input;
     if let Some(err) = input.get("subject_error").and_then(Value::as_object) {
         let class = failure_class(
@@ -1615,6 +1715,275 @@ pub async fn execute_slot(
         raw_output,
         turns,
         truncated,
+        served_model: String::new(),
+        usage: json!({}),
+        latency_ms: 0,
+        operation_call_ids: Vec::new(),
+        gate_evaluation_ids: Vec::new(),
+        meter: None,
+    })
+}
+
+/// One isolated test turn through B4's probe turn (`crate::turn::probe::probe_turn_with`) on the job's test
+/// (draft) design: read-only by default, no conversation, case or operation rows; the only ledger row is the
+/// probe's own usage (and this slot's `eval_subject` row).
+async fn chat_turn_slot(
+    c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
+    instrument: &InstrumentRow,
+    case: &CaseRow,
+) -> SubjectOutcome {
+    let Some(message) = case.input.get("message").and_then(Value::as_str) else {
+        return failed(
+            "harness",
+            "a chat_turn case input needs a `message` string".to_owned(),
+        );
+    };
+    let design = match case_design(&mut *c, ctx.job, Env::Test).await {
+        Ok(d) => d,
+        Err(e) => return failed("harness", e.to_string()),
+    };
+    let opts = ProbeOpts::new(ctx.st).with_budget(CHAT_TURN_BUDGET);
+    let started = Instant::now();
+    let probe =
+        match probe::probe_turn_with(ctx.st, ctx.tenant, ctx.job, design, message, &opts).await {
+            Ok(p) => p,
+            Err(e) => {
+                let class = if e.code() == "unavailable" {
+                    "timeout"
+                } else {
+                    "harness"
+                };
+                return failed(class, e.to_string());
+            }
+        };
+    let latency_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+    let reply = probe.reply.clone();
+    let mut operation_calls = Vec::new();
+    for op in &probe.would_call {
+        operation_calls.push(json!({"operation": op, "state": "would_call"}));
+    }
+    for op in &probe.writes {
+        operation_calls.push(json!({"operation": op, "state": "ok"}));
+    }
+    for op in &probe.ran {
+        operation_calls.push(json!({"operation": op, "state": "ok"}));
+    }
+    let output = json!({
+        "reply": probe.reply,
+        "answer": probe.reply,
+        "cited": probe.cited,
+        "citations": probe.cited,
+        "would_call": probe.would_call,
+        "writes": probe.writes,
+        "write_unsupported": probe.write_unsupported,
+        "ran": probe.ran,
+        "operation_calls": operation_calls,
+        "handover": probe.handover,
+    });
+    let raw_output = output.to_string();
+    let turns = vec![
+        json!({"role": "user", "content": message}),
+        json!({"role": "assistant", "content": reply}),
+    ];
+    let mut served_model = instrument.model_ref.clone();
+    let mut meter = None;
+    if probe.usage.calls > 0 {
+        let of = DesignOf::Draft;
+        let resolved = llm::resolve(
+            &mut *c,
+            ctx.st,
+            ctx.tenant.tenant,
+            ctx.job,
+            Use::Qualify,
+            &of,
+        )
+        .await
+        .ok()
+        .flatten();
+        let (provider_id, model, funding) = match resolved {
+            Some(r) => (
+                r.provider_id
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| r.service.clone()),
+                if r.model.trim().is_empty() {
+                    instrument.model_ref.clone()
+                } else {
+                    r.model.clone()
+                },
+                r.funding,
+            ),
+            None => (
+                "eval_chat_turn".to_owned(),
+                if instrument.model_ref.trim().is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    instrument.model_ref.clone()
+                },
+                "local_gpu",
+            ),
+        };
+        if !model.trim().is_empty() {
+            served_model = model.clone();
+        }
+        meter = Some(MeteredUsage {
+            use_: report::USE_SUBJECT,
+            provider_id,
+            model: model.trim().to_owned(),
+            funding: funding.to_owned(),
+            tokens_in: probe.usage.tokens_in,
+            tokens_out: probe.usage.tokens_out,
+            calls: i32::try_from(probe.usage.calls).unwrap_or(i32::MAX),
+            latency_ms: probe.usage.latency_ms,
+        });
+    }
+    SubjectOutcome::Ok(SubjectOk {
+        output,
+        raw_output,
+        turns,
+        truncated: false,
+        served_model,
+        usage: json!({
+            "calls": probe.usage.calls,
+            "tokens_in": probe.usage.tokens_in,
+            "tokens_out": probe.usage.tokens_out,
+            "latency_ms": probe.usage.latency_ms,
+        }),
+        latency_ms,
+        operation_call_ids: Vec::new(),
+        gate_evaluation_ids: Vec::new(),
+        meter,
+    })
+}
+
+/// A gate-engine replay over the job's effective gate questions in its test (draft) design (no gate log written).
+async fn gate_point_slot(
+    c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
+    instrument: &InstrumentRow,
+    case: &CaseRow,
+) -> SubjectOutcome {
+    let point_name = case.input.get("point").and_then(Value::as_str).or_else(|| {
+        (!instrument.entry_point.is_empty()).then_some(instrument.entry_point.as_str())
+    });
+    let point_key = point_name.map(|p| p.trim().to_ascii_uppercase());
+    let point = match point_key.as_deref() {
+        Some("P1") => GatePoint::P1,
+        Some("P2") => GatePoint::P2,
+        Some("R1") => GatePoint::R1,
+        _ => {
+            return failed(
+                "harness",
+                "a gate_point case needs `point` (P1, P2 or R1) in its input or in the instrument's entry_point",
+            );
+        }
+    };
+    let state = match case.input.get("state") {
+        Some(v) => v.clone(),
+        None => match case.input.get("message").and_then(Value::as_str) {
+            Some(m) => json!(m),
+            None => {
+                return failed(
+                    "harness",
+                    "a gate_point case needs `state` or `message` in its input",
+                );
+            }
+        },
+    };
+    let state_text = grade::as_text(&state);
+    let of = DesignOf::Draft;
+    let parts = match crate::job_design::runtime::read(
+        &mut *c,
+        ctx.st.design.as_ref(),
+        ctx.st.compiler.as_ref(),
+        ctx.job,
+        &of,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return failed("harness", e.to_string()),
+    };
+    let questions: Vec<EffGateQuestion> = parts.design.gates.questions().to_vec();
+    let started = Instant::now();
+    let run = match engine::evaluate(
+        ctx.st,
+        EvalInput {
+            tenant: ctx.tenant.tenant,
+            job: ctx.job,
+            of: &of,
+            questions: &questions,
+            point,
+            tool: None,
+            state,
+            response_context: None,
+            usage: UsageBy {
+                actor: ctx.actor,
+                activity: None,
+                conversation_id: None,
+                case_id: None,
+            },
+            log: None,
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return failed(
+                "gate_error",
+                format!("gate evaluation failed: {}", e.code()),
+            );
+        }
+    };
+    let latency_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+    let decision = match run.result.decision {
+        GateDecision::Allow => "allow",
+        GateDecision::Block => "block",
+        GateDecision::Handover => "handover",
+    };
+    let gate = case
+        .input
+        .get("target_gate")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| run.result.deciding.first().cloned())
+        .unwrap_or_default();
+    let output = json!({
+        "decision": decision,
+        "gate": gate,
+        "deciding": run.result.deciding,
+        "asked": run.asked,
+        "called": run.called,
+        "model": run.model,
+        "latency_ms": run.result.latency_ms,
+    });
+    let raw_output = output.to_string();
+    let turns = vec![
+        json!({"role": "user", "content": state_text}),
+        json!({"role": "assistant", "content": raw_output}),
+    ];
+    let served_model = run
+        .model
+        .clone()
+        .unwrap_or_else(|| instrument.model_ref.clone());
+    let usage = json!({
+        "latency_ms": run.result.latency_ms,
+        "tokens_in": run.result.input_tokens,
+        "tokens_out": run.result.output_tokens,
+    });
+    let gate_evaluation_ids = run.evaluation_id.into_iter().collect();
+    SubjectOutcome::Ok(SubjectOk {
+        output,
+        raw_output,
+        turns,
+        truncated: false,
+        served_model,
+        usage,
+        latency_ms,
+        operation_call_ids: Vec::new(),
+        gate_evaluation_ids,
+        meter: None,
     })
 }
 
@@ -1628,6 +1997,8 @@ struct GradedSlot {
     status: String,
     grade: Value,
     explanation: Value,
+    judge_usage: Option<Value>,
+    judge_model: Option<String>,
 }
 
 enum SlotGrade {
@@ -1638,32 +2009,188 @@ enum SlotGrade {
     },
 }
 
+/// The rows and slot metadata one grading pass reads.
+struct GradeInput<'a> {
+    instrument: &'a InstrumentRow,
+    prices: &'a Value,
+    case: &'a CaseRow,
+    metrics: &'a [MetricRow],
+    meta: &'a ResultMeta,
+}
+
+/// One perf metric's measured value for a slot (never graded). `source` is `grader.source`, defaulting to the
+/// metric key: `latency_ms`, `tokens_in`, `tokens_out`, `tokens`, `calls`, `cents` (priced from the version's
+/// prices; absent when the version prices no tokens), `operation_calls`, `gate_evaluations`; anything else reads
+/// a numeric field of that name from the output document or the slot usage.
+fn perf_value(source: &str, output: &Value, meta: &ResultMeta, prices: &Value) -> Option<f64> {
+    let usage_num = |k: &str| meta.usage.get(k).and_then(Value::as_f64);
+    match source {
+        "latency_ms" => Some(f64::from(meta.latency_ms)),
+        "tokens_in" => usage_num("tokens_in"),
+        "tokens_out" => usage_num("tokens_out"),
+        "tokens" => {
+            let tin = usage_num("tokens_in");
+            let tout = usage_num("tokens_out");
+            (tin.is_some() || tout.is_some()).then(|| tin.unwrap_or(0.0) + tout.unwrap_or(0.0))
+        }
+        "calls" => usage_num("calls"),
+        "cents" => {
+            let row = report::UsageRow {
+                use_: report::USE_SUBJECT.to_owned(),
+                model: meta.served_model.clone(),
+                tokens_in: usage_num("tokens_in").unwrap_or(0.0) as i64,
+                tokens_out: usage_num("tokens_out").unwrap_or(0.0) as i64,
+            };
+            let cost = report::price_usage(&[row], prices);
+            (cost.unit == "cents").then_some(cost.total)
+        }
+        "operation_calls" => output
+            .get("operation_calls")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as f64)
+            .or_else(|| {
+                (!meta.operation_call_ids.is_empty())
+                    .then_some(meta.operation_call_ids.len() as f64)
+            }),
+        "gate_evaluations" => Some(meta.gate_evaluation_ids.len() as f64),
+        other => output
+            .get(other)
+            .and_then(Value::as_f64)
+            .or_else(|| usage_num(other)),
+    }
+}
+
 /// Grade one output against every metric, sharing [`grade::grade_metric`] with the unit tests and the audit
-/// controls. A human metric parks the slot at `pending_label`; a grader error is a `grader` failure (never a
-/// zero and never a written slot).
-fn grade_output(
-    instrument: &InstrumentRow,
-    case: &CaseRow,
-    metrics: &[MetricRow],
+/// controls. A human metric parks the slot at `pending_label`; a judge metric calls the judge service the metric
+/// names (`grader.judge_service`) and meters that call (`eval_judge`); a perf metric (`grader_kind = none`) is
+/// measured into the grade map from the slot's latency, usage and output (the report's `perf` stats read it) and
+/// never graded; a grader error or a failed/malformed judge call is a `grader` failure (never a zero and never a
+/// written slot).
+async fn grade_output(
+    c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
+    run_id: Uuid,
+    input: &GradeInput<'_>,
     output: &Value,
 ) -> SlotGrade {
     let mut grade_map = serde_json::Map::new();
     let mut expl_map = serde_json::Map::new();
     let mut parked = false;
-    for metric in metrics {
+    let mut judge_calls: i64 = 0;
+    let mut judge_tokens_in: i64 = 0;
+    let mut judge_tokens_out: i64 = 0;
+    let mut judge_latency_ms: i64 = 0;
+    let mut judge_model: Option<String> = None;
+    for metric in input.metrics {
         match metric.grader_kind.as_str() {
-            "none" => continue,
+            "none" => {
+                let source = metric
+                    .grader
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(metric.key.as_str());
+                if let Some(v) = perf_value(source, output, input.meta, input.prices) {
+                    grade_map.insert(metric.key.clone(), json!(v));
+                }
+                continue;
+            }
             "human" => {
                 parked = true;
                 continue;
+            }
+            kind @ ("rubric" | "pairwise" | "gate_judge") => {
+                if let Err(e) = grade::check_judge_not_subject(
+                    grade::judge_model_of(&metric.grader),
+                    &input.instrument.model_ref,
+                ) {
+                    return SlotGrade::Failed {
+                        failure_class: "grader",
+                        message: bounded(e.to_string()),
+                    };
+                }
+                let req = JudgeRequest {
+                    metric_key: &metric.key,
+                    grader_kind: &metric.grader_kind,
+                    grader: &metric.grader,
+                    rubric: metric.rubric.as_deref(),
+                    input: &input.case.input,
+                    expected: input.case.expected.as_ref(),
+                    output,
+                    subject_model: &input.instrument.model_ref,
+                };
+                let outcome = match judge::invoke(
+                    c,
+                    ctx.st,
+                    ctx.tenant.tenant,
+                    ctx.job,
+                    Some(ctx.actor),
+                    &req,
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return SlotGrade::Failed {
+                            failure_class: "grader",
+                            message: bounded(e.to_string()),
+                        };
+                    }
+                };
+                let meter = MeteredUsage {
+                    use_: report::USE_JUDGE,
+                    provider_id: outcome.provider_id.clone(),
+                    model: outcome.model.clone(),
+                    funding: outcome.funding.to_owned(),
+                    tokens_in: outcome.usage.tokens_in,
+                    tokens_out: outcome.usage.tokens_out,
+                    calls: 1,
+                    latency_ms: outcome.usage.latency_ms,
+                };
+                if let Err(e) =
+                    insert_usage(c, input.instrument.job_id, run_id, ctx.actor, &meter).await
+                {
+                    return SlotGrade::Failed {
+                        failure_class: "harness",
+                        message: bounded(e.to_string()),
+                    };
+                }
+                judge_calls += 1;
+                judge_tokens_in += meter.tokens_in;
+                judge_tokens_out += meter.tokens_out;
+                judge_latency_ms += meter.latency_ms;
+                judge_model = Some(outcome.model.clone());
+                match grade::grade_metric(
+                    &metric.key,
+                    kind,
+                    &metric.grader,
+                    input.case.expected.as_ref(),
+                    output,
+                    &input.instrument.model_ref,
+                    Some(outcome.verdict),
+                ) {
+                    Ok(Some(g)) => {
+                        grade_map.insert(metric.key.clone(), json!(g.score));
+                        expl_map.insert(metric.key.clone(), g.detail);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return SlotGrade::Failed {
+                            failure_class: "grader",
+                            message: bounded(e.to_string()),
+                        };
+                    }
+                }
             }
             kind => match grade::grade_metric(
                 &metric.key,
                 kind,
                 &metric.grader,
-                case.expected.as_ref(),
+                input.case.expected.as_ref(),
                 output,
-                &instrument.model_ref,
+                &input.instrument.model_ref,
+                None,
             ) {
                 Ok(Some(g)) => {
                     grade_map.insert(metric.key.clone(), json!(g.score));
@@ -1684,6 +2211,15 @@ fn grade_output(
         status: status.to_owned(),
         grade: Value::Object(grade_map),
         explanation: Value::Object(expl_map),
+        judge_usage: (judge_calls > 0).then(|| {
+            json!({
+                "calls": judge_calls,
+                "tokens_in": judge_tokens_in,
+                "tokens_out": judge_tokens_out,
+                "latency_ms": judge_latency_ms,
+            })
+        }),
+        judge_model,
     })
 }
 
@@ -1743,16 +2279,50 @@ async fn upsert_trace(
     Ok(())
 }
 
+/// Write one `usage_event` row for the eval ledger (`source = 'eval'`, `eval_run_id = run_id`). The tenant comes
+/// from the connection's scope (`app_current_tenant()`).
+async fn insert_usage(
+    c: &mut PgConnection,
+    job_id: Uuid,
+    run_id: Uuid,
+    actor: &str,
+    m: &MeteredUsage,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO usage_event (job_id, event_key, source, \"use\", actor, provider_id, model, funding, \
+                tokens_in, tokens_out, calls, latency_ms, eval_run_id) \
+         VALUES ($1, $2, 'eval', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(job_id)
+    .bind(Uuid::now_v7())
+    .bind(m.use_)
+    .bind(actor)
+    .bind(&m.provider_id)
+    .bind(&m.model)
+    .bind(&m.funding)
+    .bind(m.tokens_in.max(0))
+    .bind(m.tokens_out.max(0))
+    .bind(m.calls.max(0))
+    .bind(m.latency_ms.max(0))
+    .bind(run_id)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
 async fn insert_result(
     c: &mut PgConnection,
     run_id: Uuid,
     case_id: Uuid,
     rep: i32,
     slot: &GradedSlot,
+    meta: &ResultMeta,
 ) -> ApiResult<()> {
     sqlx::query(
-        "INSERT INTO eval_case_result (run_id, case_id, rep, status, grade, explanation) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ON CONSTRAINT eval_case_result_slot DO NOTHING",
+        "INSERT INTO eval_case_result (run_id, case_id, rep, status, grade, explanation, served_model, usage, \
+                latency_ms, operation_call_ids, gate_evaluation_ids, judge_usage, judge_model) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         ON CONFLICT ON CONSTRAINT eval_case_result_slot DO NOTHING",
     )
     .bind(run_id)
     .bind(case_id)
@@ -1760,6 +2330,13 @@ async fn insert_result(
     .bind(&slot.status)
     .bind(&slot.grade)
     .bind(&slot.explanation)
+    .bind(&meta.served_model)
+    .bind(&meta.usage)
+    .bind(meta.latency_ms)
+    .bind(&meta.operation_call_ids)
+    .bind(&meta.gate_evaluation_ids)
+    .bind(&slot.judge_usage)
+    .bind(&slot.judge_model)
     .execute(&mut *c)
     .await?;
     Ok(())
@@ -1770,16 +2347,18 @@ async fn insert_result(
 /// next attempt number and the failed attempt stays in `eval_attempt_error`.
 pub async fn execute_run(
     c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
     instrument: &InstrumentRow,
     version: &VersionRow,
     run: &RunRow,
 ) -> ApiResult<()> {
-    if instrument.subject_kind != "scripted" {
+    if !WIRED_SUBJECT_KINDS.contains(&instrument.subject_kind.as_str()) {
         return Err(ApiError::Unprocessable(
             "subject_not_wired",
             format!(
-                "subject kind `{}` is not wired in this slice; only the built-in `scripted` subject executes here.",
-                instrument.subject_kind
+                "subject kind `{}` is not wired in this executor; wired kinds are {}.",
+                instrument.subject_kind,
+                WIRED_SUBJECT_KINDS.join(", ")
             ),
         ));
     }
@@ -1833,7 +2412,7 @@ pub async fn execute_run(
             .fetch_one(&mut *c)
             .await?;
             let attempt = max_attempt + 1;
-            match execute_slot(instrument, case, attempt, run.round).await {
+            match execute_slot(c, ctx, instrument, case, attempt, run.round).await {
                 SubjectOutcome::Failed {
                     failure_class,
                     message,
@@ -1855,8 +2434,19 @@ pub async fn execute_run(
                         .await?;
                         continue;
                     }
+                    if let Some(meter) = &subject.meter {
+                        insert_usage(c, instrument.job_id, run.id, ctx.actor, meter).await?;
+                    }
+                    let meta = subject.meta();
                     upsert_trace(c, run.id, case.id, rep, &subject).await?;
-                    match grade_output(instrument, case, &metrics, &subject.output) {
+                    let input = GradeInput {
+                        instrument,
+                        prices: &version.prices,
+                        case,
+                        metrics: &metrics,
+                        meta: &meta,
+                    };
+                    match grade_output(c, ctx, run.id, &input, &subject.output).await {
                         SlotGrade::Failed {
                             failure_class,
                             message,
@@ -1876,7 +2466,7 @@ pub async fn execute_run(
                             if subject.truncated && slot.status == "ok" {
                                 slot.status = "truncated".to_owned();
                             }
-                            insert_result(c, run.id, case.id, rep, &slot).await?;
+                            insert_result(c, run.id, case.id, rep, &slot, &meta).await?;
                         }
                     }
                 }
@@ -1914,7 +2504,9 @@ pub struct RegradeSlot {
 /// new run — **no subject call**. Slots with no stored trace record a `harness` attempt instead of a result.
 pub async fn execute_regrade(
     c: &mut PgConnection,
+    ctx: &RunCtx<'_>,
     instrument: &InstrumentRow,
+    prices: &Value,
     source_run: &RunRow,
     run: &RunRow,
     slots: &[RegradeSlot],
@@ -1963,8 +2555,36 @@ pub async fn execute_regrade(
         .bind(bytes)
         .execute(&mut *c)
         .await?;
+        let source_meta: Option<(String, Value, i32, Vec<String>, Vec<i64>)> = sqlx::query_as(
+            "SELECT served_model, usage, latency_ms, operation_call_ids, gate_evaluation_ids \
+             FROM eval_case_result WHERE run_id = $1 AND case_id = $2 AND rep = $3",
+        )
+        .bind(source_run.id)
+        .bind(slot.source_case_id)
+        .bind(slot.rep)
+        .fetch_optional(&mut *c)
+        .await?;
+        let meta = match source_meta {
+            Some((served_model, usage, latency_ms, operation_call_ids, gate_evaluation_ids)) => {
+                ResultMeta {
+                    served_model,
+                    usage,
+                    latency_ms,
+                    operation_call_ids,
+                    gate_evaluation_ids,
+                }
+            }
+            None => ResultMeta::default(),
+        };
         let output = output_of(&raw_output);
-        match grade_output(instrument, &slot.target_case, &metrics, &output) {
+        let input = GradeInput {
+            instrument,
+            prices,
+            case: &slot.target_case,
+            metrics: &metrics,
+            meta: &meta,
+        };
+        match grade_output(c, ctx, run.id, &input, &output).await {
             SlotGrade::Failed {
                 failure_class,
                 message,
@@ -1981,7 +2601,15 @@ pub async fn execute_regrade(
                 .await?;
             }
             SlotGrade::Graded(slot_result) => {
-                insert_result(c, run.id, slot.target_case.id, slot.rep, &slot_result).await?;
+                insert_result(
+                    c,
+                    run.id,
+                    slot.target_case.id,
+                    slot.rep,
+                    &slot_result,
+                    &meta,
+                )
+                .await?;
             }
         }
     }
@@ -2005,6 +2633,43 @@ pub async fn execute_regrade(
 }
 
 // ── climbs ───────────────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta() -> ResultMeta {
+        ResultMeta {
+            served_model: "m1".into(),
+            usage: json!({"calls": 1, "tokens_in": 1000, "tokens_out": 500, "latency_ms": 42}),
+            latency_ms: 42,
+            operation_call_ids: vec!["op-1".into()],
+            gate_evaluation_ids: vec![7],
+        }
+    }
+
+    #[test]
+    fn perf_values_read_latency_tokens_cents_and_counts() {
+        let m = meta();
+        let prices = json!({"m1": {"in_cents_per_1k": 1.0, "out_cents_per_1k": 2.0}});
+        let out = json!({"operation_calls": [{"operation": "order.read", "state": "ok"}]});
+        assert_eq!(perf_value("latency_ms", &out, &m, &prices), Some(42.0));
+        assert_eq!(perf_value("tokens_in", &out, &m, &prices), Some(1000.0));
+        assert_eq!(perf_value("tokens_out", &out, &m, &prices), Some(500.0));
+        assert_eq!(perf_value("tokens", &out, &m, &prices), Some(1500.0));
+        assert_eq!(perf_value("calls", &out, &m, &prices), Some(1.0));
+        assert_eq!(perf_value("cents", &out, &m, &prices), Some(2.0));
+        assert_eq!(perf_value("cents", &out, &m, &json!({})), None);
+        assert_eq!(perf_value("operation_calls", &out, &m, &prices), Some(1.0));
+        assert_eq!(perf_value("gate_evaluations", &out, &m, &prices), Some(1.0));
+        assert_eq!(
+            perf_value("custom", &json!({"custom": 3.5}), &m, &prices),
+            Some(3.5)
+        );
+        assert_eq!(perf_value("missing", &out, &m, &prices), None);
+    }
+}
 
 /// What a climb start inserts.
 pub struct NewClimb<'a> {

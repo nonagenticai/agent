@@ -70,6 +70,8 @@ pub const TENANT: &[&str] = &[
     "erp.entry.delete",           // 0299 (platform ERP management: collection, env; never values)
     "erp.entry.upsert",           // 0299 (platform ERP management: collection, env; never values)
     "erp.install",                // 0299 (the tenant's platform-erp system)
+    "eval.audit.finding.decide",  // 0316 eval audit (a person's decision on one finding)
+    "eval.audit.start",           // 0316 eval audit (checklist + controls, ids only)
     "eval.case.create",           // 0315 eval platform (ids only, never input or the answer key)
     "eval.case.delete",
     "eval.case.import",
@@ -83,6 +85,7 @@ pub const TENANT: &[&str] = &[
     "eval.metric.create",
     "eval.metric.delete",
     "eval.metric.update",
+    "eval.result.human", // 0316 human score on a pending_label result
     "eval.run.regrade",
     "eval.run.start",
     "eval.signoff.decide",

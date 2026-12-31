@@ -297,6 +297,9 @@ pub const CLASSES: &[(&str, Class)] = &[
     ("eval_trace", Class::Tenant),
     ("eval_signoff", Class::Tenant),
     ("eval_climb", Class::Tenant),
+    // 0316 eval audit: append-only audit rows and findings a person decides
+    ("eval_audit", Class::Tenant),
+    ("eval_audit_finding", Class::Tenant),
     // 0299 (platform ERP): the tenant's commerce records (RLS, agent_app + agent_runtime CRUD)
     ("erp_party", Class::Tenant),
     ("erp_offering", Class::Tenant),

@@ -6,9 +6,10 @@
 //!
 //! Modules:
 //! - [`store`] — the SQL data plane and the inline run executor (the subject path is one function,
-//!   [`store::execute_slot`], supporting the built-in deterministic `scripted` subject);
+//!   [`store::execute_slot`], supporting `scripted`, `chat_turn` and `gate_point`);
 //! - [`grade`] — pure deterministic graders and the shared strict judge-verdict parser;
-//! - [`judge`] — rubric/pairwise judge prompts, prompt hashes and the judge-is-not-the-subject guard;
+//! - [`judge`] — rubric/pairwise judge prompts, prompt hashes, the judge-is-not-the-subject guard and the live
+//!   judge call ([`judge::invoke`]);
 //! - [`split`] — the deterministic, stratified, locked train/test split;
 //! - [`report`] — the derived report (mean-of-means, exclusions, noise floor, 95% CI, per-tag/split, cost);
 //! - [`climb`] — the pure hillclimb core (keep/revert, stopping, triage, comparability, McNemar, delta floor);
@@ -23,6 +24,7 @@
 //!   which resolves a person's JWT only; a service token never resolves a `TenantCtx`.
 //! - **One implementation of each pure rule** is shared by the runner, the report, the audit controls and climb.
 
+pub mod audit;
 pub mod climb;
 pub mod grade;
 pub mod judge;
@@ -46,7 +48,7 @@ pub fn json_sha256(value: &Value) -> String {
     sha256_hex(value.to_string().as_bytes())
 }
 
-/// The `eval_instrument.subject_kind` vocabulary (0315 CHECK). Only `scripted` is executed by this slice.
+/// The `eval_instrument.subject_kind` vocabulary (0315 CHECK).
 pub const SUBJECT_KINDS: [&str; 7] = [
     "scripted",
     "chat_turn",
@@ -56,6 +58,16 @@ pub const SUBJECT_KINDS: [&str; 7] = [
     "knowledge_retrieval",
     "release",
 ];
+
+/// The subject kinds the run executor can execute: the deterministic `scripted` fixture, an isolated test turn
+/// (`chat_turn`) and a gate-engine replay (`gate_point`). The rest (`prompt`, `instructions`,
+/// `knowledge_retrieval`, `release`) are honestly refused at run start with `422 subject_not_wired`.
+pub const WIRED_SUBJECT_KINDS: [&str; 3] = ["scripted", "chat_turn", "gate_point"];
+
+/// Whether the run executor can execute `subject_kind`.
+pub fn subject_wired(kind: &str) -> bool {
+    WIRED_SUBJECT_KINDS.contains(&kind)
+}
 
 /// The gates a run start requires (approved at the current digest).
 pub const SIGNAL_GATES: [&str; 2] = ["eval_inputs", "eval_grading"];

@@ -4,9 +4,9 @@
 //!   inline runner, the unit tests and the audit controls (an oracle answering with the answer key scores 1, the
 //!   null control — an empty answer — scores 0). A grader that cannot decide returns a [`GradingError`], which the
 //!   runner records as a `grader` attempt failure — **never a zero**.
-//! - Judge graders (`rubric`, `pairwise`, `gate_judge`) validate the judge model is not the subject model, then in
-//!   this slice return [`GradingError::JudgeNotWired`]: the prompts, hashes, verdict parser and guards are here and
-//!   unit-tested; the live decision-model call is the next phase (docs/plans/agent-eval-platform.md).
+//! - Judge graders (`rubric`, `pairwise`, `gate_judge`) validate the judge model is not the subject model and turn
+//!   the validated verdict ([`super::judge::invoke`]) into a score; a call that did not run has no verdict, which
+//!   is a [`GradingError::JudgeNotWired`] failure, never a zero.
 //! - Human graders park (`status = pending_label`), excluded from every mean and reported apart.
 //! - `eval_metric.grader.field` is a dotted path into the subject's output document; absent means the whole output.
 //! - Grade detail never echoes the answer key: the key is write-only and the result's `grade`/`explanation` are
@@ -540,11 +540,12 @@ pub fn grade_deterministic(
 
 /// Grade one metric by its `grader_kind`.
 ///
-/// `rubric`/`pairwise`/`gate_judge` first check the judge model is not the subject model (the guard), then return
-/// [`GradingError::JudgeNotWired`] in this slice: the grader is defined and hashed into the instrument digest, but
-/// the live judge call is a later phase. `human` returns [`GradingError::Misconfigured`] only when called through
-/// the wrong path — the runner parks human metrics as `pending_label` before grading. `none` is a perf metric and
-/// has no grade.
+/// `rubric`/`pairwise`/`gate_judge` first check the judge model is not the subject model (the guard), then turn
+/// the judge's validated `verdict` into a [`Grade`]. `verdict` is `None` when the caller did not run the judge call
+/// ([`GradingError::JudgeNotWired`], kept for unit tests of the guard); the runner always supplies the live
+/// verdict ([`super::judge::invoke`]). `human` returns [`GradingError::Misconfigured`] only when called through the
+/// wrong path — the runner parks human metrics as `pending_label` before grading. `none` is a perf metric and has
+/// no grade.
 pub fn grade_metric(
     key: &str,
     grader_kind: &str,
@@ -552,13 +553,22 @@ pub fn grade_metric(
     expected: Option<&Value>,
     output: &Value,
     subject_model: &str,
+    verdict: Option<JudgeVerdict>,
 ) -> Result<Option<Grade>, GradingError> {
     match grader_kind {
         "deterministic" => grade_deterministic(key, grader, expected, output).map(Some),
         "rubric" | "pairwise" | "gate_judge" => {
-            let judge_model = grader.get("model").and_then(Value::as_str);
-            check_judge_not_subject(judge_model, subject_model)?;
-            Err(GradingError::JudgeNotWired)
+            check_judge_not_subject(judge_model_of(grader), subject_model)?;
+            match verdict {
+                Some(v) => Ok(Some(Grade {
+                    score: v.score,
+                    detail: serde_json::json!({
+                        "check": grader_kind,
+                        "explanation": v.explanation,
+                    }),
+                })),
+                None => Err(GradingError::JudgeNotWired),
+            }
         }
         "human" => Err(GradingError::Misconfigured {
             why: "a human metric parks the slot; it is never graded by a machine",
@@ -568,6 +578,16 @@ pub fn grade_metric(
             why: "unknown grader_kind",
         }),
     }
+}
+
+/// The judge model a judge metric names: `grader.model`, else `grader.judge_model`.
+pub fn judge_model_of(grader: &Value) -> Option<&str> {
+    grader
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| grader.get("judge_model").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
 }
 
 #[cfg(test)]
@@ -924,19 +944,37 @@ mod tests {
     }
 
     #[test]
-    fn a_judge_may_not_be_the_subject_and_the_judge_path_is_not_wired() {
+    fn a_judge_may_not_be_the_subject_and_a_supplied_verdict_becomes_a_grade() {
         let rubric = json!({"check": "rubric", "model": "model-a"});
         assert_eq!(
-            grade_metric("q", "rubric", &rubric, None, &json!("x"), "model-a"),
+            grade_metric("q", "rubric", &rubric, None, &json!("x"), "model-a", None),
             Err(GradingError::JudgeIsSubject {
                 judge: "model-a".into(),
                 subject: "model-a".into()
             })
         );
         assert_eq!(
-            grade_metric("q", "rubric", &rubric, None, &json!("x"), "model-b"),
+            grade_metric("q", "rubric", &rubric, None, &json!("x"), "model-b", None),
             Err(GradingError::JudgeNotWired)
         );
+        let verdict = JudgeVerdict {
+            score: 0.75,
+            explanation: "names the rubric line".into(),
+        };
+        let graded = grade_metric(
+            "q",
+            "rubric",
+            &json!({"check": "rubric", "judge_model": "model-b"}),
+            None,
+            &json!("x"),
+            "model-a",
+            Some(verdict),
+        )
+        .expect("graded")
+        .expect("a score");
+        assert_eq!(graded.score, 0.75);
+        assert_eq!(graded.detail["check"], json!("rubric"));
+        assert_eq!(graded.detail["explanation"], json!("names the rubric line"));
         assert!(matches!(
             grade_metric(
                 "q",
@@ -944,7 +982,8 @@ mod tests {
                 &json!({"check": "rubric"}),
                 None,
                 &json!("x"),
-                "model-b"
+                "model-b",
+                None
             ),
             Err(GradingError::Misconfigured { .. })
         ));
@@ -955,14 +994,18 @@ mod tests {
                 &json!({"check": "exact"}),
                 Some(&json!("x")),
                 &json!("x"),
-                "m"
+                "m",
+                None
             )
             .expect("graded")
             .is_some()
         );
         assert_eq!(
-            grade_metric("q", "none", &json!({}), None, &json!("x"), "m").expect("perf"),
+            grade_metric("q", "none", &json!({}), None, &json!("x"), "m", None).expect("perf"),
             None
         );
+        assert_eq!(judge_model_of(&json!({"judge_model": "jm"})), Some("jm"));
+        assert_eq!(judge_model_of(&json!({"model": "m"})), Some("m"));
+        assert_eq!(judge_model_of(&json!({})), None);
     }
 }

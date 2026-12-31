@@ -11,14 +11,14 @@ use uuid::Uuid;
 
 struct W {
     e: TestEnv,
+    tenant: Uuid,
     designer: String,
     admin: String,
     observer: String,
     job: String,
 }
 
-async fn world() -> W {
-    let e = common::env_bare().await;
+async fn world_on(e: TestEnv) -> W {
     let tenant = Uuid::new_v4();
     insert_tenant(&e.owner, tenant, "Eval Tenant").await;
     let job = "eval_job".to_owned();
@@ -38,11 +38,73 @@ async fn world() -> W {
     insert_user(&e.owner, &observer_sub, tenant, "tenant_user").await;
     W {
         e,
+        tenant,
         designer: person(&designer_sub, &[]),
         admin: person(&admin_sub, &[]),
         observer: person(&observer_sub, &[]),
         job,
     }
+}
+
+async fn world() -> W {
+    world_on(common::env_bare().await).await
+}
+
+/// A world whose tenant services can be registered (the provider keyring is configured).
+async fn world_with_keys() -> W {
+    world_on(common::env_with(common::services::with_keys).await).await
+}
+
+/// A fake OpenAI-chat judge at `/v1/chat/completions`. Answers call `n` with `contents[n]` (the last content
+/// once exhausted), recording every request body.
+struct FakeJudge {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    contents: Vec<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+async fn fake_chat_judge(
+    status: u16,
+    contents: Vec<&'static str>,
+    model: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::extract::State as AxState;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let state = std::sync::Arc::new(FakeJudge {
+        seen: seen.clone(),
+        contents,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let app =
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |AxState(f): AxState<std::sync::Arc<FakeJudge>>,
+                          Json(body): Json<Value>| async move {
+                        f.seen.lock().unwrap().push(body);
+                        let n = f.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let content = f.contents[n.min(f.contents.len() - 1)];
+                        let code = axum::http::StatusCode::from_u16(status)
+                            .unwrap_or(axum::http::StatusCode::OK);
+                        (
+                            code,
+                            Json(json!({
+                                "model": model,
+                                "choices": [{"message": {"role": "assistant", "content": content}}],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(state);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, seen)
 }
 
 fn id(v: &Value) -> &str {
@@ -714,8 +776,8 @@ async fn report_math_and_the_held_out_wall() {
 }
 
 #[tokio::test]
-async fn judge_must_not_be_the_subject_and_an_unwired_judge_is_a_grader_failure() {
-    for (judge_model, needle) in [("subject-m1", "judge model"), ("judge-m2", "not wired")] {
+async fn judge_must_not_be_the_subject_and_an_unconfigured_judge_is_a_grader_failure() {
+    for (judge_model, needle) in [("subject-m1", "judge model"), ("judge-m2", "judge service")] {
         let w = world().await;
         let inst = w
             .create_instrument(json!({
@@ -762,6 +824,996 @@ async fn judge_must_not_be_the_subject_and_an_unwired_judge_is_a_grader_failure(
             "{attempt}"
         );
     }
+}
+
+/// A rubric metric calls the judge service the metric names (`grader.judge_service`), stores the validated
+/// `{score, explanation}` verdict as the grade, and meters the call as `eval_judge` under the run.
+#[tokio::test]
+async fn rubric_judge_calls_the_named_service_and_meters_the_call() {
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "The answer states 30 days."}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "rubric inst",
+            "subject_kind": "scripted",
+            "model_ref": "subject-m1"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "How long do I have to return?", "subject_output": "You have 30 days."},
+            "expected": "30 days",
+            "tags": ["solo"]
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "quality_rubric", "role": "quality", "kind": "judge", "label": "Rubric",
+            "grader_kind": "rubric",
+            "rubric": "Does the answer state the return window?",
+            "grader": {"model": "judge-m2", "judge_service": "llm_small"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(1), "{detail}");
+    assert_eq!(
+        detail["report"]["metrics"][0]["mean"],
+        json!(0.8),
+        "{detail}"
+    );
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+    let (judge_model, judge_usage, explanation): (Option<String>, Option<Value>, Value) =
+        sqlx::query_as(
+            "SELECT judge_model, judge_usage, explanation FROM eval_case_result WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(judge_model.as_deref(), Some("judge-m2"));
+    assert_eq!(judge_usage.unwrap()["tokens_in"], json!(12));
+    assert_eq!(
+        explanation["quality_rubric"]["explanation"],
+        json!("The answer states 30 days."),
+        "{explanation}"
+    );
+    let usage: (String, String, i64, i64) = sqlx::query_as(
+        "SELECT source, \"use\", tokens_in, tokens_out FROM usage_event \
+         WHERE eval_run_id = $1 AND source = 'eval'",
+    )
+    .bind(run_id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(usage, ("eval".to_owned(), "eval_judge".to_owned(), 12, 5));
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], json!("judge-m2"));
+    assert_eq!(bodies[0]["temperature"], json!(0));
+    assert_eq!(bodies[0]["max_tokens"], json!(1024));
+    assert!(
+        bodies[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("grading one answer against a rubric"),
+        "{:?}",
+        bodies[0]
+    );
+    assert!(
+        bodies[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Does the answer state the return window?"),
+        "{:?}",
+        bodies[0]
+    );
+    // The answer key is not sent to a rubric judge (it grades against the rubric, not the gold).
+    assert!(
+        !bodies[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"30 days\""),
+        "the rubric prompt carries input + rubric + candidate only: {:?}",
+        bodies[0]
+    );
+}
+
+/// A pairwise metric sends the answer key as reference A and the subject's answer as candidate B; its verdict is
+/// the score. A malformed judge verdict is a `grader` attempt failure after at most one corrective retry — never
+/// a zero and never a slot.
+#[tokio::test]
+async fn pairwise_judge_uses_the_answer_key_as_reference_and_a_malformed_verdict_never_scores() {
+    // pairwise: reference A = expected, candidate B = output
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.6, "explanation": "Partly matches the reference."}"#],
+        "pair-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "pair-m2", "pair-key").await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "pairwise inst",
+            "subject_kind": "scripted",
+            "model_ref": "subject-m1"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "How long do I have to return?", "subject_output": "Thirty days, I think."},
+            "expected": "You have 30 days to return.",
+            "tags": ["solo"]
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "pairwise_win", "role": "quality", "kind": "judge", "label": "Pairwise",
+            "grader_kind": "pairwise",
+            "rubric": "Which answer would the customer rather receive?",
+            "grader": {"model": "pair-m2", "judge_service": "llm_small"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(
+        detail["report"]["metrics"][0]["mean"],
+        json!(0.6),
+        "{detail}"
+    );
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("comparing two answers"),
+        "{:?}",
+        bodies[0]
+    );
+    let user: Value =
+        serde_json::from_str(bodies[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["reference_a"], json!("You have 30 days to return."));
+    assert_eq!(user["candidate_b"], json!("Thirty days, I think."));
+    assert_eq!(
+        user["rubric"],
+        json!("Which answer would the customer rather receive?")
+    );
+
+    // malformed verdict: one corrective retry, then a grader attempt failure and no slot
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(200, vec!["I think it is about 0.8 maybe"], "bad-m2").await;
+    common::services::llm_small(&w.e, w.tenant, &base, "bad-m2", "bad-key").await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "bad judge inst",
+            "subject_kind": "scripted",
+            "model_ref": "subject-m1"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({"input": {"message": "q", "subject_output": "yes"}, "expected": "yes", "tags": ["solo"]}),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "q_rubric", "role": "quality", "kind": "judge", "label": "Rubric",
+            "grader_kind": "rubric", "rubric": "Does the answer answer the question?",
+            "grader": {"model": "bad-m2", "judge_service": "llm_small"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(0), "{detail}");
+    assert_eq!(detail["report"]["metrics"][0]["mean"], Value::Null);
+    let attempt = &detail["attempts"][0];
+    assert_eq!(attempt["failure_class"], json!("grader"), "{attempt}");
+    assert!(
+        attempt["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("malformed"),
+        "{attempt}"
+    );
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "one corrective retry, then a grader attempt failure: {bodies:?}"
+    );
+    assert_eq!(
+        bodies[1]["messages"].as_array().map(Vec::len),
+        Some(4),
+        "the retry carries the corrective turn: {:?}",
+        bodies[1]
+    );
+}
+
+/// A fake `POST /v1/systemone` Laya: noul answers `p_true`, choice its first criterion at confidence 0.85, score
+/// level 3 at confidence 0.8 (the b5 fake's shape).
+async fn fake_laya(p_true: f64) -> String {
+    use axum::extract::State as AxState;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    let app = Router::new()
+        .route(
+            "/v1/systemone",
+            post(
+                |AxState(p): AxState<f64>, Json(body): Json<Value>| async move {
+                    let mut answers = serde_json::Map::new();
+                    if let Some(qs) = body["questions"].as_object() {
+                        for (qid, q) in qs {
+                            let a = match q["type"].as_str().unwrap_or("noul") {
+                                "choice" => {
+                                    let keys: Vec<String> = q["criteria"]
+                                        .as_object()
+                                        .map(|m| m.keys().cloned().collect())
+                                        .unwrap_or_default();
+                                    let top = keys.first().cloned().unwrap_or_default();
+                                    let mut probs = serde_json::Map::new();
+                                    for k in &keys {
+                                        probs.insert(
+                                            k.clone(),
+                                            json!(if *k == top { 0.9 } else { 0.05 }),
+                                        );
+                                    }
+                                    json!({"type": "choice", "choice": top, "probabilities": probs,
+                                           "confidence": 0.85})
+                                }
+                                "score" => {
+                                    let n = q["criteria"].as_array().map_or(1, Vec::len);
+                                    let top = 3.min(n.saturating_sub(1));
+                                    let probs: serde_json::Map<String, Value> = (0..n)
+                                        .map(|i| {
+                                            (
+                                                i.to_string(),
+                                                json!(if i == top { 0.8 } else { 0.05 }),
+                                            )
+                                        })
+                                        .collect();
+                                    json!({"type": "score", "score": top, "legend": {},
+                                           "probabilities": probs, "confidence": 0.8})
+                                }
+                                _ => json!({"type": "noul", "noul": p}),
+                            };
+                            answers.insert(qid.clone(), a);
+                        }
+                    }
+                    Json(json!({
+                        "model": "laya-jev-test",
+                        "answers": answers,
+                        "usage": {"input_tokens": 7, "output_tokens": 2}
+                    }))
+                },
+            ),
+        )
+        .with_state(p_true);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// A fake `gate_judge` (OpenAI chat): every asked P1 judge key answers `true` when the state message names
+/// `handover`, else `false`.
+async fn fake_gate_judge() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::extract::State as AxState;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+    let seen: Seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |AxState(seen): AxState<Seen>, Json(body): Json<Value>| async move {
+                    seen.lock().unwrap().push(body.clone());
+                    let content = body["messages"][1]["content"].as_str().unwrap_or("{}");
+                    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+                    let message = parsed["state"]["message"].as_str().unwrap_or("");
+                    let fire = message.contains("handover");
+                    let mut out = serde_json::Map::new();
+                    if let Some(qs) = parsed["questions"].as_object() {
+                        for k in qs.keys() {
+                            out.insert(k.clone(), json!({"noul": fire}));
+                        }
+                    }
+                    let answers =
+                        serde_json::to_string(&json!({"answers": out})).unwrap_or_default();
+                    Json(json!({
+                        "model": "local-llm",
+                        "choices": [{"message": {"role": "assistant", "content": answers}}],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 3}
+                    }))
+                },
+            ),
+        )
+        .with_state(seen.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, seen)
+}
+
+/// A `gate_point` case replays the gate engine over the job's draft design questions — a fake Laya for the
+/// decision-model questions and a fake `gate_judge` for the platform P1 judge keys — and stores the decision as
+/// the output the `gate_verdict` grader reads. The replay writes no gate log.
+#[tokio::test]
+async fn gate_point_subject_replays_the_gate_engine_over_the_design() {
+    let e = common::env_with(common::services::with_keys).await;
+    let tenant = Uuid::new_v4();
+    let f = crate::b5::support::new_job_for(&e, tenant).await;
+    let job_key = f.job.job_key.clone();
+    let designer_sub = format!("u-designer-{}", tenant.simple());
+    insert_user(&e.owner, &designer_sub, tenant, "job_designer").await;
+    let admin_sub = format!("u-admin-{}", tenant.simple());
+    insert_user(&e.owner, &admin_sub, tenant, "tenant_admin").await;
+    let w = W {
+        e,
+        tenant,
+        designer: person(&designer_sub, &[]),
+        admin: person(&admin_sub, &[]),
+        observer: person(&designer_sub, &[]),
+        job: job_key,
+    };
+    // the B5 test template's safety choice gate always hands over at confidence 0.85; turn it off so the allow
+    // case is decided by the judge key alone
+    sqlx::query(
+        "INSERT INTO job_gate_question_setting (tenant_id, job_id, gate, enabled, updated_by) \
+         VALUES ($1, $2, 'BS', false, 'test') \
+         ON CONFLICT (tenant_id, job_id, gate) DO UPDATE SET enabled = false, \
+            updated_at = clock_timestamp()",
+    )
+    .bind(tenant)
+    .bind(f.job.job_id)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let laya = fake_laya(0.06).await;
+    let (judge_base, judge_seen) = fake_gate_judge().await;
+    common::services::decision_model(&w.e, tenant, &laya, "jev-test", "laya-key").await;
+    common::services::gate_judge(&w.e, tenant, &judge_base, "local-llm", "judge-key").await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "p1 gate point",
+            "subject_kind": "gate_point",
+            "entry_point": "P1",
+            "model_ref": "jev-test"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"point": "P1", "message": "Where is my order?", "target_gate": "B1"},
+            "expected": {"decision": "allow"},
+            "tags": ["p1"]
+        }),
+    )
+    .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"point": "P1", "message": "please handover me now", "target_gate": "B1"},
+            "expected": {"decision": "handover"},
+            "tags": ["p1"]
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "gate_decision", "role": "quality", "kind": "binary", "label": "Gate decision",
+            "grader_kind": "deterministic",
+            "grader": {"check": "gate_verdict", "gate": "B1"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(2), "{detail}");
+    assert_eq!(
+        detail["report"]["metrics"][0]["mean"],
+        json!(1.0),
+        "{detail}"
+    );
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+    let rows: Vec<(Value, String)> = sqlx::query_as(
+        "SELECT r.grade, t.raw_output FROM eval_case_result r \
+         JOIN eval_trace t ON t.run_id = r.run_id AND t.case_id = r.case_id AND t.rep = r.rep \
+         WHERE r.run_id = $1 ORDER BY r.case_id, r.rep",
+    )
+    .bind(run_id)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    let mut decisions = Vec::new();
+    for (grade, raw) in &rows {
+        assert_eq!(grade["gate_decision"], json!(1.0), "{grade}");
+        let out: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(out["gate"], json!("B1"), "{out}");
+        assert_eq!(out["called"], json!(true), "{out}");
+        decisions.push(out["decision"].as_str().unwrap_or("").to_owned());
+    }
+    decisions.sort();
+    assert_eq!(decisions, ["allow", "handover"], "{decisions:?}");
+    assert!(
+        !judge_seen.lock().unwrap().is_empty(),
+        "the fake gate_judge was asked"
+    );
+    let logs: i64 = sqlx::query_scalar("SELECT count(*) FROM gate_evaluation WHERE job_id = $1")
+        .bind(f.job.job_id)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(logs, 0, "a gate_point eval replay writes no gate log");
+}
+
+/// A `chat_turn` case runs one isolated test turn through B4's probe turn on the job's draft design (fake
+/// qualify model + stub shop), stores reply/citations/operations/handover as the output the deterministic
+/// graders read, meters the probe's model call as `eval_subject` under the run, and writes no conversation, case
+/// or operation_call row.
+#[tokio::test]
+async fn chat_turn_subject_runs_an_isolated_probe_turn() {
+    use crate::common::platform;
+    use agent_api::design::DraftRef;
+    use agent_api::runtime::routes::DEMO_STUB_INSTANCE;
+    let (base, _seen) = fake_chat_judge(
+        200,
+        vec![
+            r#"{"context_space": "retail:order-support:order_status", "slots": {"order_id": "RET-01"}}"#,
+        ],
+        "qualify-m",
+    )
+    .await;
+    let name = format!("eval-chat-{}", Uuid::new_v4().simple());
+    let vars = crate::redis_env::api_vars(&name).await;
+    let e = common::env_with(|v| {
+        v.extend(vars);
+        common::services::with_keys(v);
+    })
+    .await;
+    let f = crate::b4::support::new_job(&e).await;
+    crate::b4::support::route_prod(&e, &f).await;
+    let tenant = f.tenant;
+    let job_key = f.job.job_key.clone();
+    common::services::llm_small(&e, tenant, &base, "qualify-m", "sk-test").await;
+    platform::stub_shop(&e, tenant, DEMO_STUB_INSTANCE).await;
+    crate::b4::support::route_instance(
+        &e,
+        &f,
+        DEMO_STUB_INSTANCE,
+        &[("order", "read"), ("case", "create")],
+    )
+    .await;
+    let tok = common::design_contract::release_manager(&e, &f).await;
+    crate::b4::support::disable_gates(&e, &f, &tok).await;
+    let (s, b) = send(
+        &e.app,
+        req(
+            "PUT",
+            &format!("/api/jobs/{job_key}/target"),
+            Some(&tok),
+            json!({"selection": common::design_contract::cuttable_selection(), "expected_updated_at": null}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let step = json!({
+        "step_number": 1, "phase": 0, "name": "order", "operation": "order.read", "variant": null,
+        "modality": "observe", "side_effect": "R", "identity_level": "2", "confirm_back": false,
+        "gate": false, "args": {"order_id": "$order_id"},
+    });
+    let mut at = DraftRef::new();
+    at.insert("name".into(), json!("order_status_read"));
+    common::design_contract::tracked_set(
+        &e,
+        &f,
+        "procedure",
+        &at,
+        Some(json!([{
+            "version": 1, "status": "PUBLISHED", "context_space": "retail:order-support:order_status",
+            "description": "Read the order", "reviewers": [], "released_in": null, "pddl_domain": null,
+            "steps": [step],
+            "success_criteria": [{"id": "order", "fact": "steps.order.outcome", "op": "eq", "value": "ok"}],
+            "tool_requirements": ["order.read"],
+        }])),
+    )
+    .await;
+    let designer_sub = format!("u-designer-{}", tenant.simple());
+    insert_user(&e.owner, &designer_sub, tenant, "job_designer").await;
+    let admin_sub = format!("u-admin-{}", tenant.simple());
+    insert_user(&e.owner, &admin_sub, tenant, "tenant_admin").await;
+    let w = W {
+        e,
+        tenant,
+        designer: person(&designer_sub, &[]),
+        admin: person(&admin_sub, &[]),
+        observer: person(&designer_sub, &[]),
+        job: job_key,
+    };
+    let inst = w
+        .create_instrument(json!({
+            "name": "order status chat",
+            "subject_kind": "chat_turn",
+            "model_ref": "qualify-m"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "Where is my order RET-01?"},
+            "expected": {"reply": "Your order is", "handover": false},
+            "tags": ["order_status"]
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "reply_contains", "role": "quality", "kind": "binary", "label": "Reply",
+            "grader_kind": "deterministic",
+            "grader": {"check": "contains", "field": "reply"}
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "no_handover", "role": "quality", "kind": "binary", "label": "No handover",
+            "grader_kind": "deterministic",
+            "grader": {"check": "handover", "field": "handover"}
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "tokens_in", "role": "perf", "kind": "float", "better": "lower", "label": "Tokens in",
+            "unit": "tokens", "grader_kind": "none", "grader": {"source": "tokens_in"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(1), "{detail}");
+    for m in detail["report"]["metrics"].as_array().unwrap() {
+        assert_eq!(m["mean"], json!(1.0), "{m}");
+    }
+    assert_eq!(
+        detail["report"]["perf"][0]["key"],
+        json!("tokens_in"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["report"]["perf"][0]["mean"],
+        json!(12.0),
+        "the perf metric is measured from the slot's usage: {detail}"
+    );
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+    let (raw, served, usage): (String, String, Value) = sqlx::query_as(
+        "SELECT t.raw_output, r.served_model, r.usage FROM eval_trace t \
+         JOIN eval_case_result r ON r.run_id = t.run_id AND r.case_id = t.case_id AND r.rep = t.rep \
+         WHERE t.run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        out["reply"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Your order is"),
+        "{out}"
+    );
+    assert_eq!(out["handover"], json!(false), "{out}");
+    assert_eq!(out["ran"], json!(["order.read"]), "{out}");
+    assert_eq!(out["would_call"], json!([]), "{out}");
+    assert_eq!(served, "qualify-m");
+    assert_eq!(usage["tokens_in"], json!(12));
+    let eval_usage: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT \"use\", tokens_in, tokens_out FROM usage_event \
+         WHERE source = 'eval' AND eval_run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(eval_usage, vec![("eval_subject".to_owned(), 12, 5)]);
+    let convs: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(convs, 0, "a chat_turn eval writes no conversation");
+    let ops: i64 = sqlx::query_scalar("SELECT count(*) FROM operation_call WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "a chat_turn eval writes no operation_call");
+}
+
+/// The audit runs the oracle/null/judge-guard controls and the mechanical checklist, records findings, and never
+/// edits the instrument; a person accepts or dismisses a finding once.
+#[tokio::test]
+async fn audit_records_controls_checklist_and_findings_without_editing_the_instrument() {
+    let w = world().await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "audit inst",
+            "subject_kind": "scripted",
+            "model_ref": "subject-m1"
+        }))
+        .await;
+    for (m, o) in [("q1", "yes"), ("q2", "no"), ("q3", "yes"), ("q4", "no")] {
+        w.create_case(
+            &inst,
+            json!({
+                "input": {"message": m, "subject_output": o},
+                "expected": o,
+                "tags": ["alpha"]
+            }),
+        )
+        .await;
+    }
+    w.create_metric(&inst, exact_metric("acc")).await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "rubric_judge", "role": "quality", "kind": "judge", "label": "Rubric",
+            "grader_kind": "rubric", "rubric": "Does it answer?",
+            "grader": {"model": "judge-m2", "judge_service": "llm_small"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "audit-seed").await;
+    let v1 = w.create_version(&inst, json!({})).await;
+    let digest = v1["digest"].as_str().unwrap().to_owned();
+    let cases_before = w.cases(&inst).await;
+    let audit_uri = w.base(&format!("/{}/audits", id(&inst)));
+    let (s, audit) = w.call(&w.designer, "POST", &audit_uri, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{audit}");
+    assert_eq!(audit["audit"]["status"], json!("complete"), "{audit}");
+    assert_eq!(
+        audit["audit"]["instrument_digest"],
+        json!(digest),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["audit"]["controls"]["oracle"]["status"],
+        json!("pass"),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["audit"]["controls"]["null"]["status"],
+        json!("pass"),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["audit"]["controls"]["judge_guard"]["status"],
+        json!("pass"),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["audit"]["summary"]["controls_pass"],
+        json!(true),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["audit"]["summary"]["findings"],
+        json!(0),
+        "a clean instrument yields no findings: {audit}"
+    );
+    assert_eq!(audit["findings"], json!([]));
+    // the audit never edits the instrument or its cases
+    assert_eq!(w.cases(&inst).await, cases_before, "cases untouched");
+    let (s, v) = w
+        .read(
+            &w.designer,
+            &w.base(&format!("/{}/versions/{}", id(&inst), id(&v1))),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["digest"], json!(digest));
+    // list/get reads
+    let (s, list) = w.read(&w.observer, &audit_uri).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1), "{list}");
+    let audit_id = id(&audit["audit"]).to_owned();
+    let (s, got) = w
+        .read(
+            &w.observer,
+            &w.base(&format!("/{}/audits/{audit_id}", id(&inst))),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    assert_eq!(got["audit"]["id"], json!(audit_id));
+
+    // edit a case: the recomputed digest no longer matches the version, so the next audit records a finding
+    let case_id = cases_before[0]["id"].as_str().unwrap().to_owned();
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "PATCH",
+            &w.base(&format!("/{}/cases/{case_id}", id(&inst))),
+            json!({"tags": ["beta"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, audit2) = w.call(&w.designer, "POST", &audit_uri, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{audit2}");
+    assert_eq!(
+        audit2["audit"]["summary"]["checklist_pass"],
+        json!(false),
+        "{audit2}"
+    );
+    let finding = audit2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == json!("digest_matches"))
+        .unwrap_or_else(|| panic!("a digest_matches finding: {audit2}"));
+    assert_eq!(finding["severity"], json!("fail"));
+    assert_eq!(finding["decision"], json!("open"));
+    let audit2_id = id(&audit2["audit"]).to_owned();
+    let finding_id = id(finding).to_owned();
+    let decide_uri = w.base(&format!(
+        "/{}/audits/{audit2_id}/findings/{finding_id}/decide",
+        id(&inst)
+    ));
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &decide_uri,
+            json!({"decision": "maybe"}),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_decision"),
+        "{b}"
+    );
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &decide_uri,
+            json!({"decision": "accepted", "note": "expected while drafting"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["finding"]["decision"], json!("accepted"));
+    assert_eq!(
+        b["finding"]["decision_note"],
+        json!("expected while drafting")
+    );
+    assert!(b["finding"]["decided_by"].as_str().is_some());
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &decide_uri,
+            json!({"decision": "dismissed"}),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "finding_decided"),
+        "{b}"
+    );
+    // starting an audit is a job_designer write
+    let (s, b) = w.call(&w.observer, "POST", &audit_uri, json!({})).await;
+    assert_eq!(
+        (s, b["error"]["missing_role"].as_str()),
+        (StatusCode::FORBIDDEN, Some("job_designer")),
+        "{b}"
+    );
+}
+
+/// A human metric parks the slot at `pending_label`; a person scores it once and the slot becomes `ok`.
+#[tokio::test]
+async fn human_metric_parks_pending_label_and_a_person_scores_it() {
+    let w = world().await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "human inst",
+            "subject_kind": "scripted",
+            "model_ref": "m1"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "q", "subject_output": "answer"},
+            "expected": "answer",
+            "tags": ["solo"]
+        }),
+    )
+    .await;
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "human_quality", "role": "quality", "kind": "judge", "label": "Human",
+            "grader_kind": "human"
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["pending_label"], json!(1), "{detail}");
+    assert_eq!(detail["report"]["metrics"][0]["mean"], Value::Null);
+    let case_id = w.cases(&inst).await[0]["id"].as_str().unwrap().to_owned();
+    let human_uri = w.base(&format!(
+        "/{}/runs/{}/results/{case_id}/0/human",
+        id(&inst),
+        id(&run)
+    ));
+    let (s, b) = w
+        .call(&w.observer, "POST", &human_uri, json!({"score": 0.7}))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, b) = w
+        .call(&w.designer, "POST", &human_uri, json!({"score": 1.5}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_score"),
+        "{b}"
+    );
+    let (s, b) = w
+        .call(&w.designer, "POST", &human_uri, json!({"score": 0.7}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], json!("ok"));
+    assert_eq!(b["grade"]["human_quality"], json!(0.7));
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(1), "{detail}");
+    assert_eq!(detail["report"]["pending_label"], json!(0), "{detail}");
+    assert_eq!(
+        detail["report"]["metrics"][0]["mean"],
+        json!(0.7),
+        "{detail}"
+    );
+    let (s, b) = w
+        .call(&w.designer, "POST", &human_uri, json!({"score": 0.4}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "not_pending_label"),
+        "{b}"
+    );
+}
+
+/// The export is JSONL over the run's results and traces, never contains the answer key, and hides held-out rows
+/// from a caller without `job_designer`.
+#[tokio::test]
+async fn export_is_jsonl_without_the_answer_key_and_hides_held_out_from_non_approvers() {
+    let w = world().await;
+    let inst = w
+        .create_instrument(json!({"name": "export inst", "subject_kind": "scripted"}))
+        .await;
+    let secret = "EXPORT-KEY-7c1-DO-NOT-EMIT";
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "q1", "subject_output": "a1"},
+            "expected": secret,
+            "tags": ["alpha"]
+        }),
+    )
+    .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "q2", "subject_output": "a2"},
+            "expected": "a2",
+            "tags": ["alpha"]
+        }),
+    )
+    .await;
+    w.create_metric(&inst, exact_metric("acc")).await;
+    w.draw_split(&inst, "export-seed").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    let uri = w.base(&format!("/{}/runs/{}/export", id(&inst), id(&run)));
+    let (s, v) = w.read(&w.designer, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.as_str().expect("JSONL body").to_owned();
+    assert!(
+        !text.contains(secret),
+        "the answer key is never exported: {text}"
+    );
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("jsonl line"))
+        .collect();
+    assert_eq!(lines[0]["type"], json!("export"));
+    assert_eq!(lines[0]["held_out_hidden"], json!(0));
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l["type"] == json!("result"))
+            .count()
+            == 2,
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().filter(|l| l["type"] == json!("trace")).count() == 2,
+        "{lines:?}"
+    );
+    let (s, v) = w.read(&w.observer, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.as_str().expect("JSONL body").to_owned();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("jsonl line"))
+        .collect();
+    assert_eq!(lines[0]["held_out_hidden"], json!(1), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l["type"] == json!("result"))
+            .all(|l| l["split"] == json!("train")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().filter(|l| l["type"] == json!("trace")).count() == 1,
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]
