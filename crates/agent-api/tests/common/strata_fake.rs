@@ -153,6 +153,16 @@ pub struct Mock {
     pub leaves: Vec<Uuid>,
     /// (tenant, `JobView` JSON).
     pub jobs: Vec<(Uuid, Value)>,
+    /// Crawl / sitemap job id → the pages it held or kept (`GET …/removals` `pages`).
+    pub removals: HashMap<String, Vec<Value>>,
+    /// Job id → the item keys approved and not yet removed; the job's next read carries them out.
+    pub approved: HashMap<String, Vec<String>>,
+    /// How many times an approved removal fails before it succeeds.
+    pub removals_fail: u32,
+    /// A strata_ingest without `/api/ingest/jobs/{id}/removals`: a bare 404.
+    pub no_removals: bool,
+    /// strata_rag, where strata_ingest deletes the documents of approved removals.
+    pub rag: Option<Shared>,
     /// (tenant, `ReingestCopyJob` JSON; strata_ingest #13). Tests move `state` / `missing_originals` themselves.
     pub reingest_jobs: Vec<(Uuid, Value)>,
     /// (tenant, every part of a multipart `POST /api/ingest/jobs` in the order received; PK T6b), refused ones
@@ -517,6 +527,7 @@ pub async fn start() -> StrataFake {
     }));
     let ingest: Shared = Arc::new(Mutex::new(Mock {
         svc: Some(Svc::Ingest),
+        rag: Some(rag.clone()),
         ..Mock::default()
     }));
     let rag_url = serve(rag.clone()).await;
@@ -2100,6 +2111,50 @@ fn known_leaf(g: &Mock, store: Uuid) -> bool {
     g.leaves.is_empty() || g.leaves.contains(&store)
 }
 
+/// Carries out what was approved for job `i`, as the job's further `retract` step does.
+fn retract_approved(g: &mut Mock, i: usize) {
+    let id = g.jobs[i].1["id"].as_str().unwrap_or("").to_string();
+    let waits = matches!(g.jobs[i].1["status"].as_str(), Some("queued" | "running"));
+    if !waits || !g.approved.contains_key(&id) {
+        return;
+    }
+    if g.removals_fail > 0 {
+        g.removals_fail -= 1;
+        g.jobs[i].1["status"] = json!("failed");
+        return;
+    }
+    let keys = g.approved.remove(&id).unwrap_or_default();
+    let (gone, stay): (Vec<Value>, Vec<Value>) = g
+        .removals
+        .remove(&id)
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|p| keys.iter().any(|k| p["item_key"] == json!(k)));
+    g.removals.insert(id, stay);
+    if let Some(rag) = &g.rag {
+        lock(rag)
+            .documents
+            .retain(|(_, d)| !gone.iter().any(|p| p["document_id"] == d["id"]));
+    }
+    g.jobs[i].1["status"] = json!("completed");
+}
+
+/// strata_ingest's `newer_run`: another crawl or sitemap of the source and store that is newer or has not ended.
+fn newer_run(g: &Mock, i: usize) -> bool {
+    let run = &g.jobs[i].1;
+    g.jobs.iter().enumerate().any(|(n, (_, j))| {
+        n != i
+            && j["store_id"] == run["store_id"]
+            && j["meta"]["source_id"] == run["meta"]["source_id"]
+            && matches!(j["source"]["kind"].as_str(), Some("crawl" | "sitemap"))
+            && (n > i
+                || matches!(
+                    j["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest(
     g: &mut Mock,
@@ -2312,6 +2367,7 @@ fn ingest(
                 return err(404, "not_found", "not found");
             };
             if m == "GET" {
+                retract_approved(g, i);
                 return ok(200, g.jobs[i].1.clone());
             }
             let job = g.jobs[i].1.clone();
@@ -2339,6 +2395,47 @@ fn ingest(
             ok(
                 200,
                 json!({"job_id": job["id"], "status": "deleted", "deleted_jobs": 1, "deleted_objects": 0, "document_ids": job["document_ids"], "documents": "retained"}),
+            )
+        }
+        ("GET" | "POST", ["api", "ingest", "jobs", _, "removals"]) if g.no_removals => empty(404),
+        (m @ ("GET" | "POST"), ["api", "ingest", "jobs", id, "removals"]) => {
+            let Some(i) = job_idx(g, tenant, id) else {
+                return err(404, "not_found", "not found");
+            };
+            if g.jobs[i].1["status"] != "completed" {
+                return err(409, "conflict", "conflict: the job is not completed");
+            }
+            let pages = g.removals.get(*id).cloned().unwrap_or_default();
+            if m == "GET" {
+                return ok(
+                    200,
+                    json!({"job_id": id, "newer_run": newer_run(g, i), "total": pages.len(), "pages": pages,
+                           "next": null}),
+                );
+            }
+            let keys: Vec<String> =
+                serde_json::from_value(b["item_keys"].clone()).unwrap_or_default();
+            if keys.is_empty() || keys.len() > 1000 {
+                return ingest_bad("`item_keys` names 1 to 1000 pages");
+            }
+            if newer_run(g, i) {
+                return err(409, "newer_run", "a newer run exists");
+            }
+            if !keys
+                .iter()
+                .all(|k| pages.iter().any(|p| p["item_key"] == json!(k)))
+            {
+                return err(409, "not_held", "not held or kept by this run");
+            }
+            let n = keys.len();
+            g.approved.insert((*id).to_string(), keys);
+            g.jobs[i].1["status"] = json!("running");
+            if let Some(steps) = g.jobs[i].1["steps"].as_array_mut() {
+                steps.push(json!({"kind": "retract", "key": "approved-1", "status": "queued", "attempt": 0}));
+            }
+            ok(
+                202,
+                json!({"job_id": id, "status": "running", "to_remove": n}),
             )
         }
         ("POST", ["api", "ingest", "jobs", id, action @ ("cancel" | "retry")]) => {

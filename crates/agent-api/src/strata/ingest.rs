@@ -92,6 +92,66 @@ pub async fn retry(http: &reqwest::Client, p: &Plane<'_>, id: Uuid) -> ApiResult
     Ok(r.body)
 }
 
+/// A page a crawl or sitemap left in the knowledge without having found it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Removal {
+    pub item_key: String,
+    pub url: String,
+    pub title: Option<String>,
+    pub document_id: Uuid,
+    /// `held`, `unclaimed` or `other_walk`.
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemovalsPage {
+    newer_run: bool,
+    pages: Vec<Removal>,
+    next: Option<String>,
+}
+
+/// `GET /api/ingest/jobs/{id}/removals?after=`, every page: the pages completed crawl or sitemap job `id` left for a
+/// person to decide about, and whether a newer run makes that impossible. 409 `conflict` unless it is `completed`. A
+/// strata_ingest without this route answers a bare 404, which is 503 `unavailable` here.
+pub async fn removals(
+    http: &reqwest::Client,
+    p: &Plane<'_>,
+    id: Uuid,
+) -> ApiResult<(bool, Vec<Removal>)> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let qs = query_string(&[("after", after)]);
+        let path = format!("/api/ingest/jobs/{id}/removals{qs}");
+        let r = p
+            .call("list_removals", Method::GET, &path)
+            .send(http)
+            .await?;
+        let page: RemovalsPage = p.decode("list_removals", r.body)?;
+        all.extend(page.pages);
+        if page.next.is_none() {
+            return Ok((page.newer_run, all));
+        }
+        after = page.next;
+    }
+}
+
+/// `POST /api/ingest/jobs/{id}/removals` `{item_keys}` (1..=1000) → 202: job `id` runs again until these pages are out
+/// of strata_rag and forgotten. All or nothing: 409 `newer_run`, `not_held`, `conflict` (not `completed`).
+pub async fn approve_removals(
+    http: &reqwest::Client,
+    p: &Plane<'_>,
+    id: Uuid,
+    item_keys: &[String],
+) -> ApiResult<()> {
+    let path = format!("/api/ingest/jobs/{id}/removals");
+    p.call("approve_removals", Method::POST, &path)
+        .json(json!({ "item_keys": item_keys }))
+        .send(http)
+        .await?;
+    Ok(())
+}
+
 /// `POST /api/ingest/jobs/{id}/cancel` → the view (`cancelled` / `cancelling`); 409 `conflict` once ended.
 pub async fn cancel(http: &reqwest::Client, p: &Plane<'_>, id: Uuid) -> ApiResult<Value> {
     let path = format!("/api/ingest/jobs/{id}/cancel");

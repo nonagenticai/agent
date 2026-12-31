@@ -125,7 +125,9 @@ export function tablePreview(
 	};
 }
 
-export const REPLACE_PARTS: { key: keyof ReplaceReport; label: string; hint: string }[] = [
+type ReplacePart = 'deleted' | 'already_gone' | 'kept_shared' | 'failed';
+
+export const REPLACE_PARTS: { key: ReplacePart; label: string; hint: string }[] = [
 	{
 		key: 'deleted',
 		label: 'Deleted',
@@ -144,7 +146,7 @@ export const REPLACE_PARTS: { key: keyof ReplaceReport; label: string; hint: str
 	},
 ];
 
-export const replaceCount = (r: ReplaceReport, key: keyof ReplaceReport) =>
+export const replaceCount = (r: ReplaceReport, key: ReplacePart) =>
 	key === 'failed' ? r.failed.length : r[key];
 
 /** "Replaced 1 older document · 1 kept · 1 could not be deleted (retried on the next completed run)". */

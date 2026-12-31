@@ -51,8 +51,9 @@ const page = (id: string, over: Partial<LeftPage> = {}): LeftPage => ({
 	title: `Page ${id}`,
 	source: `https://help.example.nl/${id}`,
 	added_at: '2026-12-01T10:00:00Z',
-	why: 'not_delivered',
+	why: 'held',
 	store: null,
+	removable: true,
 	...over,
 });
 const detail = (left: LeftPage[], over: Partial<SourceRun> = {}): SourceRunDetail => ({
@@ -60,6 +61,7 @@ const detail = (left: LeftPage[], over: Partial<SourceRun> = {}): SourceRunDetai
 	ingest_jobs: [],
 	documents: [],
 	left_pages: left,
+	left_blocked: null,
 });
 const settle = async () => {
 	for (let i = 0; i < 4; i++) {
@@ -119,6 +121,17 @@ describe('left pages of a run', () => {
 		expect(screen.getByTestId('removed-pages').textContent).toContain('1 page removed');
 	});
 
+	it('shows the pages without a remove action, and why, when ingest takes no removal', async () => {
+		const stuck = page('b', { why: 'not_delivered', removable: false });
+		api.sourceRun.mockResolvedValue({ ...detail([stuck]), left_blocked: 'unavailable' });
+		await show(true);
+		const box = within(screen.getByTestId('left-pages'));
+		expect(box.getByText('Page b')).toBeTruthy();
+		expect(box.getByText('Pages cannot be removed right now')).toBeTruthy();
+		expect(box.queryByRole('checkbox')).toBeNull();
+		expect(box.queryByRole('button')).toBeNull();
+	});
+
 	it('sends a long selection in parts', async () => {
 		const many = Array.from({ length: 1001 }, (_, i) => page(`p${i}`));
 		api.sourceRun.mockResolvedValue(detail(many));
@@ -136,8 +149,12 @@ describe('left pages of a run', () => {
 		const base = { total: 1, by_status: {} };
 		expect(leftNotices(null, [])).toEqual([]);
 		expect(leftSummary(run({ pages: base }))).toBe('');
-		const capped = leftNotices({ ...base, complete: false }, [page('a')]);
-		expect(capped[0]!.text).toContain('not have been looked at');
+		const capped = leftNotices(
+			{ ...base, complete: false },
+			[page('a', { why: 'not_delivered' })],
+			'unavailable',
+		);
+		expect(capped[1]!.text).toContain('not have been looked at');
 		const titles = leftNotices(base, [
 			page('a', { why: 'untracked' }),
 			page('b', { why: 'other_store', store: 'Old' }),

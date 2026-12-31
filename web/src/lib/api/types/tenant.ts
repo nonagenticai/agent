@@ -976,6 +976,8 @@ export interface ReplaceReport {
 	failed: string[];
 	/** Pages that wait for a person (`SourceRunDetail.left_pages`); absent when none. */
 	to_review?: number;
+	/** A removal request that is still going on after a minute: its number of pages. */
+	pending?: number;
 }
 
 /** A crawl's or sitemap's pages. */
@@ -990,20 +992,28 @@ export interface RunPages {
 	complete?: boolean;
 }
 
-/** Why a page waits for a person: the run did not deliver it, strata_ingest does not know it, it came from an earlier
- * crawl of a source that now lists URLs, or it is in the store the source used before. */
-export type LeftWhy = 'not_delivered' | 'untracked' | 'earlier_crawl' | 'other_store';
+/** Why a page waits for a person: strata_ingest held its removal, or no crawl (`unclaimed`) or only another one
+ * (`other_walk`) found it before; the run did not deliver it (`not_delivered`: strata_ingest does not say why);
+ * strata_ingest does not know it; it came from an earlier crawl of a source that now lists URLs; or it is in the store
+ * the source used before. */
+export type LeftWhy =
+	'held' | 'unclaimed' | 'other_walk' | 'not_delivered' | 'untracked' | 'earlier_crawl' | 'other_store';
 
-/** A page still in the knowledge that a person may remove. */
+export type LeftBlocked = 'newer_run' | 'busy' | 'unavailable';
+
+/** A page that waits for a person. */
 export interface LeftPage {
 	/** The strata_rag document id. */
 	id: string;
 	title: string;
 	source: string;
-	added_at: Iso;
+	/** Null: already deleted from the knowledge; strata_ingest has yet to forget it. */
+	added_at: Iso | null;
 	why: LeftWhy;
 	/** `other_store`: that store's label. */
 	store: string | null;
+	/** `removeSourcePages` takes it. */
+	removable: boolean;
 }
 
 export interface SourceRun {
@@ -1033,6 +1043,8 @@ export interface SourceRunDetail {
 	documents: KnowledgeDocument[];
 	/** Pages that wait for a person, on the source's newest run that saw its pages; else empty. */
 	left_pages: LeftPage[];
+	/** Why strata_ingest takes no removal now. */
+	left_blocked: LeftBlocked | null;
 }
 
 export interface SourceSample {

@@ -323,7 +323,7 @@ fn crawl_of(w: &W, name: &str) -> Value {
 impl W {
     /// One ended run of crawl source `id`, as strata_ingest leaves it: its page job delivered `new` (stamped with the
     /// run in strata_rag, an unchanged page too), the parent names `rest` (the known pages it did not deliver) and
-    /// carries `meta` and the `output` of its `retract` step. The run as listed.
+    /// carries `meta` and the `output` of its `retract` step; `rest` is what it held or kept. The run as listed.
     async fn crawl_run(
         &self,
         id: &str,
@@ -350,6 +350,13 @@ impl W {
         let child = Uuid::new_v4().to_string();
         {
             let mut g = lock(&self.fake.ingest);
+            let reason = if meta["held"].is_object() {
+                "held"
+            } else {
+                "unclaimed"
+            };
+            let waiting = rest.iter().map(|d| left_page(d, reason)).collect();
+            g.removals.insert(parent.clone(), waiting);
             let p = g
                 .jobs
                 .iter_mut()
@@ -374,6 +381,16 @@ impl W {
         let now = self.runs(id).await["items"][0].clone();
         assert_eq!(now["id"], run["id"]);
         now
+    }
+
+    /// The item keys of every approval sent to strata_ingest.
+    fn approvals(&self) -> Vec<Value> {
+        self.fake
+            .ingest_requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/removals"))
+            .map(|r| r.body["item_keys"].clone())
+            .collect()
     }
 
     /// A second leaf bound to its own strata store: its agent id.
@@ -910,6 +927,15 @@ async fn orphaned_run_without_jobs_fails_on_read() {
     assert_eq!(now["error"]["code"], "run_orphaned");
 }
 
+/// A page as strata_ingest lists it (`GET …/removals`).
+fn left_page(doc: &str, reason: &str) -> Value {
+    json!({"item_key": page_key(doc), "url": page_key(doc), "title": doc, "document_id": doc, "reason": reason})
+}
+
+fn page_key(doc: &str) -> String {
+    format!("https://help.example.nl/{doc}")
+}
+
 // ---- crawl and sitemap: strata_ingest removes, a person decides about the rest -----------------------------------------
 
 #[tokio::test]
@@ -1031,6 +1057,12 @@ async fn approving_removes_the_picked_pages_and_no_others() {
     );
     assert!(w.has_doc(&a) && !w.has_doc(&b) && !w.has_doc(&c) && w.has_doc(&d));
     assert_eq!(w.ingest_creates().len(), creates, "no new crawl");
+    // strata_ingest removes and forgets them, so no later run holds them again
+    assert!(w.rag_calls("DELETE", "/").is_empty(), "not deleted here");
+    assert_eq!(
+        w.approvals(),
+        [json!(sorted(&[&page_key(&b), &page_key(&c)]))]
+    );
     let detail = w.run_detail(&id, &run).await;
     assert_eq!(left_ids(&detail), sorted(&[&d]));
     assert_eq!(detail["run"]["documents"], 2);
@@ -1051,19 +1083,129 @@ async fn approving_removes_the_picked_pages_and_no_others() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let detail = w.run_detail(&id, &run).await;
     assert!(detail["run"]["pages"].get("held").is_none(), "{detail}");
-    // strata_ingest still counts the removed pages; there is nothing left to decide, so the run does not say so
-    let held = json!({"held": {"known": 4, "to_remove": 3}});
-    let next = w
+}
+
+#[tokio::test]
+async fn a_page_deleted_by_hand_is_approved_so_that_ingest_forgets_it() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    lock(&w.fake.rag)
+        .documents
+        .retain(|(_, d)| d["id"].as_str() != Some(b.as_str()));
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), [b.clone()]);
+    assert!(detail["left_pages"][0]["added_at"].is_null());
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(
+        (s, r),
+        (
+            StatusCode::OK,
+            json!({"deleted": 0, "already_gone": 1, "kept_shared": 0, "failed": []})
+        )
+    );
+    assert_eq!(w.approvals(), [json!([page_key(&b)])]);
+    assert!(left_ids(&w.run_detail(&id, &run).await).is_empty());
+}
+
+#[tokio::test]
+async fn without_the_ingest_route_pages_are_shown_but_not_removed() {
+    let w = world().await;
+    lock(&w.fake.ingest).no_removals = true;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b) = (doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))
+        .await;
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), [b.clone()]);
+    assert_eq!(detail["left_pages"][0]["removable"], false);
+    assert_eq!(detail["left_blocked"], "unavailable");
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "removal_unavailable"),
+        "{e}"
+    );
+    assert!(w.has_doc(&b) && w.rag_calls("DELETE", "/").is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_removal_is_resumed() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b, c) = (doc_id(), doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b, &c], &[], json!({}), json!({"removed": 0}))
+        .await;
+    let kept = json!({"kept": {"unclaimed": 2, "other_walks": 0}});
+    let run = w
+        .crawl_run(&id, &[&a], &[&b, &c], kept, json!({"removed": 0}))
+        .await;
+    // more failures than one request resumes: nothing is reported as removed
+    lock(&w.fake.ingest).removals_fail = 3;
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!((s, &r["failed"]), (StatusCode::OK, &json!([b])), "{r}");
+    assert!(w.has_doc(&b));
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), sorted(&[&b, &c]), "still listed");
+    // the next request finishes it first, then its own
+    let (s, r) = w.remove_pages(&w.km, &id, &run, &[&b, &c]).await;
+    assert_eq!((s, &r["deleted"]), (StatusCode::OK, &json!(2)), "{r}");
+    assert!(w.has_doc(&a) && !w.has_doc(&b) && !w.has_doc(&c));
+}
+
+#[tokio::test]
+async fn a_page_beyond_the_limit_is_not_listed_and_an_unknown_one_is_named() {
+    let w = world().await;
+    let id = w.create(crawl_of(&w, "Help centre")).await;
+    let (a, b, c, old) = (doc_id(), doc_id(), doc_id(), doc_id());
+    w.crawl_run(&id, &[&a, &b, &c], &[], json!({}), json!({"removed": 0}))
+        .await;
+    // in the source since before strata_ingest kept track of its pages
+    w.put_doc(rag_doc(&old, w.sid, &id, "Old", None));
+    let (s, going) = w.resync(&id, Value::Null).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{going}");
+    let parent = going["ingest_job_ids"][0].as_str().unwrap().to_string();
+    w.settle(&parent, "failed", &[]);
+    w.runs(&id).await;
+    let run = w
         .crawl_run(
             &id,
             &[&a],
-            &[&b, &c, &d],
-            held,
-            json!({"removed": 0, "held": true}),
+            &[&b, &c],
+            json!({"kept": {"unclaimed": 1, "other_walks": 0}}),
+            json!({"removed": 0, "complete": false}),
         )
         .await;
-    assert!(next["pages"].get("held").is_none(), "{next}");
-    assert_eq!(next["documents"], 1);
+    // the crawl stopped at its limit before c: strata_ingest names only b
+    let job = run["ingest_job_ids"][0].as_str().unwrap().to_string();
+    lock(&w.fake.ingest)
+        .removals
+        .insert(job, vec![left_page(&b, "unclaimed")]);
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), sorted(&[&b, &old]));
+    let untracked = detail["left_pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!(old))
+        .unwrap();
+    assert_eq!(untracked["why"], "untracked");
+    assert_eq!(untracked["removable"], false);
+    for d in [&c, &old] {
+        let (s, e) = w.remove_pages(&w.km, &id, &run, &[d]).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    }
+    assert!(w.has_doc(&c) && w.has_doc(&old));
 }
 
 #[tokio::test]
@@ -1121,7 +1263,16 @@ async fn an_approval_does_not_reach_past_a_newer_run() {
     w.settle(going["ingest_job_ids"][0].as_str().unwrap(), "failed", &[]);
     // that run failed before it saw a page: the list is still the earlier run's
     w.runs(&id).await;
-    assert_eq!(left_ids(&w.run_detail(&id, &run).await), [b.clone()]);
+    let detail = w.run_detail(&id, &run).await;
+    assert_eq!(left_ids(&detail), [b.clone()]);
+    // strata_ingest takes no approval past a newer run, whatever became of it
+    assert_eq!(detail["left_blocked"], "newer_run");
+    let (s, e) = w.remove_pages(&w.km, &id, &run, &[&b]).await;
+    assert_eq!(
+        (s, code(&e)),
+        (StatusCode::CONFLICT, "removal_unavailable"),
+        "{e}"
+    );
     // a run that did look again takes over
     let kept = json!({"kept": {"unclaimed": 1, "other_walks": 0}});
     w.crawl_run(&id, &[&a], &[&b], kept, json!({"removed": 0}))

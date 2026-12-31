@@ -81,6 +81,7 @@
 				{sourceId}
 				run={r}
 				pages={d.left_pages}
+				blocked={d.left_blocked}
 				{canWrite}
 				onremoved={() => {
 					void detail.refresh();
