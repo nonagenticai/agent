@@ -2,6 +2,7 @@
 // onto the U1 fixture types: mapping targets come from the job's effective ontology (`MappingTarget`).
 import type {
 	KnowledgeStore,
+	LeftBlocked,
 	LeftPage,
 	MappingTarget,
 	ReplaceReport,
@@ -294,9 +295,34 @@ export interface LeftNotice {
 	text: string;
 }
 
+const BLOCKED: Record<LeftBlocked, LeftNotice> = {
+	newer_run: {
+		kind: 'gap',
+		title: 'A later re-sync did not finish',
+		text: 'Pages can only be removed on the last re-sync. Re-sync the source again and review the pages there.',
+	},
+	busy: {
+		kind: 'info',
+		title: 'An earlier removal is still going on',
+		text: 'Reload in a moment to remove more pages.',
+	},
+	unavailable: {
+		kind: 'gap',
+		title: 'Pages cannot be removed right now',
+		text:
+			'The ingest service does not support removing single pages yet, or it did not answer. The pages are shown so ' +
+			'that you can check them.',
+	},
+};
+
 /** Why pages wait for a person, in plain words: what the run held back, what it did not see, and where pages come from. */
-export function leftNotices(p: RunPages | null, pages: LeftPage[]): LeftNotice[] {
+export function leftNotices(
+	p: RunPages | null,
+	pages: LeftPage[],
+	blocked: LeftBlocked | null = null,
+): LeftNotice[] {
 	const out: LeftNotice[] = [];
+	if (blocked) out.push(BLOCKED[blocked]);
 	const n = (why: LeftPage['why']) => pages.filter((x) => x.why === why).length;
 	const some = (c: number) => (c === 1 ? '1 page' : `${c} pages`);
 	if (p?.held)
@@ -307,7 +333,7 @@ export function leftNotices(p: RunPages | null, pages: LeftPage[]): LeftNotice[]
 				`${p.held.to_remove} of the ${p.held.known} pages this source had are gone from the site according to this run. ` +
 				'That many at once can mean the site had a problem, so nothing was removed. Remove the pages that are really gone.',
 		});
-	if (p?.complete === false && n('not_delivered'))
+	if (p?.complete === false && blocked && n('not_delivered'))
 		out.push({
 			kind: 'info',
 			title: 'This run did not see the whole site',
@@ -319,7 +345,7 @@ export function leftNotices(p: RunPages | null, pages: LeftPage[]): LeftNotice[]
 		out.push({
 			kind: 'info',
 			title: `${some(n('untracked'))} from before pages were tracked`,
-			text: 'They were added by an older version, so no re-sync updates or removes them.',
+			text: 'They were added by an older version. No re-sync updates or removes them, and they cannot be removed here.',
 		});
 	if (n('earlier_crawl'))
 		out.push({
@@ -354,6 +380,7 @@ export const addReports = (a: ReplaceReport, b: ReplaceReport): ReplaceReport =>
 	already_gone: a.already_gone + b.already_gone,
 	kept_shared: a.kept_shared + b.kept_shared,
 	failed: [...a.failed, ...b.failed],
+	pending: (a.pending ?? 0) + (b.pending ?? 0),
 });
 
 /** The toast after a person removed left pages. */
@@ -362,6 +389,7 @@ export function removedToast(r: ReplaceReport): string {
 	const parts = [`${n} page${n === 1 ? '' : 's'} removed.`];
 	if (r.kept_shared) parts.push(`${r.kept_shared} kept: another source or an upload uses the same text.`);
 	if (r.failed.length) parts.push(`${r.failed.length} could not be removed; try again.`);
+	if (r.pending) parts.push(`${r.pending} still being removed; reload in a moment.`);
 	return parts.join(' ');
 }
 

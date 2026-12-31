@@ -36,11 +36,13 @@
 //!   `no_file`, `too_many_files`, mapping codes; 409 `pages_being_removed`; 413 `too_large`. crate::knowledge::runs does the work.
 //! - `GET …/sources/{id}/runs?before=` (member) → `Paged<SourceRun>`, newest first, 20 per page; the running run is
 //!   refreshed from strata_ingest first. `GET …/sources/{id}/runs/{run}` (member) → `SourceRunDetail`
-//!   `{run, ingest_jobs, documents, left_pages}`; 404 `run_not_found` (another source's or job's run too).
+//!   `{run, ingest_jobs, documents, left_pages, left_blocked}`; 404 `run_not_found` (another source's or job's run too).
 //! - `POST …/sources/{id}/runs/{run}/remove-pages` (knowledge_manager) `{document_ids}` → `{deleted, already_gone,
 //!   kept_shared, failed}`: approves a removal strata_ingest held, or removes pages it kept, for exactly the pages
 //!   named, which must be `left_pages` of the run. No re-sync starts meanwhile. 409 `run_in_progress`,
-//!   `pages_being_removed` (also from a re-sync), `run_superseded`, `pages_changed`; 422 `invalid_pages`; 404 `run_not_found`.
+//!   `pages_being_removed` (also from a re-sync), `run_superseded`, `pages_changed`,
+//!   `removal_unavailable`; 422 `invalid_pages`; 404 `run_not_found`. A removal that takes longer than a minute goes on
+//!   by itself and answers with `pending`: the number of pages.
 //!
 //! `schedule` is stored and shown, never run here (D82; the scheduler is T8b's and is switched off).
 use std::time::Duration;
@@ -629,10 +631,16 @@ async fn remove_pages(
     ApiJson(b): ApiJson<RemovePagesBody>,
 ) -> ApiResult<Json<Value>> {
     // its own task: a closed browser tab must not leave the pages half removed and the source claimed
-    let done =
+    let pending = b.document_ids.len();
+    let work =
         tokio::spawn(async move { runs::remove_pages(&st, &ctx, id, run, &b.document_ids).await });
-    let rep = done.await.map_err(|e| ApiError::Internal(e.into()))??;
-    Ok(Json(rep))
+    // shorter than the public edge waits for an answer
+    match tokio::time::timeout(Duration::from_secs(60), work).await {
+        Ok(done) => Ok(Json(done.map_err(|e| ApiError::Internal(e.into()))??)),
+        Err(_) => Ok(Json(json!({
+            "deleted": 0, "already_gone": 0, "kept_shared": 0, "failed": [], "pending": pending,
+        }))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
