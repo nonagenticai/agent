@@ -794,6 +794,75 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/validation/scenarios/{activity}/{id}",
         "job_designer",
     ),
+    // 0315 eval platform: instrument authoring, runs, regrade and climbs are job_designer's; a sign-off decision
+    // is the tenant_admin's alone (and a person's alone: the route resolves TenantCtx with no service path).
+    ("POST", "/api/jobs/{job}/evals", "job_designer"),
+    ("PATCH", "/api/jobs/{job}/evals/{id}", "job_designer"),
+    ("POST", "/api/jobs/{job}/evals/{id}/cases", "job_designer"),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/cases/import",
+        "job_designer",
+    ),
+    (
+        "PATCH",
+        "/api/jobs/{job}/evals/{id}/cases/{case_id}",
+        "job_designer",
+    ),
+    (
+        "DELETE",
+        "/api/jobs/{job}/evals/{id}/cases/{case_id}",
+        "job_designer",
+    ),
+    ("POST", "/api/jobs/{job}/evals/{id}/metrics", "job_designer"),
+    (
+        "PATCH",
+        "/api/jobs/{job}/evals/{id}/metrics/{key}",
+        "job_designer",
+    ),
+    (
+        "DELETE",
+        "/api/jobs/{job}/evals/{id}/metrics/{key}",
+        "job_designer",
+    ),
+    ("POST", "/api/jobs/{job}/evals/{id}/split", "job_designer"),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/versions",
+        "job_designer",
+    ),
+    ("POST", "/api/jobs/{job}/evals/{id}/runs", "job_designer"),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/runs/{run_id}/regrade",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/signoffs",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/signoffs/{sid}/decide",
+        "tenant_admin",
+    ),
+    ("POST", "/api/jobs/{job}/evals/{id}/climbs", "job_designer"),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/climbs/{cid}/round",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/climbs/{cid}/compare",
+        "job_designer",
+    ),
+    (
+        "POST",
+        "/api/jobs/{job}/evals/{id}/climbs/{cid}/stop",
+        "job_designer",
+    ),
 ];
 
 /// The keyed internal doors: `crate::conversations::internal`'s `EdgeKey`, and the publish trigger's

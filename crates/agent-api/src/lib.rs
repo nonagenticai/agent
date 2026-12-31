@@ -21,6 +21,7 @@ pub mod design;
 pub mod discovery;
 pub mod erp;
 pub mod error;
+pub mod eval;
 pub mod generator;
 pub mod handover;
 pub mod http_base;

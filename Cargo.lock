@@ -43,6 +43,7 @@ dependencies = [
  "quick-xml",
  "rand 0.10.5",
  "redis",
+ "regex",
  "reqwest",
  "ring",
  "rmcp",
