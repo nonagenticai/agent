@@ -1553,7 +1553,7 @@ pub struct SubjectOk {
 /// What executing one slot's subject produced.
 pub enum SubjectOutcome {
     /// The subject answered.
-    Ok(SubjectOk),
+    Ok(Box<SubjectOk>),
     /// The subject failed: a `grader`/`harness`/... attempt, never a result slot.
     Failed {
         /// One of the 0315 `failure_class` values.
@@ -1577,6 +1577,7 @@ impl SubjectOk {
 }
 
 /// What the result row carries about the subject call itself.
+#[derive(sqlx::FromRow)]
 struct ResultMeta {
     served_model: String,
     usage: Value,
@@ -1710,7 +1711,7 @@ fn scripted_slot(case: &CaseRow, attempt: i32, round: i32) -> SubjectOutcome {
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    SubjectOutcome::Ok(SubjectOk {
+    SubjectOutcome::Ok(Box::new(SubjectOk {
         output,
         raw_output,
         turns,
@@ -1721,7 +1722,7 @@ fn scripted_slot(case: &CaseRow, attempt: i32, round: i32) -> SubjectOutcome {
         operation_call_ids: Vec::new(),
         gate_evaluation_ids: Vec::new(),
         meter: None,
-    })
+    }))
 }
 
 /// One isolated test turn through B4's probe turn (`crate::turn::probe::probe_turn_with`) on the job's test
@@ -1837,7 +1838,7 @@ async fn chat_turn_slot(
             latency_ms: probe.usage.latency_ms,
         });
     }
-    SubjectOutcome::Ok(SubjectOk {
+    SubjectOutcome::Ok(Box::new(SubjectOk {
         output,
         raw_output,
         turns,
@@ -1853,7 +1854,7 @@ async fn chat_turn_slot(
         operation_call_ids: Vec::new(),
         gate_evaluation_ids: Vec::new(),
         meter,
-    })
+    }))
 }
 
 /// A gate-engine replay over the job's effective gate questions in its test (draft) design (no gate log written).
@@ -1973,7 +1974,7 @@ async fn gate_point_slot(
         "tokens_out": run.result.output_tokens,
     });
     let gate_evaluation_ids = run.evaluation_id.into_iter().collect();
-    SubjectOutcome::Ok(SubjectOk {
+    SubjectOutcome::Ok(Box::new(SubjectOk {
         output,
         raw_output,
         turns,
@@ -1984,7 +1985,7 @@ async fn gate_point_slot(
         operation_call_ids: Vec::new(),
         gate_evaluation_ids,
         meter: None,
-    })
+    }))
 }
 
 /// The JSON document graders read from a stored raw output: parsed JSON when it parses, else a JSON string.
@@ -2555,7 +2556,7 @@ pub async fn execute_regrade(
         .bind(bytes)
         .execute(&mut *c)
         .await?;
-        let source_meta: Option<(String, Value, i32, Vec<String>, Vec<i64>)> = sqlx::query_as(
+        let meta: ResultMeta = sqlx::query_as::<_, ResultMeta>(
             "SELECT served_model, usage, latency_ms, operation_call_ids, gate_evaluation_ids \
              FROM eval_case_result WHERE run_id = $1 AND case_id = $2 AND rep = $3",
         )
@@ -2563,19 +2564,8 @@ pub async fn execute_regrade(
         .bind(slot.source_case_id)
         .bind(slot.rep)
         .fetch_optional(&mut *c)
-        .await?;
-        let meta = match source_meta {
-            Some((served_model, usage, latency_ms, operation_call_ids, gate_evaluation_ids)) => {
-                ResultMeta {
-                    served_model,
-                    usage,
-                    latency_ms,
-                    operation_call_ids,
-                    gate_evaluation_ids,
-                }
-            }
-            None => ResultMeta::default(),
-        };
+        .await?
+        .unwrap_or_default();
         let output = output_of(&raw_output);
         let input = GradeInput {
             instrument,
@@ -2633,43 +2623,6 @@ pub async fn execute_regrade(
 }
 
 // ── climbs ───────────────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn meta() -> ResultMeta {
-        ResultMeta {
-            served_model: "m1".into(),
-            usage: json!({"calls": 1, "tokens_in": 1000, "tokens_out": 500, "latency_ms": 42}),
-            latency_ms: 42,
-            operation_call_ids: vec!["op-1".into()],
-            gate_evaluation_ids: vec![7],
-        }
-    }
-
-    #[test]
-    fn perf_values_read_latency_tokens_cents_and_counts() {
-        let m = meta();
-        let prices = json!({"m1": {"in_cents_per_1k": 1.0, "out_cents_per_1k": 2.0}});
-        let out = json!({"operation_calls": [{"operation": "order.read", "state": "ok"}]});
-        assert_eq!(perf_value("latency_ms", &out, &m, &prices), Some(42.0));
-        assert_eq!(perf_value("tokens_in", &out, &m, &prices), Some(1000.0));
-        assert_eq!(perf_value("tokens_out", &out, &m, &prices), Some(500.0));
-        assert_eq!(perf_value("tokens", &out, &m, &prices), Some(1500.0));
-        assert_eq!(perf_value("calls", &out, &m, &prices), Some(1.0));
-        assert_eq!(perf_value("cents", &out, &m, &prices), Some(2.0));
-        assert_eq!(perf_value("cents", &out, &m, &json!({})), None);
-        assert_eq!(perf_value("operation_calls", &out, &m, &prices), Some(1.0));
-        assert_eq!(perf_value("gate_evaluations", &out, &m, &prices), Some(1.0));
-        assert_eq!(
-            perf_value("custom", &json!({"custom": 3.5}), &m, &prices),
-            Some(3.5)
-        );
-        assert_eq!(perf_value("missing", &out, &m, &prices), None);
-    }
-}
 
 /// What a climb start inserts.
 pub struct NewClimb<'a> {
@@ -3361,4 +3314,41 @@ pub async fn case_scores(
 pub fn stopping_of(climb: &ClimbRow) -> ApiResult<Stopping> {
     Stopping::parse(&climb.stopping, climb.plateau_k, climb.max_rounds)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("stored climb stopping is invalid: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta() -> ResultMeta {
+        ResultMeta {
+            served_model: "m1".into(),
+            usage: json!({"calls": 1, "tokens_in": 1000, "tokens_out": 500, "latency_ms": 42}),
+            latency_ms: 42,
+            operation_call_ids: vec!["op-1".into()],
+            gate_evaluation_ids: vec![7],
+        }
+    }
+
+    #[test]
+    fn perf_values_read_latency_tokens_cents_and_counts() {
+        let m = meta();
+        let prices = json!({"m1": {"in_cents_per_1k": 1.0, "out_cents_per_1k": 2.0}});
+        let out = json!({"operation_calls": [{"operation": "order.read", "state": "ok"}]});
+        assert_eq!(perf_value("latency_ms", &out, &m, &prices), Some(42.0));
+        assert_eq!(perf_value("tokens_in", &out, &m, &prices), Some(1000.0));
+        assert_eq!(perf_value("tokens_out", &out, &m, &prices), Some(500.0));
+        assert_eq!(perf_value("tokens", &out, &m, &prices), Some(1500.0));
+        assert_eq!(perf_value("calls", &out, &m, &prices), Some(1.0));
+        assert_eq!(perf_value("cents", &out, &m, &prices), Some(2.0));
+        assert_eq!(perf_value("cents", &out, &m, &json!({})), None);
+        assert_eq!(perf_value("operation_calls", &out, &m, &prices), Some(1.0));
+        assert_eq!(perf_value("gate_evaluations", &out, &m, &prices), Some(1.0));
+        assert_eq!(
+            perf_value("custom", &json!({"custom": 3.5}), &m, &prices),
+            Some(3.5)
+        );
+        assert_eq!(perf_value("missing", &out, &m, &prices), None);
+    }
 }
