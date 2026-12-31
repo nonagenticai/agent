@@ -14,7 +14,14 @@
 //!   documents): provenance only. It also carries the source's `supersedes` (PK-8, strata_ingest #15): top-level in a
 //!   JSON body, a text field before the first file part of a file run; always sent, `[]` included, so a cleared list
 //!   clears what strata stored on re-ingest.
-//! - Replace (only a completed run with documents) never uses strata_rag's `except_run` prune (coordinator ruling: it
+//! - Crawl and sitemap runs delete nothing here: strata_ingest removes the pages a complete walk no longer finds,
+//!   holds an unusually large removal back (`pages.held`) and keeps pages it could not verify (`pages.kept`).
+//!   Comparing two crawls' documents here would delete a customer's knowledge after one bad crawl.
+//!   [`settle_ingest_managed`] only records what strata_ingest did. [`remove_pages`] deletes exactly the left pages a
+//!   person picked from the run's detail; strata_ingest's `accept_removals` is not used for that, because it lets a
+//!   NEW walk remove any number of pages, also ones nobody looked at.
+//! - Replace (`urls` websites, api, datatable and file runs: strata_ingest removes nothing for them; only a completed
+//!   run with documents) never uses strata_rag's `except_run` prune (coordinator ruling: it
 //!   deletes by `source_id`/`source_run` and cannot see shared documents). The run's recorded documents decide (CB):
 //!   every document of an earlier run that this run did not produce again, that no other source's run still holds
 //!   and that no direct upload into the same strata store produced (strata dedups on content) is deleted one by
@@ -56,6 +63,10 @@ const PARALLEL: usize = 8;
 const ORPHAN_AFTER_SECS: i64 = 60;
 /// Longest run error message kept.
 const MESSAGE_CHARS: usize = 500;
+/// Most left pages one request removes (strata_ingest's largest sitemap).
+const MAX_REMOVE_PAGES: usize = 1000;
+/// Removed documents an audit row names (its details are at most 8 KiB); the counts are always complete.
+const AUDITED_PAGES: usize = 100;
 /// Documents of one source a run detail reads in its list call (strata's page maximum).
 const DETAIL_DOCUMENTS: i64 = 500;
 
@@ -245,17 +256,19 @@ impl RunSource {
         self.strata_store_id.map(StrataStoreId)
     }
 
-    /// The stored key, opened for one request (api / datatable only).
+    /// The stored key, opened for one request (api / datatable, and a website behind a login).
     fn secret(&self, st: &AppState, tenant: Uuid) -> ApiResult<Option<SecretText>> {
         match &self.credentials_sealed {
-            Some(s) if self.kind()?.structured() => secret::open(
-                st.provider_keyring.as_deref(),
-                tenant,
-                SecretKind::SourceCred,
-                self.id,
-                s,
-            )
-            .map(Some),
+            Some(s) if self.kind()?.structured() || sources::auth_type(&self.config) != "none" => {
+                secret::open(
+                    st.provider_keyring.as_deref(),
+                    tenant,
+                    SecretKind::SourceCred,
+                    self.id,
+                    s,
+                )
+                .map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -338,8 +351,15 @@ fn options_of(config: &Value, language: &str) -> Value {
 }
 
 /// A website source's strata_ingest body: `urls` mode is the plain `{urls}` request; `crawl` and `sitemap` are
-/// `source: {kind, config}` with the start `url` and that mode's settings flattened into `config`.
-fn website_body(config: &Value, store: StrataStoreId, source_id: &str, options: Value) -> Value {
+/// `source: {kind, config}` with the start `url` and that mode's settings flattened into `config`. A website behind a
+/// login adds `auth` and the key, for this request only: at the top level for `urls`, else inside `source`.
+fn website_body(
+    config: &Value,
+    store: StrataStoreId,
+    source_id: &str,
+    options: Value,
+    key: Option<&str>,
+) -> Value {
     let mode = WebsiteMode::of(config).unwrap_or(WebsiteMode::Urls);
     let mut body = match mode {
         WebsiteMode::Urls => {
@@ -361,6 +381,16 @@ fn website_body(config: &Value, store: StrataStoreId, source_id: &str, options: 
         }
     };
     body["options"] = options;
+    if sources::auth_type(config) != "none" {
+        let credentials = key.map(|k| json!({"secret": k}));
+        if mode == WebsiteMode::Urls {
+            body["auth"] = config["auth"].clone();
+            body["credentials"] = json!(credentials);
+        } else {
+            body["source"]["config"]["auth"] = config["auth"].clone();
+            body["source"]["credentials"] = json!(credentials);
+        }
+    }
     body
 }
 
@@ -539,15 +569,17 @@ pub async fn start(st: &AppState, ctx: &JobCtx, id: Uuid, req: StartReq) -> ApiR
     let run_tag = run_id.to_string();
     let sid = sources::strata_source_id(id);
     let options = options_of(&src.config, &src.language);
-    let key = if kind.structured() {
-        src.secret(st, tenant)?
-    } else {
-        None
-    };
+    let key = src.secret(st, tenant)?;
     let (request, uploads) = match kind {
         SourceType::Website => (
             Request::Json(with_run(
-                website_body(&src.config, store, &sid, options),
+                website_body(
+                    &src.config,
+                    store,
+                    &sid,
+                    options,
+                    key.as_ref().map(SecretText::expose),
+                ),
                 &run_tag,
                 &src.supersedes,
             )),
@@ -798,7 +830,9 @@ fn is_parent(j: &Value) -> bool {
         )
 }
 
-/// `{total, by_status}` summed over the parent jobs; `None` when none is one.
+/// `{total, by_status, held?, kept?}` summed over the parent jobs; `None` when none is one. `held` `{known,
+/// to_remove}`: strata_ingest found so many pages gone that it removed none of them. `kept` `{unclaimed,
+/// other_walks}`: pages it left in place because it could not tell they are this walk's to remove.
 fn pages_summary(jobs: &[Value]) -> Option<Value> {
     let parents: Vec<&Value> = jobs
         .iter()
@@ -819,7 +853,35 @@ fn pages_summary(jobs: &[Value]) -> Option<Value> {
             }
         }
     }
-    Some(json!({"total": total, "by_status": by_status}))
+    let mut out = json!({"total": total, "by_status": by_status});
+    for (key, counts) in [
+        ("held", ["known", "to_remove"]),
+        ("kept", ["unclaimed", "other_walks"]),
+    ] {
+        let found: Vec<&Value> = jobs
+            .iter()
+            .filter(|j| is_parent(j))
+            .filter_map(|j| j.get("meta")?.get(key).filter(|v| v.is_object()))
+            .collect();
+        if !found.is_empty() {
+            for c in counts {
+                let n: i64 = found.iter().filter_map(|v| v[c].as_i64()).sum();
+                out[key][c] = json!(n);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The documents strata_ingest removed for the parent jobs (their `retract` steps; a large removal takes several).
+fn removed_by_ingest(jobs: &[Value]) -> u64 {
+    jobs.iter()
+        .filter(|j| is_parent(j))
+        .filter_map(|j| j.get("steps")?.as_array())
+        .flatten()
+        .filter(|x| s(x, "kind") == "retract")
+        .filter_map(|x| x.get("output")?.get("removed")?.as_u64())
+        .sum()
 }
 
 /// How a settled run ends: its documents (deduplicated, in order), `completed` or `failed`, and its error
@@ -832,8 +894,9 @@ struct Outcome {
 }
 
 /// The outcome of a run whose `jobs` (parents and their page jobs) have all ended; `missing` are job ids strata_ingest
-/// no longer knows. A crawl or sitemap that discovered no page, or whose pages produced no document, FAILS:
-/// completing it would let the replace delete every document of the source's earlier runs.
+/// no longer knows. A crawl or sitemap that discovered no page, or whose pages produced no document, FAILS: it did not
+/// refresh anything. A parent's own `document_ids` are the known pages this run did NOT deliver, so they do not count
+/// as produced.
 fn outcome(jobs: &[Value], missing: &[String]) -> Outcome {
     let mut seen = BTreeSet::new();
     let docs: Vec<String> = jobs
@@ -901,16 +964,12 @@ fn outcome(jobs: &[Value], missing: &[String]) -> Outcome {
     let error = if parents.iter().copied().any(|p| page_count(p) == 0) {
         Some((
             "no_pages".to_string(),
-            "No pages discovered: the crawl or sitemap found no page to ingest; the source's earlier documents are \
-             kept."
-                .to_string(),
+            "No pages discovered: the crawl or sitemap found no page to ingest.".to_string(),
         ))
-    } else if !parents.is_empty() && docs.is_empty() {
+    } else if !parents.is_empty() && produced(jobs).is_empty() {
         Some((
             "no_documents".to_string(),
-            format!(
-                "The {found} pages discovered produced no document; the source's earlier documents are kept."
-            ),
+            format!("The {found} pages discovered produced no document."),
         ))
     } else {
         None
@@ -924,6 +983,16 @@ fn outcome(jobs: &[Value], missing: &[String]) -> Outcome {
         },
         error,
     }
+}
+
+/// The documents the run's own page, file and record jobs delivered (a crawl's parent job only names the rest).
+fn produced(jobs: &[Value]) -> HashSet<&str> {
+    jobs.iter()
+        .filter(|j| !is_parent(j) && s(j, "status") == "completed")
+        .filter_map(|j| j.get("document_ids")?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// The pages a crawl / sitemap parent discovered (`children.total`, at least its listed page jobs).
@@ -1042,10 +1111,25 @@ pub async fn refresh(st: &AppState, ctx: &JobCtx, source: Uuid, id: Uuid) -> Api
         return Ok(run);
     }
     let Outcome {
-        docs,
+        mut docs,
         mut status,
         mut error,
     } = outcome(&jobs, &missing);
+    let by_ingest = jobs.iter().any(is_parent);
+    let mut pages = pages;
+    let mut left: Option<Vec<rag::Document>> = None;
+    if by_ingest {
+        left = left_at_the_end(st, ctx, source, id, &jobs).await;
+        if let Some(left) = &left {
+            // strata_ingest keeps counting pages that were removed here by hand: leave out what is no longer there
+            let there: HashSet<String> = left.iter().map(|d| d.id.to_string()).collect();
+            let new = produced(&jobs);
+            docs.retain(|d| new.contains(d.as_str()) || there.contains(d));
+            if left.is_empty() {
+                pages = pages.map(nothing_left);
+            }
+        }
+    }
     // a file run that left files out (refused before ingest) fails: the accepted files' documents are added and
     // nothing earlier is deleted
     let refused = run
@@ -1079,8 +1163,13 @@ pub async fn refresh(st: &AppState, ctx: &JobCtx, source: Uuid, id: Uuid) -> Api
         None => None,
     };
     let documents = docs.len();
-    if finish(st, ctx, id, status, &docs, documents, pages, error).await? && status == "completed" {
-        replace(st, ctx, source, id).await?;
+    if finish(st, ctx, id, status, &docs, documents, pages, error).await? {
+        if by_ingest {
+            let removed = removed_by_ingest(&jobs);
+            settle_ingest_managed(st, ctx, source, id, removed, left.as_deref()).await?;
+        } else if status == "completed" {
+            replace(st, ctx, source, id).await?;
+        }
     }
     load(st, ctx, source, id).await
 }
@@ -1166,9 +1255,13 @@ async fn held_by_uploads(
     Ok(held)
 }
 
-/// Completed run `id` replaces the documents of the source's earlier runs (module doc).
-async fn replace(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<()> {
-    let run = load(st, ctx, source_id, id).await?;
+/// The ended runs of the source before `run` whose documents are still held, oldest first.
+async fn prior_runs(
+    st: &AppState,
+    ctx: &JobCtx,
+    source_id: Uuid,
+    run: &Run,
+) -> ApiResult<Vec<Prior>> {
     let mut tx = ctx.begin(&st.db).await?;
     let prior: Vec<Prior> = sqlx::query_as(
         "SELECT id, document_ids, status FROM source_run \
@@ -1177,11 +1270,81 @@ async fn replace(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiR
           ORDER BY started_at, id",
     )
     .bind(source_id)
-    .bind(id)
+    .bind(run.id)
     .bind(run.started_at)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(prior)
+}
+
+/// Records what strata_ingest did for ended crawl / sitemap run `id`: `removed` documents, and which earlier runs hold
+/// nothing any more. Deletes nothing. `left`: the source's documents this run did not deliver (`None` = unknown, then
+/// no earlier run is closed and the next run settles it).
+async fn settle_ingest_managed(
+    st: &AppState,
+    ctx: &JobCtx,
+    source_id: Uuid,
+    id: Uuid,
+    removed: u64,
+    left: Option<&[rag::Document]>,
+) -> ApiResult<()> {
+    let run = load(st, ctx, source_id, id).await?;
+    let completed = run.status == "completed";
+    if !completed && removed == 0 {
+        return Ok(());
+    }
+    let prior = prior_runs(st, ctx, source_id, &run).await?;
+    let mine: HashSet<&str> = run.document_ids.iter().map(String::as_str).collect();
+    // a page strata_ingest does not know (written before it kept a list of pages) stays with the run that wrote it
+    let orphans: Option<HashSet<String>> = left.map(|l| {
+        l.iter()
+            .map(|d| d.id.to_string())
+            .filter(|d| !mine.contains(d.as_str()))
+            .collect()
+    });
+    let closed: Vec<Uuid> = match &orphans {
+        Some(o) if completed => prior
+            .iter()
+            .filter(|p| !p.document_ids.iter().any(|d| o.contains(d)))
+            .map(|p| p.id)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let replaced = prior
+        .iter()
+        .rev()
+        .find(|p| completed && p.status == "completed")
+        .map(|p| p.id);
+    let mut tx = ctx.begin(&st.db).await?;
+    tenancy::lock_tenant_row(&mut tx, ctx.t.tenant).await?;
+    sqlx::query("UPDATE source_run SET documents_removed = true WHERE id = ANY($1)")
+        .bind(&closed)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE source_run SET replaced_run_id = $2, replace_report = $3 WHERE id = $1")
+        .bind(id)
+        .bind(replaced)
+        .bind(report(removed, 0, 0, &[]))
+        .execute(&mut *tx)
+        .await?;
+    let mut ev = Event::new("source.replace", "source", source_id.to_string())
+        .job(&ctx.job_key)
+        .detail("run_id", id.to_string())
+        .detail("deleted", removed)
+        .detail("deleted_by", "strata_ingest");
+    if let Some(held) = run.pages.as_ref().and_then(|p| p.get("held")) {
+        ev = ev.detail("held", held.clone());
+    }
+    audit::record(&mut tx, &Actor::system(SYSTEM), ev).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Completed run `id` replaces the documents of the source's earlier runs (module doc).
+async fn replace(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<()> {
+    let run = load(st, ctx, source_id, id).await?;
+    let prior = prior_runs(st, ctx, source_id, &run).await?;
     let keep: HashSet<&str> = run.document_ids.iter().map(String::as_str).collect();
     let candidates: Vec<String> = prior
         .iter()
@@ -1303,6 +1466,206 @@ async fn delete_earlier(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Pages a crawl or sitemap run left in place
+
+/// `pages` without `held` and `kept`: no page is left for anyone to decide about.
+fn nothing_left(mut pages: Value) -> Value {
+    if let Some(o) = pages.as_object_mut() {
+        o.remove("held");
+        o.remove("kept");
+    }
+    pages
+}
+
+/// The source's documents in `store` that run `id` did not deliver. strata_rag stamps every delivered document, an
+/// unchanged one too, with the run that delivered it last.
+async fn left_documents(
+    st: &AppState,
+    ctx: &JobCtx,
+    store: StrataStoreId,
+    source_id: Uuid,
+    id: Uuid,
+) -> ApiResult<Vec<rag::Document>> {
+    let p = strata::plane(st, ctx.t.tenant, Service::Rag).await?;
+    let tag = id.to_string();
+    let mut q = DocumentsQuery {
+        limit: Some(DETAIL_DOCUMENTS),
+        cursor: None,
+        source_id: Some(sources::strata_source_id(source_id)),
+    };
+    let mut left = Vec::new();
+    loop {
+        let page = rag::documents(&st.http, &p, store, &q).await?;
+        left.extend(
+            page.items
+                .into_iter()
+                .filter(|d| d.source_run.as_deref() != Some(tag.as_str())),
+        );
+        if page.next.is_none() {
+            return Ok(left);
+        }
+        q.cursor = page.next;
+    }
+}
+
+/// [`left_documents`] of a run whose `jobs` have just ended; `None` when strata_rag does not answer or the source
+/// moved to another store while the run was going.
+async fn left_at_the_end(
+    st: &AppState,
+    ctx: &JobCtx,
+    source_id: Uuid,
+    id: Uuid,
+    jobs: &[Value],
+) -> Option<Vec<rag::Document>> {
+    let store = source(st, ctx, source_id).await.ok()?.strata()?;
+    let same_store = jobs
+        .iter()
+        .filter(|j| is_parent(j))
+        .all(|j| s(j, "store_id") == store.to_string());
+    if !same_store {
+        return None;
+    }
+    let left = left_documents(st, ctx, store, source_id, id).await.ok()?;
+    let new = produced(jobs);
+    Some(
+        left.into_iter()
+            .filter(|d| !new.contains(d.id.to_string().as_str()))
+            .collect(),
+    )
+}
+
+/// Whether `run` can say which pages are left: the source's newest run, ended, and a crawl or sitemap that got far
+/// enough to compare its pages with the known ones.
+async fn shows_left_pages(st: &AppState, ctx: &JobCtx, run: &Run) -> ApiResult<bool> {
+    let Some(pages) = run.pages.as_ref().filter(|_| !run.running()) else {
+        return Ok(false);
+    };
+    let compared = pages.get("held").is_some() || pages.get("kept").is_some();
+    Ok((run.status == "completed" || compared)
+        && newest(st, ctx, run.source_id).await? == Some(run.id))
+}
+
+/// The newest run of source `source`.
+async fn newest(st: &AppState, ctx: &JobCtx, source: Uuid) -> ApiResult<Option<Uuid>> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM source_run WHERE job_id = $1 AND source_id = $2 ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(ctx.job_id)
+    .bind(source)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Removes `documents`, picked by a person from the left pages of run `id`, from the knowledge: `{deleted,
+/// already_gone, kept_shared, failed}`. The picked set is checked against what is left NOW, and nothing outside it is
+/// touched: 409 `run_in_progress` while a re-sync runs (it may be delivering these pages again), `run_superseded` when
+/// a newer run exists, `pages_changed` when one of them is no longer a left page. A page another source or an upload
+/// shares is kept.
+pub async fn remove_pages(
+    st: &AppState,
+    ctx: &JobCtx,
+    source_id: Uuid,
+    id: Uuid,
+    documents: &[Uuid],
+) -> ApiResult<Value> {
+    let src = source(st, ctx, source_id).await?;
+    if documents.is_empty() || documents.len() > MAX_REMOVE_PAGES {
+        return Err(ApiError::Unprocessable(
+            "invalid_pages",
+            format!("Pick 1 to {MAX_REMOVE_PAGES} pages to remove."),
+        ));
+    }
+    if still_running(st, ctx, source_id).await? {
+        return Err(sources::run_in_progress());
+    }
+    let run = load(st, ctx, source_id, id).await?;
+    if newest(st, ctx, source_id).await? != Some(id) {
+        return Err(ApiError::Conflict(
+            "run_superseded",
+            "A newer re-sync has looked at these pages again. Open the newest run and review its pages.".into(),
+        ));
+    }
+    let changed = || {
+        ApiError::Conflict(
+            "pages_changed",
+            "One of these pages is no longer waiting for a decision. Reload the run and review the list again."
+                .into(),
+        )
+    };
+    let Some(store) = src.strata() else {
+        return Err(changed());
+    };
+    if !shows_left_pages(st, ctx, &run).await? {
+        return Err(changed());
+    }
+    let left: HashSet<Uuid> = left_documents(st, ctx, store, source_id, id)
+        .await?
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    let picked: BTreeSet<Uuid> = documents.iter().copied().collect();
+    if !picked.is_subset(&left.iter().copied().collect()) {
+        return Err(changed());
+    }
+    let picked: Vec<String> = picked.iter().map(Uuid::to_string).collect();
+    let elsewhere = held_elsewhere(st, ctx, source_id, &picked).await?;
+    let uploaded = held_by_uploads(st, ctx, source_id).await?;
+    let (shared, targets): (Vec<String>, Vec<String>) = picked
+        .into_iter()
+        .partition(|d| elsewhere.contains(d) || uploaded.contains(d));
+    let (deleted, gone, failed) = delete_earlier(st, ctx, &targets).await;
+    let removed: Vec<String> = targets
+        .into_iter()
+        .filter(|d| !failed.contains(d))
+        .collect();
+
+    let mut tx = ctx.begin(&st.db).await?;
+    tenancy::lock_tenant_row(&mut tx, ctx.t.tenant).await?;
+    // read again under the lock: a second removal may have finished meanwhile
+    let now: Option<(Vec<String>, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT document_ids, pages, replace_report FROM source_run WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (mut docs, mut pages, rep) = now.ok_or_else(run_not_found)?;
+    docs.retain(|d| !removed.contains(d));
+    if left.len() == removed.len() {
+        pages = pages.map(nothing_left);
+    }
+    let mut rep = rep.unwrap_or_else(|| report(0, 0, 0, &[]));
+    rep["deleted"] = json!(rep["deleted"].as_u64().unwrap_or(0) + deleted);
+    sqlx::query(
+        "UPDATE source_run SET document_ids = $2, documents = $3, pages = $4, replace_report = $5 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&docs)
+    .bind(i32::try_from(docs.len()).unwrap_or(i32::MAX))
+    .bind(pages)
+    .bind(rep)
+    .execute(&mut *tx)
+    .await?;
+    let named: Vec<String> = removed.iter().take(AUDITED_PAGES).cloned().collect();
+    let mut ev = Event::new("source.pages_removed", "source", source_id.to_string())
+        .job(&ctx.job_key)
+        .detail("run_id", id.to_string())
+        .detail("deleted", deleted)
+        .detail("already_gone", gone)
+        .detail("kept_shared", shared.len())
+        .detail("failed", failed.len())
+        .detail("document_ids", named);
+    if !failed.is_empty() {
+        ev = ev.status(Status::Failure);
+    }
+    audit::record(&mut tx, &ctx.t.actor(), ev).await?;
+    tx.commit().await?;
+    Ok(report(deleted, gone, shared.len(), &failed))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Run detail
 
 /// One document of a run, as strata_rag holds it.
@@ -1375,6 +1738,8 @@ async fn run_documents(
 
 /// `sourceRun`: the run (refreshed), its ingest jobs as UI `IngestJob`s and the documents it produced or
 /// reused as UI `KnowledgeDocument`s (`language` = the source's, D68). strata_ingest not answering: the jobs are left out.
+/// `left_pages`: for the newest crawl / sitemap run, the pages still in the knowledge that it did not deliver
+/// ([`remove_pages`] takes ids from this list); they are not among `documents`.
 pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> ApiResult<Value> {
     let src = source(st, ctx, source_id).await?;
     let run = refresh(st, ctx, source_id, id).await?;
@@ -1412,12 +1777,32 @@ pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> A
         })
         .collect();
     drop(key);
+    let mut left_pages: Vec<Value> = Vec::new();
+    let mut produced_ids = run.document_ids.clone();
+    if let Some(store) = src.strata()
+        && shows_left_pages(st, ctx, &run).await?
+    {
+        let left = left_documents(st, ctx, store, source_id, id).await?;
+        let ids: HashSet<String> = left.iter().map(|d| d.id.to_string()).collect();
+        produced_ids.retain(|d| !ids.contains(d));
+        left_pages = left
+            .into_iter()
+            .map(|d| {
+                json!({
+                    "id": d.id,
+                    "title": d.title.unwrap_or_else(|| d.source.clone()),
+                    "source": d.source,
+                    "added_at": d.created_at,
+                })
+            })
+            .collect();
+    }
     let mut documents: Vec<Value> = Vec::new();
-    if !run.document_ids.is_empty()
+    if !produced_ids.is_empty()
         && let Some(store) = src.strata()
     {
         let p = strata::plane(st, tenant, Service::Rag).await?;
-        documents = run_documents(st, &p, store, source_id, &run.document_ids)
+        documents = run_documents(st, &p, store, source_id, &produced_ids)
             .await?
             .into_iter()
             .map(|d| {
@@ -1435,14 +1820,16 @@ pub async fn detail(st: &AppState, ctx: &JobCtx, source_id: Uuid, id: Uuid) -> A
             })
             .collect();
     }
-    Ok(json!({"run": run.json(), "ingest_jobs": ingest_jobs, "documents": documents}))
+    Ok(json!({
+        "run": run.json(), "ingest_jobs": ingest_jobs, "documents": documents, "left_pages": left_pages,
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Retry of a failed feed job (T6 `retryIngestJob`)
 
-/// The source a failed strata_ingest job of a structured feed belongs to: `(job id, job key, source id)` for an api /
-/// datatable job; `None` for any other job. strata_ingest keeps no credentials, so such a job is re-run from its
+/// The source a failed strata_ingest job that needed a key belongs to: `(job id, job key, source id)` for an api /
+/// datatable job and for a website job behind a login (`source.auth`); `None` for any other job. strata_ingest keeps no credentials, so such a job is re-run from its
 /// source: one whose source is gone (no uuid, or no row) is 409 `source_gone`.
 pub async fn source_of_job(
     st: &AppState,
@@ -1450,7 +1837,9 @@ pub async fn source_of_job(
     job: &Value,
 ) -> ApiResult<Option<(Uuid, String, Uuid)>> {
     let kind = job.get("source").map(|x| s(x, "kind")).unwrap_or_default();
-    if !matches!(kind, "api" | "datatable") {
+    let signed_in = matches!(kind, "crawl" | "sitemap" | "url")
+        && job.get("source").is_some_and(|x| !s(x, "auth").is_empty());
+    if !matches!(kind, "api" | "datatable") && !signed_in {
         return Ok(None);
     }
     let gone = || {
@@ -1489,14 +1878,14 @@ mod tests {
         let st = store();
         let cfg = json!({"urls": ["https://help.example.nl/a"], "options": {"captions": false}});
         assert_eq!(
-            website_body(&cfg, st, "src", options_of(&cfg, "nl")),
+            website_body(&cfg, st, "src", options_of(&cfg, "nl"), None),
             json!({"store_id": st, "source_id": "src", "urls": ["https://help.example.nl/a"],
                    "options": {"captions": false, "language": "nl"}})
         );
         let crawl = json!({"mode": "crawl", "url": "https://help.example.nl/",
                            "crawl": {"max_depth": 3}, "options": {"language": "en"}});
         assert_eq!(
-            website_body(&crawl, st, "src", options_of(&crawl, "nl")),
+            website_body(&crawl, st, "src", options_of(&crawl, "nl"), None),
             json!({"store_id": st, "source_id": "src", "options": {"language": "en"},
                    "source": {"kind": "crawl", "config": {"url": "https://help.example.nl/", "max_depth": 3}}})
         );
@@ -1529,6 +1918,23 @@ mod tests {
         assert_eq!(with_run(json!({}), "r", &[])["supersedes"], json!([]));
     }
 
+    #[test]
+    fn a_login_goes_beside_the_urls_or_inside_the_crawl_source() {
+        let auth = json!({"type": "cookie", "marker": "Sign out"});
+        let urls = json!({"urls": ["https://help.example.nl/a"], "auth": auth});
+        let b = website_body(&urls, store(), "src", json!({}), Some("session=abc"));
+        assert_eq!(b["auth"], auth);
+        assert_eq!(b["credentials"], json!({"secret": "session=abc"}));
+        let crawl = json!({"mode": "crawl", "url": "https://help.example.nl/", "auth": auth});
+        let b = website_body(&crawl, store(), "src", json!({}), Some("session=abc"));
+        assert_eq!(b["source"]["config"]["auth"], auth);
+        assert_eq!(b["source"]["credentials"], json!({"secret": "session=abc"}));
+        assert!(b.get("auth").is_none() && b.get("credentials").is_none());
+        let open = json!({"urls": ["https://help.example.nl/a"], "auth": {"type": "none"}});
+        let b = website_body(&open, store(), "src", json!({}), None);
+        assert!(b.get("auth").is_none() && b.get("credentials").is_none());
+    }
+
     fn job(id: &str, status: &str, docs: &[&str]) -> Value {
         json!({"id": id, "status": status, "document_ids": docs, "source": {"kind": "url"}})
     }
@@ -1542,6 +1948,11 @@ mod tests {
         assert_eq!(o.error.unwrap().0, "no_pages");
         let parent = json!({"id": "p", "status": "completed", "document_ids": [], "source": {"kind": "crawl"},
                             "children": {"total": 1, "by_status": {"completed": 1}}, "child_job_ids": ["c"]});
+        let o = outcome(&[parent.clone(), job("c", "completed", &[])], &[]);
+        assert_eq!(o.error.unwrap().0, "no_documents");
+        // the known pages the parent names were not delivered by this run
+        let mut parent = parent;
+        parent["document_ids"] = json!(["known"]);
         let o = outcome(&[parent, job("c", "completed", &[])], &[]);
         assert_eq!(o.error.unwrap().0, "no_documents");
     }
@@ -1585,6 +1996,23 @@ mod tests {
             Some(json!({"total": 5, "by_status": {"completed": 3, "running": 1, "failed": 1}}))
         );
         assert_eq!(pages_summary(&[json!({})]), None);
+    }
+
+    #[test]
+    fn pages_carry_what_ingest_held_and_kept_and_steps_count_what_it_removed() {
+        let a = json!({"children": {"total": 2, "by_status": {}},
+                       "meta": {"held": {"known": 9, "to_remove": 7}},
+                       "steps": [{"kind": "discover"}, {"kind": "retract", "output": {"removed": 0}}]});
+        let b = json!({"children": {"total": 1, "by_status": {}},
+                       "meta": {"kept": {"unclaimed": 2, "other_walks": 1}},
+                       "steps": [{"kind": "retract", "output": {"removed": 3, "unfinished": true}},
+                                 {"kind": "retract", "output": {"removed": 2}}]});
+        let jobs = [a, b];
+        let p = pages_summary(&jobs).unwrap();
+        assert_eq!(p["held"], json!({"known": 9, "to_remove": 7}));
+        assert_eq!(p["kept"], json!({"unclaimed": 2, "other_walks": 1}));
+        assert_eq!(removed_by_ingest(&jobs), 5);
+        assert_eq!(nothing_left(p), json!({"total": 3, "by_status": {}}));
     }
 
     #[test]

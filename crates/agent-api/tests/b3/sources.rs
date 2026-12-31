@@ -570,6 +570,53 @@ async fn create_seals_credentials_never_returns_them() {
     );
 }
 
+#[tokio::test]
+async fn a_website_login_needs_its_key_and_keeps_it_out_of_answers() {
+    let w = world().await;
+    let site = |auth: Value| {
+        merged(
+            w.website("Members"),
+            json!({"config": {"urls": ["https://help.example.nl/returns"], "auth": auth}}),
+        )
+    };
+    let keyed =
+        |auth: Value, key: &str| merged(site(auth), json!({"credentials": {"secret": key}}));
+    for body in [
+        site(json!({"type": "cookie"})),
+        keyed(json!({"type": "basic"}), GOOD),
+        keyed(json!({"type": "none", "marker": "Sign out"}), GOOD),
+    ] {
+        let (s, b) = w.call(&w.km, "POST", "", body).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_source"),
+            "{b}"
+        );
+    }
+    let cookie = json!({"type": "cookie", "marker": "Sign out"});
+    let b = w.create(keyed(cookie.clone(), GOOD)).await;
+    assert_eq!(b["config"]["auth"], cookie);
+    assert_eq!(b["has_credentials"], true);
+    assert!(!b.to_string().contains(GOOD));
+    let id = b["id"].as_str().unwrap().to_string();
+    // a save without the key keeps it; another kind of login, or clearing the key, needs a new one
+    let (s, b) = w
+        .call(&w.km, "PUT", &format!("/{id}"), site(cookie.clone()))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for body in [
+        site(json!({"type": "bearer"})),
+        merged(site(cookie), json!({"credentials": null})),
+    ] {
+        let (s, b) = w.call(&w.km, "PUT", &format!("/{id}"), body).await;
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_source"),
+            "{b}"
+        );
+    }
+}
+
 // ---- save --------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
