@@ -915,7 +915,8 @@ pub(super) async fn verify_session(
     Ok(())
 }
 
-/// The verified customer a session was opened for (B7): read from the session row, never from a request.
+/// The verified customer of a session: the one it was opened for (B7), or the one a tenant IAM procedure verified in
+/// its conversation (`crate::iam::upgrade_identity`). Read from the session row, never from a request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KnownCustomer {
     pub customer_ref: String,
