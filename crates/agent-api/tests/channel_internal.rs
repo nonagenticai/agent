@@ -791,7 +791,9 @@ async fn an_inbound_handover_request_and_a_take_leave_one_open_item() {
     let (mut take_first, mut inbound_first) = (0, 0);
     for round in 0..5 {
         let wc = format!("wc-race{round}");
-        let (conv_id, _) = c.customer_case(&wc, &format!("{wc}-1"), "Hello").await;
+        let (conv_id, _) = c
+            .customer_session_case(&wc, &format!("{wc}-1"), "Hello")
+            .await;
         let msg = format!("{wc}-2");
         let (inbound, take) = tokio::join!(
             c.inbound(&wc, &msg, "I want a real person"),

@@ -40,7 +40,7 @@ fn template() -> Value {
         "key": "licence_estimate",
         "description": "An estimated licence price",
         "slots": {
-            "seats": {"type": "integer", "required": true, "min": 1.0, "max": 2000.0},
+            "seats": {"type": "integer", "required": true, "min": 1, "max": 2000},
             "plan": {"type": "enum", "values": ["basic", "pro"]}
         },
         "components": [
