@@ -343,7 +343,8 @@ fn detect_language_scored(text: &str) -> Option<(String, usize)> {
 /// answered "Arabic" at 0.92 for the Hebrew "כמה זה עולה?" and at 0.97 for the English "What is included in the
 /// Merqi Starter plan?", and the reply came back in Arabic both times — and because the newest B6 answer can come
 /// from an earlier message of the conversation (a handover request skips the gates: an English question then
-/// "Kan ik met iemand spreken?" gave an English handover notice).
+/// "Kan ik met iemand spreken?" gave an English handover notice). A B6 answer naming a script language (he, ar,
+/// ru, zh) whose letters do not appear in the message at all is impossible and is ignored.
 pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Option<String> {
     let served: Vec<String> = served
         .iter()
@@ -353,7 +354,9 @@ pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Opti
     if served.is_empty() {
         return None;
     }
-    let b6 = b6.and_then(language_tag);
+    let b6 = b6
+        .and_then(language_tag)
+        .filter(|tag| has_script(text, tag));
     let b6_served = b6
         .as_ref()
         .and_then(|tag| served.iter().find(|s| s.as_str() == tag.as_str()));
@@ -372,6 +375,34 @@ pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Opti
         Some(other) if other.as_str() != found.as_str() => Some(other.clone()),
         _ => Some(found.clone()),
     }
+}
+
+/// Whether `text` has at least one letter in the writing system of the script language `tag` (he, ar, ru, zh);
+/// any other tag is not a script language and has nothing to prove. Used to discard a B6 answer that names a
+/// script the message is not written in (live 2027-01-01: B6 answered Arabic at 0.97 for Latin-script messages).
+fn has_script(text: &str, tag: &str) -> bool {
+    if !matches!(tag, "he" | "ar" | "ru" | "zh") {
+        return true;
+    }
+    text.chars().any(|c| {
+        let u = c as u32;
+        match tag {
+            "he" => (0x0590..=0x05FF).contains(&u),
+            "ar" => {
+                (0x0600..=0x06FF).contains(&u)
+                    || (0x0750..=0x077F).contains(&u)
+                    || (0x08A0..=0x08FF).contains(&u)
+                    || (0xFB50..=0xFDFF).contains(&u)
+                    || (0xFE70..=0xFEFF).contains(&u)
+            }
+            "ru" => (0x0400..=0x04FF).contains(&u),
+            _ => {
+                (0x3400..=0x4DBF).contains(&u)
+                    || (0x4E00..=0x9FFF).contains(&u)
+                    || (0xF900..=0xFAFF).contains(&u)
+            }
+        }
+    })
 }
 
 /// The reply locale of a turn: the visitor's message language when the job serves more than one language (the job
@@ -2165,6 +2196,35 @@ mod tests {
         assert_eq!(
             message_language("Leveren jullie in België?", &merqi, Some("fr")).as_deref(),
             Some("nl")
+        );
+    }
+
+    #[test]
+    fn a_script_language_b6_answer_without_that_script_is_ignored() {
+        let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // Latin text: a B6 answer naming a script the message is not written in is impossible
+        assert_eq!(
+            message_language("Pricing?", &merqi, Some("ar")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            message_language("Pricing?", &merqi, Some("ru")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(message_language("Hallo", &merqi, Some("ar")), None);
+        assert_eq!(message_language("Merqi", &merqi, Some("he")), None);
+        // with the script present the B6 answer is kept (the detector still decides Hebrew text)
+        assert_eq!(
+            message_language("כמה זה עולה?", &merqi, Some("ar")).as_deref(),
+            Some("he")
+        );
+        // a Latin B6 answer on undecidable Latin text still stands
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
+            Some("fr")
         );
     }
 
