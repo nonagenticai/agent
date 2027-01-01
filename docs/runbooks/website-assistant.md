@@ -55,9 +55,13 @@ archived.
 - `POST /api/webchat/sessions` — open a session from the widget key; accepts
   optional `page_url` and `referrer` for attribution.
 - `POST /api/webchat/messages` — send visitor messages (`Authorization: Bearer <session_token>`).
-- `GET /api/webchat/conversations/{id}/messages?token=` — stored history.
-- `GET /api/webchat/conversations/{id}/events?token=` — SSE stream (`message` frames).
+- `GET /api/webchat/conversations/{id}/messages` — stored history.
+- `GET /api/webchat/conversations/{id}/events` — SSE stream (`message` frames).
 - `POST /api/webchat/conversations/{id}/agui` — AG-UI run over the same turn pipeline.
+
+The `conversations/{id}` routes take the conversation token in the `X-Webchat-Token` header and the
+session token as `Authorization: Bearer`. `?token=` and `?session=` are still accepted for older
+clients; the header wins.
 
 ## 2. Turn paths
 
@@ -216,13 +220,13 @@ surface (envelope list at most 64 KiB) before live frames as a `message` frame w
 applies it in place by `surfaceId`. Text-delivery replay honours `Last-Event-ID` /
 `last_event_id`: with a `msg/<id>` cursor core replays stored deliveries after it; when the
 last frame was a surface (not a `msg/` cursor) the newest deliveries replay and the client
-dedupes. `GET .../messages?token=&after_ms=` returns stored messages (`role`, `text`,
+dedupes. `GET .../messages?after_ms=` returns stored messages (`role`, `text`,
 `at_ms`, `attachments`), not surfaces — a reload paints surfaces from the events-stream
 replay. (The staff console's `GET /api/jobs/{job}/conversations/{id}` also returns the stored
 `surfaces[]`.)
 
-**AG-UI.** `POST /api/webchat/conversations/{id}/agui?token=<conversation_token>` (session
-bearer as header or `?session=`) runs the same turn pipeline and answers an SSE stream whose
+**AG-UI.** `POST /api/webchat/conversations/{id}/agui` (conversation token and session
+bearer as headers, §1) runs the same turn pipeline and answers an SSE stream whose
 every `data:` frame is one AG-UI event JSON object (the event type is the JSON `type`, not the
 SSE event name). Request body: `{threadId: "<conversation_id>", runId?,
 messages: [{role, text}], a2uiAction?}`; `threadId` must equal the conversation id (`400
@@ -474,17 +478,18 @@ agents with **HTTP 403 error code 1010**. Always send a browser `User-Agent`.
    messages response; the session token proves the session):
 
    ```bash
-   curl -sS 'https://chat.nonagentic.ai/api/webchat/conversations/<conversation_id>/messages?token=<conversation_token>' \
+   curl -sS 'https://chat.nonagentic.ai/api/webchat/conversations/<conversation_id>/messages' \
+     -H 'X-Webchat-Token: <conversation_token>' \
      -H 'Authorization: Bearer <session_token>' \
      -H "Origin: ${ORIGIN}" \
      -H 'User-Agent: Mozilla/5.0'
    ```
 
-   Stream live frames on `GET /api/webchat/conversations/<conversation_id>/events?token=<conversation_token>`
-   (with `Authorization: Bearer <session_token>` or `?session=<session_token>`); stored surfaces replay
+   Stream live frames on `GET /api/webchat/conversations/<conversation_id>/events`
+   (with the same two headers); stored surfaces replay
    first as `kind:"surface"` frames (`srf_<surfaceId>`). AG-UI runs use
-   `POST /api/webchat/conversations/<conversation_id>/agui?token=<conversation_token>` with the same
-   session proof, body `{"threadId":"<conversation_id>","messages":[{"role":"user","text":"<message>"}]}`,
+   `POST /api/webchat/conversations/<conversation_id>/agui` with the same
+   two headers, body `{"threadId":"<conversation_id>","messages":[{"role":"user","text":"<message>"}]}`,
    and replay surfaces as `ACTIVITY_SNAPSHOT` events before the text; see §2 for the full frame, action
    and refusal contract.
 

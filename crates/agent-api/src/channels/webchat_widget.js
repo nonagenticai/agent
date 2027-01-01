@@ -1325,19 +1325,10 @@
 
   /* Bytes are fetched with the session as a Bearer and shown from a blob: URL, so no token is ever in a src/href. */
   var blobs = {};
-  function fileUrl(id) {
-    return (
-      base + "/api/webchat/conversations/" + state.conv + "/attachments/" + id + "?token=" + encodeURIComponent(state.token)
-    );
-  }
   function fetchBlob(ref) {
     if (blobs[ref.id]) return blobs[ref.id];
     if (!state.conv || !state.token || !state.session) return Promise.resolve(null);
-    var p = fetch(fileUrl(ref.id), {
-      mode: "cors",
-      credentials: "omit",
-      headers: { authorization: "Bearer " + state.session }
-    })
+    var p = fetch(convUrl("attachments/" + ref.id), { mode: "cors", credentials: "omit", headers: convHeaders() })
       .then(function (res) {
         return res.ok ? res.blob() : null;
       })
@@ -2132,18 +2123,15 @@
   // ---- later messages (B12) -------------------------------------------------------------------------------------
   var events = null;
   function convUrl(what) {
-    /* the conversation token alone is not enough: the stream and the history also prove the session (it rides
-       in the query like the conversation token, because the stream is a GET read by fetch) */
-    return (
-      base +
-      "/api/webchat/conversations/" +
-      state.conv +
-      "/" +
-      what +
-      "?token=" +
-      encodeURIComponent(state.token) +
-      (state.session ? "&session=" + encodeURIComponent(state.session) : "")
-    );
+    return base + "/api/webchat/conversations/" + state.conv + "/" + what;
+  }
+
+  /* Every conversation read proves the conversation (its token) and the session, both in headers, never in a URL. */
+  function convHeaders() {
+    var h = {};
+    if (state.token) h["x-webchat-token"] = state.token;
+    if (state.session) h.authorization = "Bearer " + state.session;
+    return h;
   }
 
   function closeEvents() {
@@ -2212,8 +2200,9 @@
     events = client.open({
       url: function (lastId) {
         var u = convUrl("events");
-        return lastId ? u + "&last_event_id=" + encodeURIComponent(lastId) : u;
+        return lastId ? u + "?last_event_id=" + encodeURIComponent(lastId) : u;
       },
+      headers: convHeaders,
       fetch: window.fetch.bind(window),
       onEvent: function (ev) {
         handleStreamEvent(ev.event, ev.data, ev.id);
@@ -2225,13 +2214,34 @@
     });
   }
 
+  /* A history read that got no usable answer (offline, or an edge replica of the previous release during a rollout)
+     is read again after 1, 2, 4, 8, 16 and 30 s. */
+  var HISTORY_RETRIES = 6;
+  var historyTimer = null;
+  function retryHistory(attempt) {
+    clearTimeout(historyTimer);
+    if (attempt >= HISTORY_RETRIES) return;
+    historyTimer = setTimeout(function () {
+      resume(attempt + 1);
+    }, Math.min(30000, 1000 * Math.pow(2, attempt)));
+  }
+
   /* After a reload: replace the local turns with the stored conversation, then listen. */
-  async function resume() {
+  async function resume(attempt) {
+    attempt = attempt || 0;
+    clearTimeout(historyTimer);
     if (!state.conv || !state.token) return;
+    var conv = state.conv;
+    var newest = state.messages[state.messages.length - 1];
     try {
-      var res = await fetch(convUrl("messages"), { mode: "cors", credentials: "omit" });
+      var res = await fetch(convUrl("messages"), { mode: "cors", credentials: "omit", headers: convHeaders() });
       if (res.ok) {
         var j = await res.json();
+        if (attempt) {
+          if (state.conv !== conv) return;
+          /* the visitor wrote or an answer came in meanwhile: this read may lack it, so read again */
+          if (busy || state.messages[state.messages.length - 1] !== newest) return retryHistory(attempt);
+        }
         /* the admin's current customer-files switch (the edge adds it to every history read) */
         if (j && j.attachments === false && state.attach !== false) filesTurnedOff(true);
         else if (j && j.attachments === true && state.attach === false) {
@@ -2275,6 +2285,10 @@
         save();
         render();
       } else if (res.status === 403 || res.status === 401) {
+        var refused = await failureOf(res);
+        if (state.conv !== conv) return;
+        /* a replica of the previous release does not know the header: ask again before giving the conversation up */
+        if (refused.code === "invalid_token" && attempt < HISTORY_RETRIES) return retryHistory(attempt);
         /* a refused conversation token, or a session that ended or was blocked: the conversation is over */
         state.conv = null;
         state.token = null;
@@ -2284,7 +2298,8 @@
         return;
       }
     } catch (e) {
-      /* history is best effort: keep the local turns */
+      /* history is best effort: keep the local turns meanwhile */
+      if (state.conv === conv) retryHistory(attempt);
     }
     openEvents();
   }

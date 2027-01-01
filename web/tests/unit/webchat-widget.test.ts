@@ -477,8 +477,9 @@ describe('webchat widget messages', () => {
 				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
 					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
 				}
-				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
-				if (url.includes('/events?')) return sseRes(events);
+				if (url.endsWith('/messages') && init?.method !== 'POST')
+					return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events')) return sseRes(events);
 				return jsonRes(404, {});
 			},
 		});
@@ -504,8 +505,9 @@ describe('webchat widget messages', () => {
 				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
 					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
 				}
-				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
-				if (url.includes('/events?')) return sseRes(frame('msg/a') + frame('msg/b') + frame('msg/a'));
+				if (url.endsWith('/messages') && init?.method !== 'POST')
+					return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events')) return sseRes(frame('msg/a') + frame('msg/b') + frame('msg/a'));
 				return jsonRes(404, {});
 			},
 		});
@@ -642,8 +644,9 @@ describe('webchat widget open API, click bindings and surfaces', () => {
 				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
 					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
 				}
-				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
-				if (url.includes('/events?')) return sseRes(sse);
+				if (url.endsWith('/messages') && init?.method !== 'POST')
+					return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events')) return sseRes(sse);
 				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
 					return jsonRes(200, {
 						status: 'answered',
@@ -811,8 +814,9 @@ describe('webchat widget retry_after_s hints', () => {
 				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
 					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
 				}
-				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
-				if (url.includes('/events?')) {
+				if (url.endsWith('/messages') && init?.method !== 'POST')
+					return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events')) {
 					eventCalls += 1;
 					if (eventCalls === 1) return sseRes(frame);
 					return jsonRes(403, { error: { code: 'forbidden' } });
@@ -1060,8 +1064,9 @@ describe('webchat widget core SSE answers', () => {
 				if (url.endsWith('/api/webchat/sessions') && init?.method === 'POST') {
 					return jsonRes(200, { session_token: 'sess-1', display: {}, csat_enabled: true });
 				}
-				if (url.includes('/messages?')) return jsonRes(200, { messages: [], attachments: true });
-				if (url.includes('/events?')) return sseRes(surfaceSse);
+				if (url.endsWith('/messages') && init?.method !== 'POST')
+					return jsonRes(200, { messages: [], attachments: true });
+				if (url.includes('/events')) return sseRes(surfaceSse);
 				if (url.endsWith('/api/webchat/messages') && init?.method === 'POST') {
 					actionPosts += 1;
 					return sseRes(errorSse);
