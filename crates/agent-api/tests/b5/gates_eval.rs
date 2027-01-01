@@ -356,6 +356,7 @@ async fn runtime_evaluate_logs_evaluation_and_answers_without_text() {
                 activity: None,
                 conversation_id: Some("conv-t10"),
                 case_id: Some("C-1"),
+                eval_run_id: None,
             },
             log: Some(LogAt {
                 case: &case,

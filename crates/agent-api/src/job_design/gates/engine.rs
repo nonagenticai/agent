@@ -26,7 +26,8 @@
 //! - Usage: one `usage_event` row per model call (`source = "gate"`, `use` = the point's label: `gate_r1` for the
 //!   judge and the Laya part alike, the model field distinguishes them), written with metering emit OFF whatever
 //!   the deployment says: Laya is billed by license-authz on the Laya licence and the router meters `local-llm`,
-//!   so agent writes no outbox / billing row (plan "Global constraints", no double billing).
+//!   so agent writes no outbox / billing row (plan "Global constraints", no double billing). A replay an eval run
+//!   makes ([`UsageBy::eval_run_id`]) writes the same row under that run (`source = "eval"`, `use = "eval_subject"`).
 //! - The verdict log ([`log`]): one `gate_evaluation` row per runtime gate-point call that asked something with a
 //!   bound provider (T12: an unbound point logs nothing), and
 //!   one `gate_answer` row per asked question (the answer LABEL and key, never the customer or reply text). The
@@ -150,6 +151,8 @@ pub struct UsageBy<'a> {
     pub activity: Option<&'a str>,
     pub conversation_id: Option<&'a str>,
     pub case_id: Option<&'a str>,
+    /// The eval run the evaluation is a subject call of (`None` outside the eval platform).
+    pub eval_run_id: Option<Uuid>,
 }
 
 /// Where a runtime run is logged (the playground passes none).
@@ -652,28 +655,35 @@ async fn finish_evaluate(
     }
     let mut tx = store::begin_job(&st.db, input.tenant, input.job.id).await?;
     for c in &calls {
-        usage::emit(
-            &mut tx,
-            &MeteringConfig::default(),
-            &UsageEvent {
-                job_id: Some(input.job.id),
-                source: USAGE_SOURCE,
-                use_: usage_label(input.point),
-                activity: input.usage.activity,
-                conversation_id: input.usage.conversation_id,
-                case_id: input.usage.case_id,
-                actor: input.usage.actor,
-                usage: &LlmUsage {
-                    provider_id: c.bound.provider_id.clone(),
-                    model: c.model_name(),
-                    funding: c.bound.funding.to_owned(),
-                    tokens_in: clamp_i64(c.tokens_in),
-                    tokens_out: clamp_i64(c.tokens_out),
-                    latency_ms: clamp_i64(c.latency_ms),
-                },
-            },
-        )
-        .await?;
+        let usage = LlmUsage {
+            provider_id: c.bound.provider_id.clone(),
+            model: c.model_name(),
+            funding: c.bound.funding.to_owned(),
+            tokens_in: clamp_i64(c.tokens_in),
+            tokens_out: clamp_i64(c.tokens_out),
+            latency_ms: clamp_i64(c.latency_ms),
+        };
+        let event = UsageEvent {
+            job_id: Some(input.job.id),
+            source: USAGE_SOURCE,
+            use_: usage_label(input.point),
+            activity: input.usage.activity,
+            conversation_id: input.usage.conversation_id,
+            case_id: input.usage.case_id,
+            actor: input.usage.actor,
+            usage: &usage,
+        };
+        let metering = MeteringConfig::default();
+        match input.usage.eval_run_id {
+            Some(run_id) => {
+                let event = UsageEvent {
+                    use_: crate::eval::report::USE_SUBJECT,
+                    ..event
+                };
+                usage::emit_eval(&mut tx, &metering, &event, run_id).await?
+            }
+            None => usage::emit(&mut tx, &metering, &event).await?,
+        };
     }
     if let Some(at) = logged {
         let entry = LogEntry {

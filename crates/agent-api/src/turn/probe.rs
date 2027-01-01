@@ -21,7 +21,8 @@
 //!   always `test`: the demo stub serves, a prod-only route does not.
 //! - **No writes by default.** No `agent_case`, `case_event`, `conversation*`, `operation_call*` or handover row, no
 //!   audit row and no Redis key. The only write is one `usage_event` (`source = "validation"`, D56) per model call,
-//!   in its own transaction after the probe finished.
+//!   in its own transaction after the probe finished. A probe an eval run makes ([`ProbeOpts::for_eval_run`]) writes
+//!   the same one row per call under that run instead (`source = "eval"`, `use = "eval_subject"`).
 //! - **Budget.** [`BUDGET`] (20 s, B8-5) for the whole probe; over it → 503 `unavailable` and nothing is stored (the
 //!   usage of a probe that ran out of time is not emitted: no answer came of it).
 //!
@@ -128,6 +129,8 @@ pub struct ProbeOpts {
     /// Opt in to the bounded validated-write mode (default false: read-only, every write in `would_call`). Only
     /// dry-run `surface.show` and stub-instance writes run; any other write is `write_probe_unsupported`.
     pub allow_writes: bool,
+    /// The eval run the probe is a subject call of: its model calls are metered under that run.
+    pub eval_run_id: Option<uuid::Uuid>,
 }
 
 impl ProbeOpts {
@@ -140,6 +143,7 @@ impl ProbeOpts {
             executors: Executors::default().with_instance(instance),
             budget: BUDGET,
             allow_writes: false,
+            eval_run_id: None,
         }
     }
 
@@ -153,6 +157,12 @@ impl ProbeOpts {
     /// 20 s default; bounded by the caller's own scenario budget).
     pub fn with_budget(mut self, budget: Duration) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Meter the probe's model calls under the eval run `run_id` instead of as `validation`.
+    pub fn for_eval_run(mut self, run_id: uuid::Uuid) -> Self {
+        self.eval_run_id = Some(run_id);
         self
     }
 }
@@ -265,21 +275,26 @@ pub async fn probe_turn_with(
     if !calls.is_empty() {
         let mut tx = store::begin_job(&st.db, acting.tenant, job.id).await?;
         for (label, usage) in &calls {
-            crate::usage::emit(
-                &mut tx,
-                &st.cfg.metering,
-                &crate::usage::UsageEvent {
-                    job_id: Some(job.id),
-                    source: SOURCE,
-                    use_: label,
-                    activity: None,
-                    conversation_id: None,
-                    case_id: None,
-                    actor: &acting.caller.sub,
-                    usage,
-                },
-            )
-            .await?;
+            let event = crate::usage::UsageEvent {
+                job_id: Some(job.id),
+                source: SOURCE,
+                use_: label,
+                activity: None,
+                conversation_id: None,
+                case_id: None,
+                actor: &acting.caller.sub,
+                usage,
+            };
+            match opts.eval_run_id {
+                Some(run_id) => {
+                    let event = crate::usage::UsageEvent {
+                        use_: crate::eval::report::USE_SUBJECT,
+                        ..event
+                    };
+                    crate::usage::emit_eval(&mut tx, &st.cfg.metering, &event, run_id).await?
+                }
+                None => crate::usage::emit(&mut tx, &st.cfg.metering, &event).await?,
+            };
         }
         tx.commit().await?;
     }

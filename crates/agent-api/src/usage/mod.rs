@@ -16,7 +16,7 @@ pub mod emit;
 pub mod report;
 
 pub use crate::turn::qualify::LlmUsage;
-pub use emit::{UsageEvent, emit};
+pub use emit::{UsageEvent, emit, emit_eval};
 
 /// billing `cost_source`, `service_key` and `app_id` of every cost event (EMITTER_GUIDE.md registry).
 pub const COST_SOURCE: &str = "agent";

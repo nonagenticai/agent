@@ -286,6 +286,7 @@ async fn evaluate_point(
                 activity: None,
                 conversation_id: None,
                 case_id: None,
+                eval_run_id: None,
             },
             log: None,
         },
