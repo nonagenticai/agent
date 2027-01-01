@@ -4,8 +4,9 @@ This directory holds the executable acceptance record for the chat (website assi
 channel, Poppy, job-authoring assistant, #313, #314) stories:
 
 - **`chat.feature`** — one Gherkin document consolidating every chat scenario, with the exact
-  `@verify=<id>` tag and scenario text copied from its source document or issue. Each scenario also
-  carries a status tag (below). The origin of each block is named in the feature header.
+  `@verify=<id>` tag and scenario text copied from its source document or issue (`CHAT-SILENT-1` is
+  written from its tests). Each scenario also carries a status tag (below). The origin of each
+  block is named in the feature header.
 - **`chat-manifest.json`** — the scenario → test manifest. One entry per `@verify` id:
   `{id, status, tests: [{file, test}], notes}`. `file` is repo-relative; `test` is the Rust `fn`
   name (module path prefix omitted) or the vitest title string. `notes` says what is proven and
@@ -29,7 +30,7 @@ channel, Poppy, job-authoring assistant, #313, #314) stories:
 | `@partial` | the repo proves part; the rest is live-tenant config, a prompt, or a sibling service |
 | `@live-measurement` | measured on the deployed estate (issues #270, #272, #275, #289, #294, #295 and the WSA live items); not reproducible as a repo test |
 | `@external` | verified outside this repo (Conveyor, the MCP server) |
-| `@unimplemented` | accepted in an open or pruned issue with no code or test: `#317 SAFE-*` (open, pruned from PR #318 by the owner) and the Wave-1 A4 `site-voice-bargein` |
+| `@unimplemented` | accepted with no code or test: the Wave-1 A4 `site-voice-bargein` |
 
 Only `@covered` and `@partial` entries name tests. Live/external/unimplemented entries name none
 and the validator enforces that.
@@ -70,7 +71,7 @@ the receipt carries the run id, job id and head SHA it was given.
 - `docs/plans/web-presence/wave2-poppy.md` — `poppy-*` (18)
 - `docs/plans/job-authoring-assistant/DESIGN.md` — `ja-*` (12)
 - issues #313 (`KNOW-*`, 10) and #314 (`CHAT-*`, 25)
-- issue #317 (`SAFE-*`, 9) — open, not implemented
+- `CHAT-SILENT-1` — written from the existing tests it names, not copied from a document or issue
 - issues #270, #272, #275, #289, #294, #295 — the seven `@live-measurement` gate/site criteria
 
 Scenarios from other closed chat issues (for example the rest of #270/#272/#275/#289/#294/#295)
