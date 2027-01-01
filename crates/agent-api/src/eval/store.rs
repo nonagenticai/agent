@@ -21,8 +21,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::climb::{
-    self, Decision, Goal, HoldReading, Movement, PriorPattern, RoundOutcome, RunSignature,
-    Stopping, comparable,
+    self, Decision, Goal, HoldReading, Movement, PriorPattern, RevertReason, RoundOutcome,
+    RunSignature, Stopping, comparable,
 };
 use super::grade;
 use super::judge::{self, JudgeRequest};
@@ -42,6 +42,7 @@ use crate::providers::llm::{self, Use};
 use crate::state::AppState;
 use crate::tenancy::TenantCtx;
 use crate::turn::probe::{self, ProbeOpts};
+use crate::usage::{self, UsageEvent};
 
 /// The per-attempt budget of a `chat_turn` case's isolated probe turn (the draft-validation probe budget).
 const CHAT_TURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1515,18 +1516,6 @@ pub struct RunCtx<'a> {
     pub actor: &'a str,
 }
 
-/// One usage ledger row a subject or judge call made (written with `source = 'eval'` and `eval_run_id`).
-pub struct MeteredUsage {
-    pub use_: &'static str,
-    pub provider_id: String,
-    pub model: String,
-    pub funding: String,
-    pub tokens_in: i64,
-    pub tokens_out: i64,
-    pub calls: i32,
-    pub latency_ms: i64,
-}
-
 /// A successful subject execution.
 pub struct SubjectOk {
     /// The output document the graders read.
@@ -1547,8 +1536,6 @@ pub struct SubjectOk {
     pub operation_call_ids: Vec<String>,
     /// The `gate_evaluation.id`s the run logged (empty: the eval replay writes no gate log).
     pub gate_evaluation_ids: Vec<i64>,
-    /// The `usage_event` row the subject's model calls bill (none for `scripted`).
-    pub meter: Option<MeteredUsage>,
 }
 
 /// What executing one slot's subject produced.
@@ -1623,8 +1610,9 @@ fn failure_class(raw: &str) -> &'static str {
     }
 }
 
-/// **The one subject entry point.** Executes one `(case, rep)` slot for `instrument` at 1-based `attempt` and
-/// `round` (the run's climb round; 0 outside a climb).
+/// **The one subject entry point.** Executes one `(case, rep)` slot of `run` for `instrument` at 1-based `attempt`.
+/// The subject's model calls are metered where they are made, one ledger row per call, under the run
+/// (`eval_subject`), so a failed slot's calls count toward the run too.
 ///
 /// - `scripted` — the deterministic test fixture:
 ///   - `case.input.subject_output_by_round[<round>]` (when present for this round) else
@@ -1647,12 +1635,12 @@ pub async fn execute_slot(
     instrument: &InstrumentRow,
     case: &CaseRow,
     attempt: i32,
-    round: i32,
+    run: &RunRow,
 ) -> SubjectOutcome {
     match instrument.subject_kind.as_str() {
-        "scripted" => scripted_slot(case, attempt, round),
-        "chat_turn" => chat_turn_slot(c, ctx, instrument, case).await,
-        "gate_point" => gate_point_slot(c, ctx, instrument, case).await,
+        "scripted" => scripted_slot(case, attempt, run.round),
+        "chat_turn" => chat_turn_slot(c, ctx, instrument, case, run.id).await,
+        "gate_point" => gate_point_slot(c, ctx, instrument, case, run.id).await,
         other => failed(
             "harness",
             format!("subject kind `{other}` is not wired in this executor"),
@@ -1722,18 +1710,18 @@ fn scripted_slot(case: &CaseRow, attempt: i32, round: i32) -> SubjectOutcome {
         latency_ms: 0,
         operation_call_ids: Vec::new(),
         gate_evaluation_ids: Vec::new(),
-        meter: None,
     }))
 }
 
 /// One isolated test turn through B4's probe turn (`crate::turn::probe::probe_turn_with`) on the job's test
-/// (draft) design: read-only by default, no conversation, case or operation rows; the only ledger row is the
-/// probe's own usage (and this slot's `eval_subject` row).
+/// (draft) design: read-only by default, no conversation, case or operation rows; the probe meters its own model
+/// calls under the run.
 async fn chat_turn_slot(
     c: &mut PgConnection,
     ctx: &RunCtx<'_>,
     instrument: &InstrumentRow,
     case: &CaseRow,
+    run_id: Uuid,
 ) -> SubjectOutcome {
     let Some(message) = case.input.get("message").and_then(Value::as_str) else {
         return failed(
@@ -1745,7 +1733,9 @@ async fn chat_turn_slot(
         Ok(d) => d,
         Err(e) => return failed("harness", e.to_string()),
     };
-    let opts = ProbeOpts::new(ctx.st).with_budget(CHAT_TURN_BUDGET);
+    let opts = ProbeOpts::new(ctx.st)
+        .with_budget(CHAT_TURN_BUDGET)
+        .for_eval_run(run_id);
     let started = Instant::now();
     let probe =
         match probe::probe_turn_with(ctx.st, ctx.tenant, ctx.job, design, message, &opts).await {
@@ -1789,7 +1779,6 @@ async fn chat_turn_slot(
         json!({"role": "assistant", "content": reply}),
     ];
     let mut served_model = instrument.model_ref.clone();
-    let mut meter = None;
     if probe.usage.calls > 0 {
         let of = DesignOf::Draft;
         let resolved = llm::resolve(
@@ -1803,41 +1792,11 @@ async fn chat_turn_slot(
         .await
         .ok()
         .flatten();
-        let (provider_id, model, funding) = match resolved {
-            Some(r) => (
-                r.provider_id
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| r.service.clone()),
-                if r.model.trim().is_empty() {
-                    instrument.model_ref.clone()
-                } else {
-                    r.model.clone()
-                },
-                r.funding,
-            ),
-            None => (
-                "eval_chat_turn".to_owned(),
-                if instrument.model_ref.trim().is_empty() {
-                    "unknown".to_owned()
-                } else {
-                    instrument.model_ref.clone()
-                },
-                "local_gpu",
-            ),
-        };
-        if !model.trim().is_empty() {
-            served_model = model.clone();
+        match resolved {
+            Some(r) if !r.model.trim().is_empty() => served_model = r.model,
+            None if instrument.model_ref.trim().is_empty() => served_model = "unknown".to_owned(),
+            _ => {}
         }
-        meter = Some(MeteredUsage {
-            use_: report::USE_SUBJECT,
-            provider_id,
-            model: model.trim().to_owned(),
-            funding: funding.to_owned(),
-            tokens_in: probe.usage.tokens_in,
-            tokens_out: probe.usage.tokens_out,
-            calls: i32::try_from(probe.usage.calls).unwrap_or(i32::MAX),
-            latency_ms: probe.usage.latency_ms,
-        });
     }
     SubjectOutcome::Ok(Box::new(SubjectOk {
         output,
@@ -1854,7 +1813,6 @@ async fn chat_turn_slot(
         latency_ms,
         operation_call_ids: Vec::new(),
         gate_evaluation_ids: Vec::new(),
-        meter,
     }))
 }
 
@@ -1864,6 +1822,7 @@ async fn gate_point_slot(
     ctx: &RunCtx<'_>,
     instrument: &InstrumentRow,
     case: &CaseRow,
+    run_id: Uuid,
 ) -> SubjectOutcome {
     let point_name = case.input.get("point").and_then(Value::as_str).or_else(|| {
         (!instrument.entry_point.is_empty()).then_some(instrument.entry_point.as_str())
@@ -1924,6 +1883,7 @@ async fn gate_point_slot(
                 activity: None,
                 conversation_id: None,
                 case_id: None,
+                eval_run_id: Some(run_id),
             },
             log: None,
         },
@@ -1985,7 +1945,6 @@ async fn gate_point_slot(
         latency_ms,
         operation_call_ids: Vec::new(),
         gate_evaluation_ids,
-        meter: None,
     }))
 }
 
@@ -2140,28 +2099,26 @@ async fn grade_output(
                         };
                     }
                 };
-                let meter = MeteredUsage {
+                let event = UsageEvent {
+                    job_id: Some(input.instrument.job_id),
+                    source: usage::emit::EVAL_SOURCE,
                     use_: report::USE_JUDGE,
-                    provider_id: outcome.provider_id.clone(),
-                    model: outcome.model.clone(),
-                    funding: outcome.funding.to_owned(),
-                    tokens_in: outcome.usage.tokens_in,
-                    tokens_out: outcome.usage.tokens_out,
-                    calls: 1,
-                    latency_ms: outcome.usage.latency_ms,
+                    activity: None,
+                    conversation_id: None,
+                    case_id: None,
+                    actor: ctx.actor,
+                    usage: &outcome.usage,
                 };
-                if let Err(e) =
-                    insert_usage(c, input.instrument.job_id, run_id, ctx.actor, &meter).await
-                {
+                if let Err(e) = usage::emit_eval(c, &ctx.st.cfg.metering, &event, run_id).await {
                     return SlotGrade::Failed {
                         failure_class: "harness",
                         message: bounded(e.to_string()),
                     };
                 }
                 judge_calls += 1;
-                judge_tokens_in += meter.tokens_in;
-                judge_tokens_out += meter.tokens_out;
-                judge_latency_ms += meter.latency_ms;
+                judge_tokens_in += outcome.usage.tokens_in;
+                judge_tokens_out += outcome.usage.tokens_out;
+                judge_latency_ms += outcome.usage.latency_ms;
                 judge_model = Some(outcome.model.clone());
                 match grade::grade_metric(
                     &metric.key,
@@ -2281,37 +2238,6 @@ async fn upsert_trace(
     Ok(())
 }
 
-/// Write one `usage_event` row for the eval ledger (`source = 'eval'`, `eval_run_id = run_id`). The tenant comes
-/// from the connection's scope (`app_current_tenant()`).
-async fn insert_usage(
-    c: &mut PgConnection,
-    job_id: Uuid,
-    run_id: Uuid,
-    actor: &str,
-    m: &MeteredUsage,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO usage_event (job_id, event_key, source, \"use\", actor, provider_id, model, funding, \
-                tokens_in, tokens_out, calls, latency_ms, eval_run_id) \
-         VALUES ($1, $2, 'eval', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-    )
-    .bind(job_id)
-    .bind(Uuid::now_v7())
-    .bind(m.use_)
-    .bind(actor)
-    .bind(&m.provider_id)
-    .bind(&m.model)
-    .bind(&m.funding)
-    .bind(m.tokens_in.max(0))
-    .bind(m.tokens_out.max(0))
-    .bind(m.calls.max(0))
-    .bind(m.latency_ms.max(0))
-    .bind(run_id)
-    .execute(&mut *c)
-    .await?;
-    Ok(())
-}
-
 async fn insert_result(
     c: &mut PgConnection,
     run_id: Uuid,
@@ -2344,9 +2270,41 @@ async fn insert_result(
     Ok(())
 }
 
+/// `(spent, ceiling)` in cents when the run's ledger spend has reached its ceiling; `None` below it or without one.
+async fn ceiling_reached(
+    c: &mut PgConnection,
+    run: &RunRow,
+    prices: &Value,
+) -> ApiResult<Option<(f64, i32)>> {
+    let Some(ceiling) = run.cost_ceiling_cents else {
+        return Ok(None);
+    };
+    let usage = usage_rows(c, run.id).await?;
+    let cost = report::price_usage(&usage, prices);
+    if cost.unit != "cents" {
+        return Err(ApiError::Unprocessable(
+            "ceiling_unpriceable",
+            "The run has a cents ceiling but the version prices no tokens.".into(),
+        ));
+    }
+    Ok((cost.total >= f64::from(ceiling)).then_some((cost.total, ceiling)))
+}
+
+/// Set the cost ceiling of a run (a resume may name a new one).
+pub async fn set_run_ceiling(c: &mut PgConnection, run_id: Uuid, ceiling: i32) -> ApiResult<()> {
+    sqlx::query("UPDATE eval_run SET cost_ceiling_cents = $1, updated_at = now() WHERE id = $2")
+        .bind(ceiling)
+        .bind(run_id)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
 /// Execute every unfilled `(case, rep)` slot of a run inline (the MVP executor: no worker queue). A slot that
 /// already has a result row is skipped (start = resume); a slot whose earlier attempt failed is re-run with the
-/// next attempt number and the failed attempt stays in `eval_attempt_error`.
+/// next attempt number and the failed attempt stays in `eval_attempt_error`. The cost ceiling is read before every
+/// unfilled slot: a run that reaches it stops there and ends `partial` with the slots it filled; resuming it is
+/// 409 `cost_ceiling_reached` until the ceiling is raised.
 pub async fn execute_run(
     c: &mut PgConnection,
     ctx: &RunCtx<'_>,
@@ -2364,24 +2322,13 @@ pub async fn execute_run(
             ),
         ));
     }
-    if let Some(ceiling) = run.cost_ceiling_cents {
-        let usage = usage_rows(c, run.id).await?;
-        let cost = report::price_usage(&usage, &version.prices);
-        if cost.unit != "cents" {
-            return Err(ApiError::Unprocessable(
-                "ceiling_unpriceable",
-                "The run has a cents ceiling but the version prices no tokens.".into(),
-            ));
-        }
-        if cost.total >= ceiling as f64 {
-            return Err(ApiError::Conflict(
-                "cost_ceiling_reached",
-                format!(
-                    "The run has spent {:.2} cents against its ceiling of {ceiling}; no further execution is admitted.",
-                    cost.total
-                ),
-            ));
-        }
+    if let Some((spent, ceiling)) = ceiling_reached(c, run, &version.prices).await? {
+        return Err(ApiError::Conflict(
+            "cost_ceiling_reached",
+            format!(
+                "The run has spent {spent:.2} cents against its ceiling of {ceiling}; no further execution is admitted."
+            ),
+        ));
     }
     let cases = list_cases(c, instrument.id).await?;
     let metrics = list_metrics(c, instrument.id).await?;
@@ -2392,7 +2339,7 @@ pub async fn execute_run(
     .bind(run.id)
     .execute(&mut *c)
     .await?;
-    for rep in 0..run.reps {
+    'slots: for rep in 0..run.reps {
         for case in &cases {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM eval_case_result WHERE run_id = $1 AND case_id = $2 AND rep = $3)",
@@ -2405,6 +2352,9 @@ pub async fn execute_run(
             if exists {
                 continue;
             }
+            if ceiling_reached(c, run, &version.prices).await?.is_some() {
+                break 'slots;
+            }
             let max_attempt: i32 = sqlx::query_scalar(
                 "SELECT COALESCE(MAX(attempt), 0) FROM eval_attempt_error WHERE run_id = $1 AND case_id = $2 AND rep = $3",
             )
@@ -2414,7 +2364,7 @@ pub async fn execute_run(
             .fetch_one(&mut *c)
             .await?;
             let attempt = max_attempt + 1;
-            match execute_slot(c, ctx, instrument, case, attempt, run.round).await {
+            match execute_slot(c, ctx, instrument, case, attempt, run).await {
                 SubjectOutcome::Failed {
                     failure_class,
                     message,
@@ -2435,9 +2385,6 @@ pub async fn execute_run(
                         )
                         .await?;
                         continue;
-                    }
-                    if let Some(meter) = &subject.meter {
-                        insert_usage(c, instrument.job_id, run.id, ctx.actor, meter).await?;
                     }
                     let meta = subject.meta();
                     upsert_trace(c, run.id, case.id, rep, &subject).await?;
@@ -3006,15 +2953,24 @@ pub async fn settle_climb(
             in_flight = Some((row.round, row.id, row.status.clone()));
             break;
         };
-        let decision = climb::keep_or_revert(
-            goal,
-            &base_outcome,
-            &numbers.outcome,
-            base_spend,
-            numbers.spend,
-            prior,
-            delta,
-        );
+        // A round its ceiling stopped ran part of the instrument: a smaller spend or a partial mean is no win.
+        let ceiling_stopped = row.status == "partial"
+            && row
+                .cost_ceiling_cents
+                .is_some_and(|ceiling| numbers.spend >= f64::from(ceiling));
+        let decision = if ceiling_stopped {
+            Decision::Revert(RevertReason::CeilingReached)
+        } else {
+            climb::keep_or_revert(
+                goal,
+                &base_outcome,
+                &numbers.outcome,
+                base_spend,
+                numbers.spend,
+                prior,
+                delta,
+            )
+        };
         let pattern = PriorPattern {
             train: goal
                 .direction

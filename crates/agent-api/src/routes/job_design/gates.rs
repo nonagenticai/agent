@@ -391,6 +391,7 @@ async fn evaluate_gates(
                 activity: None,
                 conversation_id: None,
                 case_id: None,
+                eval_run_id: None,
             },
             log: None,
         },

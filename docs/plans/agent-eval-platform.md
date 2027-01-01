@@ -91,9 +91,11 @@ and in `tests/common/classes.rs`.
     questions in its draft design). `prompt`, `instructions`, `knowledge_retrieval` and `release` remain refused at
     run start with `422 subject_not_wired`.
   - `execute_run` runs every unfilled `(case, rep)` slot inline: skip filled slots (start = resume), failed subject
-    or grader attempts append `eval_attempt_error` (never a slot), success meters the subject (`eval_subject`),
-    stores the trace and grades every metric (judge calls metered as `eval_judge`; perf metrics measured into the
-    grade map).
+    or grader attempts append `eval_attempt_error` (never a slot), success stores the trace and grades every metric
+    (judge calls metered as `eval_judge`; perf metrics measured into the grade map). Each model call is one ledger
+    row, written where the call is made (`usage::emit_eval`). The cost ceiling is read before every unfilled slot:
+    a run that reaches it ends `partial`; starting it again is `409 cost_ceiling_reached` until `POST …/runs` names
+    a higher `cost_ceiling_cents`. A climb round its ceiling stopped is reverted (`cost_ceiling_reached`).
   - `execute_regrade` re-grades the source run's stored `eval_trace.raw_output` under a new version — no subject
     call, no new subject usage (judge calls the new graders need are metered to the new run).
   - `readiness` — recomputed digest + missing list (`version`, `cases`, `metrics`, `split`, `eval_inputs`,
@@ -207,13 +209,13 @@ intersection and a paired delta 95 % CI. Stop: settles every round, writes the n
    - `chat_turn` — one isolated test turn through B4's probe turn (`probe_turn_with`) on the job's test (draft)
      design, read-only (no writes; no conversation/case/operation_call rows); output carries `reply`/`answer`,
      `citations`/`cited`, `operation_calls` (would-call / ok), `handover`, `would_call`, `writes`, `ran`. Subject
-     usage is metered as `eval_subject` from the probe's usage totals.
+     usage is metered by the probe itself, one `eval_subject` row per call under the run (no `validation` row).
    - `gate_point` — a gate-engine replay over the job's effective gate questions in its test (draft) design:
      `case.input.point` (or the instrument's `entry_point`) names `P1`/`P2`/`R1`; `case.input.state` (else
      `case.input.message` as the P1 state string) is the state; optional `target_gate` names the deciding gate the
      output reports. Output: `decision`, `gate`, `deciding`, `asked`, `called`, `model`; graded with
-     `gate_verdict`. The replay writes no gate log (`gate_evaluation_ids` stays empty; the engine meters its own
-     calls under `source='gate'`).
+     `gate_verdict`. The replay writes no gate log (`gate_evaluation_ids` stays empty); the engine meters its own
+     calls as `eval_subject` under the run, with no outbox row (they are billed by the router and license-authz).
    - `prompt`, `instructions`, `knowledge_retrieval`, `release` remain honestly refused at run start with
      `422 subject_not_wired`.
 3. **Audit** (`0316_eval_audit.sql`, `eval::audit`, routes `…/audits`): oracle (answer key × deterministic grader
@@ -226,7 +228,7 @@ intersection and a paired delta 95 % CI. Stop: settles every round, writes the n
    (`grader.source` defaulting to the metric key: `latency_ms`, `tokens_in`, `tokens_out`, `tokens`, `calls`,
    `cents` priced from the version's prices, `operation_calls`, `gate_evaluations`, or a numeric field of the
    output/usage) so the report's `perf` stats populate. `POST …/human` scores a `pending_label` slot for a human
-   metric and moves it to `ok` (report counts it). `GET …/export` returns JSONL (run, results, traces), never the
+   metric; once every human metric has its score the slot is `ok` (report counts it). `GET …/export` returns JSONL (run, results, traces), never the
    answer key, hiding held-out rows from a non-approver and reporting how many it hid (not gzipped).
 5. **UI** — `/admin/jobs/[job]/evals` (`web/src/routes/admin/jobs/[job]/evals/+page.svelte`): instruments, cases
    (expected write-only), metrics/graders, split/versions, runs + report tiles/results/human score/regrade/export,
