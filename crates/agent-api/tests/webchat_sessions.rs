@@ -822,93 +822,198 @@ async fn a_session_with_its_own_conversation_cannot_write_to_another_sessions_co
     assert_eq!(ok["conversation_id"].as_str(), Some(conv_a.as_str()));
 }
 
-/// EDGE-01 refinement: a fresh anonymous session cannot attach to a conversation tied to another session, while an
-/// identified (assertion-verified: `customer_ref` + `identified_at`) session may join it as before, with the
-/// customer guard keeping the conversation's original customer.
-#[tokio::test]
-async fn an_identified_session_may_join_a_conversation_tied_to_another_session() {
-    let c = setup().await;
-    let owner = session(&c, &ip(1)).await;
-    sqlx::query(
-        "UPDATE web_chat_session SET customer_ref = 'cust-1001', customer_email = 'ann@example.test', \
-                identified_at = now(), customer_name = 'Ann Example' WHERE id = $1::uuid",
+const SESSION_CHECK: &str = "/api/internal/channel/webchat/session-check";
+
+/// Make `s` an identified session, as session create stores a verified assertion.
+async fn identify(c: &Ctx, s: &Sess, customer: &str, email: &str, name: &str) {
+    let n = sqlx::query(
+        "UPDATE web_chat_session SET customer_ref = $2, customer_email = $3, customer_name = $4, \
+                identified_at = now() WHERE id = $1::uuid",
     )
-    .bind(&owner.id)
+    .bind(&s.id)
+    .bind(customer)
+    .bind(email)
+    .bind(name)
+    .execute(&c.e.owner)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 1);
+}
+
+/// `s` writes `text` in the conversation of wire ref `wire`.
+async fn say_in(c: &Ctx, s: &Sess, wire: &str, msg: &str, text: &str) -> (StatusCode, Value) {
+    let mut m = message(c, s, "wk_test", msg, text);
+    m["conversation"]["id"] = json!(wire);
+    c.internal(INBOUND, m).await
+}
+
+/// The check every read (history, events, uploads) passes first.
+async fn may_read(c: &Ctx, s: &Sess, conv: &str) -> (StatusCode, Value) {
+    c.internal(
+        SESSION_CHECK,
+        json!({"tenant": c.t, "job_id": c.job, "binding_id": c.wc, "conversation_id": conv,
+               "session_token": s.token}),
+    )
+    .await
+}
+
+async fn customer_of(c: &Ctx, conv: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT customer_id FROM conversation WHERE conversation_id = $1")
+        .bind(conv)
+        .fetch_one(&c.e.owner)
+        .await
+        .unwrap()
+}
+
+/// `s` is refused in `conv` (wire ref `wire`): 401, nothing stored, the customer unchanged, the session unbound and
+/// not admitted to read it.
+async fn assert_kept_out(c: &Ctx, s: &Sess, wire: &str, conv: &str, msg: &str) {
+    let (lines, customer) = (messages_in(c, conv).await, customer_of(c, conv).await);
+    assert!(!lines.is_empty(), "the conversation holds its turn");
+    let (st, r) = say_in(c, s, wire, msg, "let me in").await;
+    assert_eq!(
+        (st, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+    assert_eq!(messages_in(c, conv).await, lines, "nothing was stored");
+    assert_eq!(customer_of(c, conv).await, customer, "same customer");
+    let bound: Option<String> =
+        sqlx::query_scalar("SELECT conversation_id FROM web_chat_session WHERE id = $1::uuid")
+            .bind(&s.id)
+            .fetch_one(&c.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(bound, None, "the session stayed unbound");
+    let (st, r) = may_read(c, s, conv).await;
+    assert_eq!(
+        (st, code(&r)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{r}"
+    );
+}
+
+/// EDGE-01 after the sweep: the conversation keeps its owner when the session row that opened it is gone.
+#[tokio::test]
+async fn a_conversation_keeps_its_owner_after_its_session_is_swept() {
+    let c = setup().await;
+    let first = session(&c, &ip(1)).await;
+    let wire = format!("conv-{}", first.id);
+    let (s, b) = say(&c, &first, "m1", "hello").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let conv = b["conversation_id"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE web_chat_session SET created_at = now() - interval '9 days', \
+                expires_at = now() - interval '2 days' WHERE id = $1::uuid",
+    )
+    .bind(&first.id)
     .execute(&c.e.owner)
     .await
     .unwrap();
+    agent_api::conversations::webchat_sessions::sweep(&c.e.state.db)
+        .await
+        .unwrap();
+    assert!(
+        c.texts("SELECT id::text FROM web_chat_session")
+            .await
+            .is_empty(),
+        "the sweep deleted the session row"
+    );
+    let fresh = session(&c, &ip(2)).await;
+    assert_kept_out(&c, &fresh, &wire, &conv, "m2").await;
+}
+
+/// An identified session may join a conversation of its own customer only: a later session of the same customer
+/// continues it, another customer's and an anonymous one are refused and read nothing.
+#[tokio::test]
+async fn an_identified_session_joins_only_its_own_customers_conversation() {
+    let c = setup().await;
+    let owner = session(&c, &ip(1)).await;
+    identify(&c, &owner, "cust-1001", "ann@example.test", "Ann Example").await;
     let wire = format!("conv-{}", owner.id);
     let (s, first) = say(&c, &owner, "m1", "hello").await;
     assert_eq!(s, StatusCode::OK, "{first}");
     let conv = first["conversation_id"].as_str().unwrap().to_string();
-    // a fresh anonymous session presenting the same conversation ref is refused and stays unbound
+    assert_eq!(customer_of(&c, &conv).await.as_deref(), Some("cust-1001"));
+
     let anon = session(&c, &ip(2)).await;
-    let mut attack = message(&c, &anon, "wk_test", "m2", "anonymous takeover");
-    attack["conversation"]["id"] = json!(wire);
-    let (s, r) = c.internal(INBOUND, attack).await;
-    assert_eq!(
-        (s, code(&r)),
-        (StatusCode::UNAUTHORIZED, "session_invalid"),
-        "{r}"
-    );
-    let anon_bound: Option<String> =
-        sqlx::query_scalar("SELECT conversation_id FROM web_chat_session WHERE id = $1::uuid")
-            .bind(&anon.id)
-            .fetch_one(&c.e.owner)
-            .await
-            .unwrap();
-    assert_eq!(anon_bound, None, "the anonymous session stayed unbound");
-    // an identified session (assertion-verified, as session create stores it) joins the same conversation
-    let known = session(&c, &ip(3)).await;
-    sqlx::query(
-        "UPDATE web_chat_session SET customer_ref = 'cust-2002', customer_email = 'bob@example.test', \
-                identified_at = now(), customer_name = 'Bob Other' WHERE id = $1::uuid",
-    )
-    .bind(&known.id)
-    .execute(&c.e.owner)
-    .await
-    .unwrap();
-    let mut join = message(&c, &known, "wk_test", "m3", "hello from a known customer");
-    join["conversation"]["id"] = json!(wire);
-    let (s, ok) = c.internal(INBOUND, join).await;
+    assert_kept_out(&c, &anon, &wire, &conv, "m2").await;
+    let other = session(&c, &ip(3)).await;
+    identify(&c, &other, "cust-2002", "bob@example.test", "Bob Other").await;
+    assert_kept_out(&c, &other, &wire, &conv, "m3").await;
+
+    let again = session(&c, &ip(4)).await;
+    identify(&c, &again, "cust-1001", "ann@example.test", "Ann Example").await;
+    let (s, ok) = say_in(&c, &again, &wire, "m4", "me again").await;
     assert_eq!(s, StatusCode::OK, "{ok}");
     assert_eq!(ok["conversation_id"].as_str(), Some(conv.as_str()));
-    let tied: Vec<String> = sqlx::query_scalar(
-        "SELECT id::text FROM web_chat_session WHERE conversation_id = $1 ORDER BY id",
-    )
-    .bind(&conv)
-    .fetch_all(&c.e.owner)
-    .await
-    .unwrap();
-    let mut expected = vec![owner.id.clone(), known.id.clone()];
-    expected.sort();
-    assert_eq!(
-        tied, expected,
-        "both sessions point at the one conversation"
-    );
-    let customer: Option<String> =
-        sqlx::query_scalar("SELECT customer_id FROM conversation WHERE conversation_id = $1")
-            .bind(&conv)
-            .fetch_one(&c.e.owner)
-            .await
-            .unwrap();
-    assert_eq!(
-        customer.as_deref(),
-        Some("cust-1001"),
-        "the customer guard keeps the conversation's original customer"
-    );
-    let lines = messages_in(&c, &conv).await;
+    let (s, r) = may_read(&c, &again, &conv).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
     assert!(
-        lines
-            .iter()
-            .any(|l| l == "customer:hello from a known customer"),
-        "the identified session's message landed in the conversation: {lines:?}"
+        messages_in(&c, &conv)
+            .await
+            .contains(&"customer:me again".to_string())
     );
     assert_eq!(
         c.texts("SELECT conversation_id FROM conversation").await,
         vec![conv],
         "no second conversation was created"
     );
+}
+
+/// A visitor who chatted and then signed in continues the conversation as that customer; from then on it is theirs.
+#[tokio::test]
+async fn an_identified_session_takes_over_an_anonymous_conversation_once() {
+    let c = setup().await;
+    let visitor = session(&c, &ip(1)).await;
+    let wire = format!("conv-{}", visitor.id);
+    let (s, first) = say(&c, &visitor, "m1", "hello").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let conv = first["conversation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        customer_of(&c, &conv).await,
+        Some(format!("wc:{}", visitor.id))
+    );
+    let known = session(&c, &ip(2)).await;
+    identify(&c, &known, "cust-1001", "ann@example.test", "Ann Example").await;
+    let (s, ok) = say_in(&c, &known, &wire, "m2", "signed in now").await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(conv.as_str()));
+    assert_eq!(customer_of(&c, &conv).await.as_deref(), Some("cust-1001"));
+    let other = session(&c, &ip(3)).await;
+    identify(&c, &other, "cust-2002", "bob@example.test", "Bob Other").await;
+    assert_kept_out(&c, &other, &wire, &conv, "m3").await;
+}
+
+/// The same rule on a staff-audience job, where the party is the lower-cased email and not the assertion's `sub`.
+#[tokio::test]
+async fn a_staff_session_joins_only_the_same_employees_conversation() {
+    let c = setup().await;
+    sqlx::query("UPDATE jobs SET audience = 'employees' WHERE id = $1")
+        .bind(c.job)
+        .execute(&c.e.owner)
+        .await
+        .unwrap();
+    let owner = session(&c, &ip(1)).await;
+    identify(&c, &owner, "emp-1", "anna@northwind-it.example", "Anna").await;
+    let wire = format!("conv-{}", owner.id);
+    let (s, first) = say(&c, &owner, "m1", "hello").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let conv = first["conversation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        customer_of(&c, &conv).await.as_deref(),
+        Some("anna@northwind-it.example")
+    );
+    // the same `sub` with another email is another employee
+    let other = session(&c, &ip(2)).await;
+    identify(&c, &other, "emp-1", "ben@northwind-it.example", "Ben").await;
+    assert_kept_out(&c, &other, &wire, &conv, "m2").await;
+    let again = session(&c, &ip(3)).await;
+    identify(&c, &again, "emp-9", "Anna@Northwind-IT.example", "Anna").await;
+    let (s, ok) = say_in(&c, &again, &wire, "m3", "me again").await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    assert_eq!(ok["conversation_id"].as_str(), Some(conv.as_str()));
 }
 
 /// R-03: a POST retried with the same `message_id` is deduped before the rate/abuse meter, so it neither consumes a

@@ -172,7 +172,7 @@ fn widget_unknown() -> ApiError {
     )
 }
 
-fn session_invalid() -> ApiError {
+pub(super) fn session_invalid() -> ApiError {
     ApiError::detailed(
         StatusCode::UNAUTHORIZED,
         "session_invalid",
@@ -1203,41 +1203,48 @@ pub async fn meter(
     Ok(())
 }
 
+/// Whether `conv` still has no customer but the anonymous placeholder (`wc:<session>`) its first message wrote.
+pub(super) fn is_anonymous(conv: &store::Conv) -> bool {
+    conv.customer_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("wc:"))
+        && matches!(
+            conv.identity_source.as_deref(),
+            None | Some(super::state::SOURCE_CHANNEL)
+        )
+}
+
 /// One session is one conversation: the first message ties the session to `conversation_id`. `inbound` already swaps
 /// the ref of a tied session for its own, so a later message in another conversation is only a lost race (two first
-/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back. A fresh
-/// **anonymous** session never attaches to a conversation another session already owns (EDGE-01): a leaked
-/// conversation token cannot rebind a new anonymous session onto the victim's conversation. An identified
-/// (assertion-verified: `customer_ref` and `identified_at` set) session is the host's known customer and may join a
-/// conversation already tied to another session, as before; the existing customer guard governs its name/customer
-/// binding.
-pub async fn attach(conn: &mut PgConnection, s: &Admitted, conversation_id: &str) -> ApiResult<()> {
+/// messages under different refs): 401 `session_invalid`, and the caller's transaction rolls back.
+///
+/// Who may be tied is decided by the conversation's own customer, never by other session rows: the sweep deletes those
+/// while the conversation and its token live on. `party` is the verified party of an identified session
+/// (`internal::party_of`); it may continue its own conversation and take over one that is still anonymous
+/// (a visitor who signed in). Without a party, only the session whose first message created the conversation fits
+/// (EDGE-01). Anything else is the same 401.
+pub async fn attach(
+    conn: &mut PgConnection,
+    s: &Admitted,
+    conversation_id: &str,
+    party: Option<&str>,
+) -> ApiResult<()> {
     match s.conversation_id.as_deref() {
         Some(c) if c == conversation_id => Ok(()),
         Some(_) => Err(session_invalid()),
         None => {
             // one lock per conversation, across wire refs: two fresh sessions racing to attach to the same
-            // conversation (under different refs) serialise here, and the loser sees the winner's row
+            // conversation (under different refs) serialise here, and the loser sees what the winner wrote
             store::lock(&mut *conn, &format!("wcs:attach:{conversation_id}")).await?;
-            let identified: Option<bool> = sqlx::query_scalar(
-                "SELECT customer_ref IS NOT NULL AND identified_at IS NOT NULL \
-                   FROM web_chat_session WHERE id = $1",
-            )
-            .bind(s.session_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if identified != Some(true) {
-                let taken: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM web_chat_session \
-                      WHERE conversation_id = $1 AND id <> $2)",
-                )
-                .bind(conversation_id)
-                .bind(s.session_id)
-                .fetch_one(&mut *conn)
-                .await?;
-                if taken {
-                    return Err(session_invalid());
-                }
+            let conv = store::conversation_or_404(&mut *conn, conversation_id).await?;
+            let holder = conv.customer_id.as_deref();
+            let placeholder = format!("wc:{}", s.session_id);
+            let admitted = match party {
+                Some(p) => holder == Some(p) || is_anonymous(&conv),
+                None => is_anonymous(&conv) && holder == Some(placeholder.as_str()),
+            };
+            if !admitted {
+                return Err(session_invalid());
             }
             let tied: Option<String> = sqlx::query_scalar(
                 "UPDATE web_chat_session SET conversation_id = COALESCE(conversation_id, $2) \

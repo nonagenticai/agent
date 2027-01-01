@@ -236,7 +236,7 @@ async fn identified_session_binds_the_conversation() {
 }
 
 /// The session's display name reaches the conversation; a later session of ANOTHER customer on the same conversation
-/// neither binds nor renames it (the customer guard).
+/// is refused and neither binds nor renames it (the customer guard).
 #[tokio::test]
 async fn identified_session_names_the_conversation() {
     let c = conv::setup_runtime(r::api_vars("kc-name").await).await;
@@ -248,11 +248,15 @@ async fn identified_session_names_the_conversation() {
         conversation_name(&c, "wc-kc-3").await.as_deref(),
         Some("Ann Example")
     );
-    // another customer's session (same wire conversation) arrives: the conversation keeps its customer and name
+    // another customer's session (same wire conversation) is refused: the conversation keeps its customer and name
     open_session(&c, "wc-kc-3", Some(("cust-2002", "bob@example.test"))).await;
     name_session(&c, "wc-kc-3", "Bob Other").await;
     let (s, b) = c.inbound("wc-kc-3", "m-2", "Hello again").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNAUTHORIZED, "session_invalid"),
+        "{b}"
+    );
     assert_eq!(
         conversation_name(&c, "wc-kc-3").await.as_deref(),
         Some("Ann Example")

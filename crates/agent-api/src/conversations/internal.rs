@@ -490,14 +490,18 @@ async fn inbound_message(
     .await?;
     // taken twice in one transaction it changes nothing (the ref's conversation is this one)
     let own = ownership::guard(&mut tx, &conv.id).await?;
-    // B13 §3: one web chat session is one conversation
-    if let Some(s) = &wc_session {
-        super::webchat_sessions::attach(&mut tx, s, &conv.id).await?;
-    }
-    // B13 §1: the party behind the wire subject (the binding's kind is the channel), on the conversation and its rows
     // a web chat identity comes ONLY from the session row (`Admitted.customer`, set when its assertion verified),
     // never from the wire: the edge's `party.verified` is not trusted for a session-backed web chat message
     let known_customer = wc_session.as_ref().and_then(|s| s.customer.as_ref());
+    // a staff-audience job (the IT desk's employee chat) binds the employee by verified email, not the assertion's sub
+    let staff = known_customer.is_some()
+        && crate::routes::chat_profile::audience_of(&mut tx, b.job_id).await? == "staff";
+    let known_party = known_customer.and_then(|kc| party_of(kc, staff));
+    // B13 §3: one web chat session is one conversation, and only its own customer's
+    if let Some(s) = &wc_session {
+        super::webchat_sessions::attach(&mut tx, s, &conv.id, known_party.as_deref()).await?;
+    }
+    // B13 §1: the party behind the wire subject (the binding's kind is the channel), on the conversation and its rows
     let verified = if wc_session.is_some() {
         known_customer.is_some()
     } else {
@@ -513,10 +517,8 @@ async fn inbound_message(
     )
     .await?;
     crate::party::attach(&mut tx, &conv.id, party_id).await?;
-    if let Some(kc) = known_customer {
-        // a staff-audience job (the IT desk's employee chat) binds the employee by verified email, not the assertion's sub
-        let staff = crate::routes::chat_profile::audience_of(&mut tx, b.job_id).await? == "staff";
-        bind_known_customer(&mut tx, &conv.id, &b.party.id, kc, staff).await?;
+    if let (Some(kc), Some(party_ref)) = (known_customer, known_party.as_deref()) {
+        bind_known_customer(&mut tx, &conv.id, party_ref, kc, staff).await?;
     }
     // SW-1: anyone but the agent owns the conversation (the queue or a staff member): a person answers
     let silenced = own.is_some_and(|o| ownership::silenced(&o.owner));
@@ -1904,53 +1906,52 @@ async fn webhook_status(
     }))
 }
 
-/// B7 known-customer web chat: the session's verified customer becomes the conversation's customer: conversation state
-/// `subject`, `email`, `name` and `identity_source = assertion` (A1), and the conversation's `customer_id` (the wire
-/// party column) follows the subject. Idempotent per message. A conversation that names a different customer is left
-/// alone (logged by conversation id only). Customer data is not logged.
+/// The party an identified web chat session speaks for: the assertion's customer ref or, on a staff-audience job, the
+/// employee's lower-cased verified email (the assertion is signed by the binding's own secret, so its email is
+/// verified; `crate::runtime::customer_context::staff_party`). `None` without a usable email: the session then counts
+/// as anonymous.
+fn party_of(kc: &super::webchat_sessions::KnownCustomer, staff: bool) -> Option<String> {
+    if !staff {
+        return Some(kc.customer_ref.clone());
+    }
+    let party = crate::runtime::customer_context::staff_party(kc.email.as_deref(), true);
+    if party.is_none() {
+        tracing::warn!("staff session not bound: the assertion carries no usable email");
+    }
+    party
+}
+
+/// B7 known-customer web chat: the session's verified customer `party_ref` ([`party_of`]) becomes the
+/// conversation's customer: conversation state `subject`, `email`, `name` and `identity_source = assertion` (A1), and
+/// the conversation's `customer_id` (the wire party column) follows the subject. Idempotent per message. A conversation
+/// that names a different customer refuses the message: 401 `session_invalid`, and the caller's transaction rolls back.
+/// Customer data is not logged.
 async fn bind_known_customer(
     conn: &mut sqlx::PgConnection,
     conversation_id: &str,
-    placeholder: &str,
+    party_ref: &str,
     kc: &super::webchat_sessions::KnownCustomer,
     staff: bool,
 ) -> ApiResult<()> {
-    // staff: the party is the employee's lower-cased verified email (the assertion is signed by the binding's own
-    // secret, so its email is verified), `crate::runtime::customer_context::staff_party`; no usable email, no binding
-    let party_ref = if staff {
-        let Some(email) = crate::runtime::customer_context::staff_party(kc.email.as_deref(), true)
-        else {
-            tracing::warn!(
-                conversation_id,
-                "staff session refused: the assertion carries no usable email"
-            );
-            return Ok(());
-        };
-        email
-    } else {
-        kc.customer_ref.clone()
-    };
-    // free to take: still the anonymous session placeholder (`wc:<session>`, identity source none or the channel's), or
-    // already this customer
     let Some(cur) = super::store::conversation(&mut *conn, conversation_id).await? else {
         return Ok(());
     };
     let cur_id = cur.customer_id.as_deref();
-    let placeholder_free = cur_id == Some(placeholder)
-        && matches!(
-            cur.identity_source.as_deref(),
-            None | Some(super::state::SOURCE_CHANNEL)
-        );
-    if cur_id != Some(party_ref.as_str()) && !placeholder_free {
+    if cur_id != Some(party_ref) && !super::webchat_sessions::is_anonymous(&cur) {
+        // the session's own customer under the ref an IAM procedure established in this conversation (a staff job
+        // names the employee by email): the same person, already bound
+        if cur_id == Some(kc.customer_ref.as_str()) {
+            return Ok(());
+        }
         tracing::warn!(
             conversation_id,
             "known customer session refused: the conversation already has another customer"
         );
-        return Ok(());
+        return Err(super::webchat_sessions::session_invalid());
     }
     sqlx::query("UPDATE conversation SET customer_id = $2 WHERE conversation_id = $1")
         .bind(conversation_id)
-        .bind(&party_ref)
+        .bind(party_ref)
         .execute(&mut *conn)
         .await?;
     // the verified identity as state (subject, email, name, identity_source = assertion)
@@ -1958,10 +1959,10 @@ async fn bind_known_customer(
         &mut *conn,
         conversation_id,
         super::state::SOURCE_ASSERTION,
-        &party_ref,
+        party_ref,
         // staff: the same lower-cased email as the party id; customer: as given
         if staff {
-            Some(party_ref.as_str())
+            Some(party_ref)
         } else {
             kc.email.as_deref()
         },
