@@ -284,7 +284,7 @@ async fn turn(
             },
         )
         .await;
-    // the turn's reply locale: the visitor's message language when the job serves it (B6 answer first, else
+    // the turn's reply locale: the visitor's message language when the job serves it (the message's own words or script first, else the B6 answer
     // detection), else the session/interaction locale
     let b6 = verdict
         .answers
