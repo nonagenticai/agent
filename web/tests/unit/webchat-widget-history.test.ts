@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 await import('../../../crates/agent-api/src/channels/webchat_surface.js');
+await import('../../../crates/agent-api/src/channels/webchat_stream_client.js');
 
 const WIDGET = readFileSync(
 	resolve(process.cwd(), '../crates/agent-api/src/channels/webchat_widget.js'),
@@ -79,6 +80,7 @@ function widgetRoot(): ShadowRoot {
 }
 
 afterEach(() => {
+	vi.useRealTimers();
 	document.body.innerHTML = '';
 	window.sessionStorage.clear();
 	vi.restoreAllMocks();
@@ -189,5 +191,167 @@ describe('webchat widget history fidelity on resume', () => {
 		const shadow = widgetRoot();
 		const msg = shadow.querySelector('.msg.assistant');
 		expect(msg?.textContent).toContain('within about 15 minutes');
+	});
+});
+
+describe('webchat widget conversation reads', () => {
+	const SESSION = 'session-1';
+	const IMAGE = '0199aaaa-0000-7000-8000-000000000001';
+	type Call = { url: string; path: string; headers: Record<string, string> };
+
+	/** A chat edge whose history read answers with `history` in turn (a throw = the browser refused the read). */
+	function edge(history: (() => unknown)[], events: () => unknown = refuse) {
+		const calls: Call[] = [];
+		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+			const url = String(input);
+			const path = new URL(url).pathname
+				.replace('/api/webchat/', '')
+				.replace('conversations/' + CONV + '/', '');
+			calls.push({ url, path, headers: { ...(init?.headers as Record<string, string>) } });
+			if (path === 'messages') return (history.length > 1 ? history.shift()! : history[0]!)();
+			if (path === 'events') return events();
+			if (path.startsWith('attachments/'))
+				return { ok: true, status: 200, blob: async () => new Blob(['x']) };
+			return { ok: false, status: 503, headers: new Headers(), json: async () => ({}) };
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		return { calls, reads: (path: string) => calls.filter((c) => c.path === path) };
+	}
+	const refuse = () => {
+		throw new TypeError('Failed to fetch');
+	};
+	const answer = (messages: unknown[]) => () => ({ ok: true, status: 200, json: async () => ({ messages }) });
+	const invalidToken = () => ({
+		ok: false,
+		status: 403,
+		json: async () => ({ error: { code: 'invalid_token' } }),
+	});
+	const savedConversation = () => JSON.parse(window.sessionStorage.getItem(STORE)!).conv;
+
+	it('sends the conversation token and the session in headers, never in a URL', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} }));
+		stored({ session: SESSION });
+		const { calls, reads } = edge([
+			answer([
+				{
+					role: 'agent',
+					text: 'Here it is.',
+					attachments: [{ id: IMAGE, media_type: 'image/png', display_name: 'a.png', byte_size: 1 }],
+				},
+			]),
+		]);
+		executeWidget();
+		await vi.advanceTimersByTimeAsync(1000);
+
+		expect(reads('events').length).toBeGreaterThan(1);
+		for (const path of ['messages', 'events', 'attachments/' + IMAGE]) {
+			expect(reads(path)[0]?.headers, path).toMatchObject({
+				'x-webchat-token': TOKEN,
+				authorization: 'Bearer ' + SESSION,
+			});
+		}
+		for (const { url } of calls) {
+			expect(url).not.toMatch(/token=|session=/);
+			expect(url).not.toContain(TOKEN);
+			expect(url).not.toContain(SESSION);
+		}
+	});
+
+	it('reads the history again after a read the browser or an older replica refused', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const { reads } = edge([
+			refuse,
+			invalidToken,
+			answer([{ role: 'staff', text: 'I am here.', name: 'Ana' }]),
+		]);
+		executeWidget();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(reads('messages')).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(reads('messages')).toHaveLength(2);
+		expect(savedConversation()).toBe(CONV);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(reads('messages')).toHaveLength(3);
+		expect(widgetRoot().querySelector('.msg')?.textContent).toContain('I am here.');
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(reads('messages')).toHaveLength(3);
+	});
+
+	it('stops after six more reads and then drops a conversation whose token stays refused', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const { reads } = edge([invalidToken]);
+		executeWidget();
+		await vi.advanceTimersByTimeAsync(300000);
+		expect(reads('messages')).toHaveLength(7);
+		expect(savedConversation()).toBeNull();
+	});
+
+	it('closes the stream when a repeated read ends the conversation', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const ended = () => ({
+			ok: false,
+			status: 401,
+			json: async () => ({ error: { code: 'session_invalid' } }),
+		});
+		const { calls, reads } = edge([refuse, ended]);
+		executeWidget();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(savedConversation()).toBeNull();
+		const before = reads('events').length;
+		expect(before).toBeGreaterThan(0);
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(reads('events')).toHaveLength(before);
+		expect(calls.filter((c) => c.url.includes('/conversations/null/'))).toEqual([]);
+	});
+
+	it('keeps a card the stream delivered while a repeated read was under way', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const card = (text: string) => [
+			{
+				version: '1.0',
+				createSurface: {
+					surfaceId: 'card',
+					components: [{ id: 'root', component: 'Text', text }],
+					dataModel: {},
+				},
+			},
+		];
+		const read = (text: string) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({ messages: [], surfaces: [{ surfaceId: 'card', operations: card(text) }] }),
+		});
+		const after = (ms: number, value: unknown) => new Promise((done) => setTimeout(() => done(value), ms));
+		const frame = JSON.stringify({ id: 'srf_card', kind: 'surface', text: '', surface: card('New card') });
+		const chunks = [
+			() => after(200, { done: false, value: new TextEncoder().encode(`data: ${frame}\n\n`) }),
+			() => new Promise(() => {}),
+		];
+		let connects = 0;
+		const { reads } = edge([refuse, () => after(500, read('Old card')), () => read('New card')], () => {
+			// the first connect fails like the first read; the second one is open during the second read
+			if (++connects === 1) return refuse();
+			return {
+				ok: true,
+				status: 200,
+				headers: new Headers(),
+				body: { getReader: () => ({ read: () => chunks.shift()!(), cancel: async () => {} }) },
+			};
+		});
+		executeWidget();
+		const shown = () => widgetRoot().querySelector('.surface')?.textContent;
+		await vi.advanceTimersByTimeAsync(1300);
+		expect(shown()).toContain('New card');
+		await vi.advanceTimersByTimeAsync(300);
+		expect(reads('messages')).toHaveLength(2);
+		expect(shown()).toContain('New card');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(reads('messages')).toHaveLength(3);
+		expect(shown()).toContain('New card');
 	});
 });

@@ -89,6 +89,7 @@
 
   /* Open the conversation event stream; returns {close()}. Options:
    *   url: string or function(lastEventId) -> string
+   *   headers: function() -> extra request headers, read again on every connect
    *   fetch: fetch implementation (default root.fetch)
    *   onEvent({event, data, id}): one SSE event with data
    *   onFatal(status): 401/403/404; the stream is stopped for good
@@ -186,6 +187,11 @@
       if (!lastEventId) return u;
       return u + (u.indexOf("?") === -1 ? "?" : "&") + "last_event_id=" + encodeURIComponent(lastEventId);
     }
+    function headersFor() {
+      var h = typeof opts.headers === "function" ? opts.headers() : {};
+      h.accept = "text/event-stream";
+      return h;
+    }
     function absorb(block) {
       var parsed = parseSseBlock(block);
       if (!parsed) return;
@@ -219,7 +225,7 @@
           mode: "cors",
           credentials: "omit",
           cache: "no-store",
-          headers: { accept: "text/event-stream" },
+          headers: headersFor(),
           signal: ctrl ? ctrl.signal : undefined
         });
       } catch (e) {

@@ -643,14 +643,31 @@ async fn an_agent_attachment_uploaded_on_the_bundle_bearer_downloads_through_web
     let key = InternalKey::new(EDGE_KEY).unwrap();
     let wire = webchat::new_conversation_id();
     let conv_token = webchat::issue_token(&key, &wire, &format!("{conv_id}~{}", c.wc));
-    let public_url = format!(
-        "/api/webchat/conversations/{wire}/attachments/{}?token={conv_token}",
-        meta.id
-    );
+    let public_url = format!("/api/webchat/conversations/{wire}/attachments/{}", meta.id);
+    let query_url = format!("{public_url}?token={conv_token}");
+    // a wrong token header is refused, also next to a valid query token; without the header the query form still works
+    for (url, header, want) in [
+        (&public_url, Some("wrong"), StatusCode::FORBIDDEN),
+        (&query_url, Some("wrong"), StatusCode::FORBIDDEN),
+        (&public_url, None, StatusCode::FORBIDDEN),
+        (&query_url, None, StatusCode::OK),
+    ] {
+        let mut req = Request::get(url).header("authorization", format!("Bearer {session}"));
+        if let Some(h) = header {
+            req = req.header(webchat::TOKEN_HEADER, h);
+        }
+        let resp = edge
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "{url} {header:?}");
+    }
     let resp = edge
         .clone()
         .oneshot(
             Request::get(&public_url)
+                .header(webchat::TOKEN_HEADER, &conv_token)
                 .header("authorization", format!("Bearer {session}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -674,6 +691,7 @@ async fn an_agent_attachment_uploaded_on_the_bundle_bearer_downloads_through_web
     let resp = edge
         .oneshot(
             Request::get(&public_url)
+                .header(webchat::TOKEN_HEADER, &conv_token)
                 .header("authorization", format!("Bearer {other_session}"))
                 .body(Body::empty())
                 .unwrap(),
