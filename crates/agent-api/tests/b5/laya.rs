@@ -788,6 +788,7 @@ async fn unconfigured_gates_provider_is_a_503_unconfigured() {
                 activity: None,
                 conversation_id: None,
                 case_id: None,
+                eval_run_id: None,
             },
             log: None,
         },

@@ -939,6 +939,237 @@ async fn rubric_judge_calls_the_named_service_and_meters_the_call() {
     );
 }
 
+/// An instrument of three scripted cases graded by one rubric judge on `service` (12 tokens in per call, priced at
+/// 12 cents), ready to run. The first case fails its first `fail_attempts` attempts of every run.
+async fn priced_judge_instrument(w: &W, service: &str, fail_attempts: u64) -> Value {
+    let inst = w
+        .create_instrument(json!({
+            "name": format!("priced rubric {service}"),
+            "subject_kind": "scripted",
+            "model_ref": "subject-m1"
+        }))
+        .await;
+    for (tag, fails) in [("solo", fail_attempts), ("pair", 0), ("pair", 0)] {
+        w.create_case(
+            &inst,
+            json!({
+                "input": {
+                    "message": "q", "subject_output": "You have 30 days.", "fail_attempts": fails
+                },
+                "expected": "30 days",
+                "tags": [tag]
+            }),
+        )
+        .await;
+    }
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "quality_rubric", "role": "quality", "kind": "judge", "label": "Rubric",
+            "grader_kind": "rubric",
+            "rubric": "Does the answer state the return window?",
+            "grader": {"model": "judge-m2", "judge_service": service}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "s").await;
+    w.create_version(
+        &inst,
+        json!({"prices": {"judge-m2": {"in_cents_per_1k": 1000, "out_cents_per_1k": 0}}}),
+    )
+    .await;
+    w.sign_off_ready(&inst).await;
+    inst
+}
+
+/// The cost ceiling is enforced between slots: a fresh run stops once it has spent it, ends `partial` with the slot
+/// it filled, refuses a plain resume, and finishes the other slots under a raised ceiling.
+#[tokio::test]
+async fn cost_ceiling_stops_a_run_between_slots_and_a_raised_one_resumes_it() {
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
+    let (s, run) = w.start_run(&inst, json!({"cost_ceiling_cents": 1})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(1), "{detail}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "no call after the ceiling");
+
+    let (s, b) = w.start_run(&inst, json!({})).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "cost_ceiling_reached"),
+        "{b}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let (s, again) = w
+        .start_run(&inst, json!({"cost_ceiling_cents": 1000}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(id(&again), id(&run));
+    assert_eq!(again["status"], json!("complete"), "{again}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["graded"], json!(3), "{detail}");
+    assert_eq!(seen.lock().unwrap().len(), 3, "a filled slot is not re-run");
+    let raised: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'eval.run.start' \
+         AND details ? 'previous_cost_ceiling_cents'",
+    )
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0]["cost_ceiling_cents"], json!(1000));
+    assert_eq!(raised[0]["previous_cost_ceiling_cents"], json!(1));
+}
+
+/// A round that is `partial` because a slot failed, with its spend past the ceiling but every slot attempted, was not
+/// stopped by the ceiling and is settled on its numbers.
+#[tokio::test]
+async fn a_failed_slot_past_the_ceiling_is_not_a_ceiling_stop() {
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 1).await;
+    // the first case fails its first attempt: the second start completes the baseline
+    let (_, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    let (_, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let (s, climb) = w
+        .call(
+            &w.designer,
+            "POST",
+            &w.base(&format!("/{}/climbs", id(&inst))),
+            json!({
+                "goal": {"target": "quality_rubric", "direction": "higher"},
+                "stopping": "manual", "delta": 1.0, "reps": 1,
+                "approve_each_round": false, "cost_ceiling_cents": 20
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{climb}");
+    w.approve(&inst, &climb["plan_signoff_id"]).await;
+    // failed, 12 cents, 24 cents: the ceiling of 20 is passed by the last slot
+    let (s, r1) = w
+        .call(
+            &w.designer,
+            "POST",
+            &w.base(&format!("/{}/climbs/{}/round", id(&inst), id(&climb))),
+            json!({
+                "prediction": {
+                    "metric": "quality_rubric", "direction": "higher", "interval": [0.5, 1.0],
+                    "falsifier": "held-out delta below 1.0"
+                },
+                "change_md": "a round"
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{r1}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "no slot was skipped");
+    assert_eq!(r1["status"], json!("partial"), "{r1}");
+    assert_eq!(r1["reason"], json!("no_change"), "{r1}");
+}
+
+/// A judge call is metered like every other model call: its ledger row carries the licence and, with emit on, an
+/// `llm_small` call has one outbox row. `decision_model` and `gate_judge` calls are billed by license-authz and the
+/// router, so they have none; they still count toward the run's cost.
+#[tokio::test]
+async fn judge_calls_reach_the_metering_outbox_with_the_licence() {
+    let metering_url = crate::redis_env::url().await;
+    let e = common::env_with(|v| {
+        common::services::with_keys(v);
+        v.insert("METERING_EMIT_ENABLED".into(), "true".into());
+        v.insert("METERING_REDIS_URL".into(), metering_url.clone());
+    })
+    .await;
+    let w = world_on(e).await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-eval' WHERE id = $1")
+        .bind(w.tenant)
+        .execute(&w.e.owner)
+        .await
+        .unwrap();
+    let (base, _seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+    // one ledger row and one outbox row per judge call, joined on the event key
+    let billed: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT u.\"use\", u.license_id, o.fields ->> 'license_id' FROM usage_event u \
+         LEFT JOIN metering_outbox o ON o.tenant_id = u.tenant_id AND o.event_key = u.event_key \
+         WHERE u.tenant_id = $1 AND u.eval_run_id = $2",
+    )
+    .bind(w.tenant)
+    .bind(run_id)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    let lic = Some("lic-eval".to_owned());
+    assert_eq!(billed, vec![("eval_judge".to_owned(), lic.clone(), lic); 3]);
+    let outbox: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM metering_outbox WHERE tenant_id = $1")
+            .bind(w.tenant)
+            .fetch_one(&w.e.owner)
+            .await
+            .unwrap();
+    assert_eq!(outbox, 3);
+
+    for service in ["decision_model", "gate_judge"] {
+        common::services::put(
+            &w.e,
+            w.tenant,
+            service,
+            Some("inference-router"),
+            "openai_chat",
+            &base,
+            "judge-m2",
+            "judge-key",
+        )
+        .await;
+        let inst = priced_judge_instrument(&w, service, 0).await;
+        let (s, run) = w.start_run(&inst, json!({})).await;
+        assert_eq!(s, StatusCode::CREATED, "{service}: {run}");
+        assert_eq!(run["status"], json!("complete"), "{service}: {run}");
+        let detail = w.run_detail(&inst, id(&run)).await;
+        assert_eq!(
+            detail["report"]["cost"]["judge"],
+            json!(36.0),
+            "{service}: {detail}"
+        );
+        let (rows, billed): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(o.event_key) FROM usage_event u \
+             LEFT JOIN metering_outbox o ON o.tenant_id = u.tenant_id AND o.event_key = u.event_key \
+             WHERE u.eval_run_id = $1 AND u.\"use\" = 'eval_judge'",
+        )
+        .bind(Uuid::parse_str(id(&run)).unwrap())
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+        assert_eq!((rows, billed), (3, 0), "{service}");
+    }
+}
+
 /// A pairwise metric sends the answer key as reference A and the subject's answer as candidate B; its verdict is
 /// the score. A malformed judge verdict is a `grader` attempt failure after at most one corrective retry — never
 /// a zero and never a slot.
@@ -1173,11 +1404,8 @@ async fn fake_gate_judge() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value
     (base, seen)
 }
 
-/// A `gate_point` case replays the gate engine over the job's draft design questions — a fake Laya for the
-/// decision-model questions and a fake `gate_judge` for the platform P1 judge keys — and stores the decision as
-/// the output the `gate_verdict` grader reads. The replay writes no gate log.
-#[tokio::test]
-async fn gate_point_subject_replays_the_gate_engine_over_the_design() {
+/// A world on the B5 test job whose P1 gate asks a fake Laya and a fake `gate_judge` (the judge's calls are seen).
+async fn gate_point_world() -> (W, Uuid, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     let e = common::env_with(common::services::with_keys).await;
     let tenant = Uuid::new_v4();
     let f = crate::b5::support::new_job_for(&e, tenant).await;
@@ -1211,6 +1439,15 @@ async fn gate_point_subject_replays_the_gate_engine_over_the_design() {
     let (judge_base, judge_seen) = fake_gate_judge().await;
     common::services::decision_model(&w.e, tenant, &laya, "jev-test", "laya-key").await;
     common::services::gate_judge(&w.e, tenant, &judge_base, "local-llm", "judge-key").await;
+    (w, f.job.job_id, judge_seen)
+}
+
+/// A `gate_point` case replays the gate engine over the job's draft design questions — a fake Laya for the
+/// decision-model questions and a fake `gate_judge` for the platform P1 judge keys — and stores the decision as
+/// the output the `gate_verdict` grader reads. The replay writes no gate log.
+#[tokio::test]
+async fn gate_point_subject_replays_the_gate_engine_over_the_design() {
+    let (w, job_id, judge_seen) = gate_point_world().await;
     let inst = w
         .create_instrument(json!({
             "name": "p1 gate point",
@@ -1285,17 +1522,134 @@ async fn gate_point_subject_replays_the_gate_engine_over_the_design() {
         "the fake gate_judge was asked"
     );
     let logs: i64 = sqlx::query_scalar("SELECT count(*) FROM gate_evaluation WHERE job_id = $1")
-        .bind(f.job.job_id)
+        .bind(job_id)
         .fetch_one(&w.e.owner)
         .await
         .unwrap();
     assert_eq!(logs, 0, "a gate_point eval replay writes no gate log");
 }
 
+/// The gate engine's calls for a `gate_point` slot are the run's spend: the rows name the run, so the run ceiling
+/// stops it between slots, a round its ceiling stopped is never kept, and the climb ceiling admits no next round.
+#[tokio::test]
+async fn gate_point_spend_counts_toward_the_run_and_climb_ceilings() {
+    let (w, job_id, judge_seen) = gate_point_world().await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "p1 spend",
+            "subject_kind": "gate_point",
+            "entry_point": "P1",
+            "model_ref": "jev-test"
+        }))
+        .await;
+    for (message, tag) in [("one", "solo"), ("two", "pair"), ("three", "pair")] {
+        w.create_case(
+            &inst,
+            json!({
+                "input": {"point": "P1", "message": message, "target_gate": "B1"},
+                "expected": {"decision": "handover"},
+                "tags": [tag]
+            }),
+        )
+        .await;
+    }
+    w.create_metric(
+        &inst,
+        json!({
+            "key": "gate_decision", "role": "quality", "kind": "binary", "label": "Gate decision",
+            "grader_kind": "deterministic",
+            "grader": {"check": "gate_verdict", "gate": "B1"}
+        }),
+    )
+    .await;
+    w.draw_split(&inst, "seed").await;
+    // one judge call is 11 tokens in: 11 cents
+    w.create_version(
+        &inst,
+        json!({"prices": {"local-llm": {"in_cents_per_1k": 1000, "out_cents_per_1k": 0}}}),
+    )
+    .await;
+    w.sign_off_ready(&inst).await;
+
+    let (s, run) = w.start_run(&inst, json!({"cost_ceiling_cents": 1})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    assert_eq!(judge_seen.lock().unwrap().len(), 1, "one slot ran");
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+    let rows: Vec<(String, String, Option<Uuid>, i64)> = sqlx::query_as(
+        "SELECT source, \"use\", eval_run_id, tokens_in FROM usage_event \
+         WHERE job_id = $1 AND model = 'local-llm'",
+    )
+    .bind(job_id)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "eval".to_owned(),
+            "eval_subject".to_owned(),
+            Some(run_id),
+            11
+        )]
+    );
+    let gate_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_event WHERE job_id = $1 AND source = 'gate'",
+    )
+    .bind(job_id)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(gate_rows, 0, "the replay's calls are metered once");
+
+    // the raised ceiling completes the baseline
+    let (s, run) = w
+        .start_run(&inst, json!({"cost_ceiling_cents": 1000}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    assert_eq!(run["status"], json!("complete"), "{run}");
+
+    let climbs_uri = w.base(&format!("/{}/climbs", id(&inst)));
+    let (s, climb) = w
+        .call(
+            &w.designer,
+            "POST",
+            &climbs_uri,
+            json!({
+                "goal": {"target": "gate_decision", "direction": "higher"},
+                "stopping": "manual", "delta": 1.0, "reps": 1,
+                "approve_each_round": false, "cost_ceiling_cents": 12
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{climb}");
+    w.approve(&inst, &climb["plan_signoff_id"]).await;
+    let round_uri = w.base(&format!("/{}/climbs/{}/round", id(&inst), id(&climb)));
+    let round = json!({
+        "prediction": {
+            "metric": "gate_decision", "direction": "higher", "interval": [0.5, 1.0],
+            "falsifier": "held-out delta below 1.0"
+        },
+        "change_md": "a round"
+    });
+    // 11 cents after the first slot, 22 after the second: the third never runs
+    let (s, r1) = w.call(&w.designer, "POST", &round_uri, round.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{r1}");
+    assert_eq!(r1["status"], json!("partial"), "{r1}");
+    assert_eq!(r1["decision"], json!("revert"), "{r1}");
+    assert_eq!(r1["reason"], json!("cost_ceiling_reached"), "{r1}");
+    let (s, b) = w.call(&w.designer, "POST", &round_uri, round).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "round_admission_ceiling"),
+        "{b}"
+    );
+}
+
 /// A `chat_turn` case runs one isolated test turn through B4's probe turn on the job's draft design (fake
 /// qualify model + stub shop), stores reply/citations/operations/handover as the output the deterministic
-/// graders read, meters the probe's model call as `eval_subject` under the run, and writes no conversation, case
-/// or operation_call row.
+/// graders read, meters the probe's model call once (`eval_subject` under the run: one ledger row, one outbox row,
+/// its tokens once in the usage report), and writes no conversation, case or operation_call row.
 #[tokio::test]
 async fn chat_turn_subject_runs_an_isolated_probe_turn() {
     use crate::common::platform;
@@ -1311,9 +1665,12 @@ async fn chat_turn_subject_runs_an_isolated_probe_turn() {
     .await;
     let name = format!("eval-chat-{}", Uuid::new_v4().simple());
     let vars = crate::redis_env::api_vars(&name).await;
+    let metering_url = crate::redis_env::url().await;
     let e = common::env_with(|v| {
         v.extend(vars);
         common::services::with_keys(v);
+        v.insert("METERING_EMIT_ENABLED".into(), "true".into());
+        v.insert("METERING_REDIS_URL".into(), metering_url.clone());
     })
     .await;
     let f = crate::b4::support::new_job(&e).await;
@@ -1367,6 +1724,11 @@ async fn chat_turn_subject_runs_an_isolated_probe_turn() {
     insert_user(&e.owner, &designer_sub, tenant, "job_designer").await;
     let admin_sub = format!("u-admin-{}", tenant.simple());
     insert_user(&e.owner, &admin_sub, tenant, "tenant_admin").await;
+    sqlx::query("UPDATE tenants SET licence_id = 'lic-eval' WHERE id = $1")
+        .bind(tenant)
+        .execute(&e.owner)
+        .await
+        .unwrap();
     let w = W {
         e,
         tenant,
@@ -1461,15 +1823,43 @@ async fn chat_turn_subject_runs_an_isolated_probe_turn() {
     assert_eq!(out["would_call"], json!([]), "{out}");
     assert_eq!(served, "qualify-m");
     assert_eq!(usage["tokens_in"], json!(12));
-    let eval_usage: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT \"use\", tokens_in, tokens_out FROM usage_event \
-         WHERE source = 'eval' AND eval_run_id = $1",
+    // every row of the tenant, whatever its source: the one model call is one row
+    let ledger: Vec<(String, String, Option<Uuid>, i64, i64)> = sqlx::query_as(
+        "SELECT source, \"use\", eval_run_id, tokens_in, tokens_out FROM usage_event \
+         WHERE tenant_id = $1",
     )
-    .bind(run_id)
+    .bind(tenant)
     .fetch_all(&w.e.owner)
     .await
     .unwrap();
-    assert_eq!(eval_usage, vec![("eval_subject".to_owned(), 12, 5)]);
+    assert_eq!(
+        ledger,
+        vec![(
+            "eval".to_owned(),
+            "eval_subject".to_owned(),
+            Some(run_id),
+            12,
+            5
+        )]
+    );
+    assert_eq!(
+        detail["report"]["cost"]["total"],
+        json!(17.0),
+        "the run's cost is the call's tokens: {detail}"
+    );
+    let (s, report) = w
+        .read(&w.admin, "/api/tenant/usage?window=7&group=job")
+        .await;
+    assert_eq!(s, StatusCode::OK, "{report}");
+    assert_eq!(report["totals"]["tokens"], json!(17), "{report}");
+    let outbox: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT fields ->> 'license_id' FROM metering_outbox WHERE tenant_id = $1",
+    )
+    .bind(tenant)
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(outbox, vec![Some("lic-eval".to_owned())], "billed once");
     let convs: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE tenant_id = $1")
         .bind(tenant)
         .fetch_one(&w.e.owner)
@@ -1725,6 +2115,88 @@ async fn human_metric_parks_pending_label_and_a_person_scores_it() {
     );
     let (s, b) = w
         .call(&w.designer, "POST", &human_uri, json!({"score": 0.4}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "not_pending_label"),
+        "{b}"
+    );
+}
+
+/// With two human metrics the slot waits for both scores: the first leaves it `pending_label`, the second completes it.
+#[tokio::test]
+async fn a_slot_stays_pending_until_every_human_metric_is_scored() {
+    let w = world().await;
+    let inst = w
+        .create_instrument(json!({
+            "name": "two humans",
+            "subject_kind": "scripted",
+            "model_ref": "m1"
+        }))
+        .await;
+    w.create_case(
+        &inst,
+        json!({
+            "input": {"message": "q", "subject_output": "answer"},
+            "expected": "answer",
+            "tags": ["solo"]
+        }),
+    )
+    .await;
+    for key in ["tone", "accuracy"] {
+        w.create_metric(
+            &inst,
+            json!({
+                "key": key, "role": "quality", "kind": "judge", "label": key,
+                "grader_kind": "human"
+            }),
+        )
+        .await;
+    }
+    w.draw_split(&inst, "s").await;
+    w.create_version(&inst, json!({})).await;
+    w.sign_off_ready(&inst).await;
+    let (s, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    let case_id = w.cases(&inst).await[0]["id"].as_str().unwrap().to_owned();
+    let human_uri = w.base(&format!(
+        "/{}/runs/{}/results/{case_id}/0/human",
+        id(&inst),
+        id(&run)
+    ));
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &human_uri,
+            json!({"metric": "tone", "score": 0.7}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], json!("pending_label"), "{b}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["pending_label"], json!(1), "{detail}");
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &human_uri,
+            json!({"metric": "accuracy", "score": 0.4}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], json!("ok"), "{b}");
+    assert_eq!(b["grade"], json!({"tone": 0.7, "accuracy": 0.4}), "{b}");
+    let detail = w.run_detail(&inst, id(&run)).await;
+    assert_eq!(detail["report"]["pending_label"], json!(0), "{detail}");
+    assert_eq!(detail["report"]["graded"], json!(1), "{detail}");
+    let (s, b) = w
+        .call(
+            &w.designer,
+            "POST",
+            &human_uri,
+            json!({"metric": "tone", "score": 0.1}),
+        )
         .await;
     assert_eq!(
         (s, code(&b)),
