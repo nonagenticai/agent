@@ -200,7 +200,7 @@ describe('webchat widget conversation reads', () => {
 	type Call = { url: string; path: string; headers: Record<string, string> };
 
 	/** A chat edge whose history read answers with `history` in turn (a throw = the browser refused the read). */
-	function edge(history: (() => unknown)[]) {
+	function edge(history: (() => unknown)[], events: () => unknown = refuse) {
 		const calls: Call[] = [];
 		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
 			const url = String(input);
@@ -209,7 +209,7 @@ describe('webchat widget conversation reads', () => {
 				.replace('conversations/' + CONV + '/', '');
 			calls.push({ url, path, headers: { ...(init?.headers as Record<string, string>) } });
 			if (path === 'messages') return (history.length > 1 ? history.shift()! : history[0]!)();
-			if (path === 'events') throw new TypeError('Failed to fetch');
+			if (path === 'events') return events();
 			if (path.startsWith('attachments/'))
 				return { ok: true, status: 200, blob: async () => new Blob(['x']) };
 			return { ok: false, status: 503, headers: new Headers(), json: async () => ({}) };
@@ -287,5 +287,71 @@ describe('webchat widget conversation reads', () => {
 		await vi.advanceTimersByTimeAsync(300000);
 		expect(reads('messages')).toHaveLength(7);
 		expect(savedConversation()).toBeNull();
+	});
+
+	it('closes the stream when a repeated read ends the conversation', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const ended = () => ({
+			ok: false,
+			status: 401,
+			json: async () => ({ error: { code: 'session_invalid' } }),
+		});
+		const { calls, reads } = edge([refuse, ended]);
+		executeWidget();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(savedConversation()).toBeNull();
+		const before = reads('events').length;
+		expect(before).toBeGreaterThan(0);
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(reads('events')).toHaveLength(before);
+		expect(calls.filter((c) => c.url.includes('/conversations/null/'))).toEqual([]);
+	});
+
+	it('keeps a card the stream delivered while a repeated read was under way', async () => {
+		vi.useFakeTimers();
+		stored({ session: SESSION });
+		const card = (text: string) => [
+			{
+				version: '1.0',
+				createSurface: {
+					surfaceId: 'card',
+					components: [{ id: 'root', component: 'Text', text }],
+					dataModel: {},
+				},
+			},
+		];
+		const read = (text: string) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({ messages: [], surfaces: [{ surfaceId: 'card', operations: card(text) }] }),
+		});
+		const after = (ms: number, value: unknown) => new Promise((done) => setTimeout(() => done(value), ms));
+		const frame = JSON.stringify({ id: 'srf_card', kind: 'surface', text: '', surface: card('New card') });
+		const chunks = [
+			() => after(200, { done: false, value: new TextEncoder().encode(`data: ${frame}\n\n`) }),
+			() => new Promise(() => {}),
+		];
+		let connects = 0;
+		const { reads } = edge([refuse, () => after(500, read('Old card')), () => read('New card')], () => {
+			// the first connect fails like the first read; the second one is open during the second read
+			if (++connects === 1) return refuse();
+			return {
+				ok: true,
+				status: 200,
+				headers: new Headers(),
+				body: { getReader: () => ({ read: () => chunks.shift()!(), cancel: async () => {} }) },
+			};
+		});
+		executeWidget();
+		const shown = () => widgetRoot().querySelector('.surface')?.textContent;
+		await vi.advanceTimersByTimeAsync(1300);
+		expect(shown()).toContain('New card');
+		await vi.advanceTimersByTimeAsync(300);
+		expect(reads('messages')).toHaveLength(2);
+		expect(shown()).toContain('New card');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(reads('messages')).toHaveLength(3);
+		expect(shown()).toContain('New card');
 	});
 });

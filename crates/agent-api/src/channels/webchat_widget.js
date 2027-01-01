@@ -2233,14 +2233,21 @@
     if (!state.conv || !state.token) return;
     var conv = state.conv;
     var newest = state.messages[state.messages.length - 1];
+    /* surfaces are updated in place, so compare their content */
+    var cards = attempt ? JSON.stringify(state.surfaces) : null;
     try {
       var res = await fetch(convUrl("messages"), { mode: "cors", credentials: "omit", headers: convHeaders() });
       if (res.ok) {
         var j = await res.json();
         if (attempt) {
           if (state.conv !== conv) return;
-          /* the visitor wrote or an answer came in meanwhile: this read may lack it, so read again */
-          if (busy || state.messages[state.messages.length - 1] !== newest) return retryHistory(attempt);
+          /* the visitor wrote, or an answer or a card came in meanwhile: this read may lack it, so read again */
+          if (
+            busy ||
+            state.messages[state.messages.length - 1] !== newest ||
+            JSON.stringify(state.surfaces) !== cards
+          )
+            return retryHistory(attempt);
         }
         /* the admin's current customer-files switch (the edge adds it to every history read) */
         if (j && j.attachments === false && state.attach !== false) filesTurnedOff(true);
@@ -2289,7 +2296,9 @@
         if (state.conv !== conv) return;
         /* a replica of the previous release does not know the header: ask again before giving the conversation up */
         if (refused.code === "invalid_token" && attempt < HISTORY_RETRIES) return retryHistory(attempt);
-        /* a refused conversation token, or a session that ended or was blocked: the conversation is over */
+        /* a refused conversation token, or a session that ended or was blocked: the conversation is over, and so is
+           its stream (a retried read runs beside an open one) */
+        closeEvents();
         state.conv = null;
         state.token = null;
         /* a 401 is the session itself (ended, or its channel moved env on publish): the next message opens a new one */
