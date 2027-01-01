@@ -448,6 +448,8 @@ pub enum RevertReason {
     HoldBroken,
     /// A cost walk did not move cost by the required delta.
     CostNotCleared,
+    /// The run's cost ceiling stopped the round before every slot ran: its numbers cover part of the instrument.
+    CeilingReached,
 }
 
 impl RevertReason {
@@ -460,6 +462,7 @@ impl RevertReason {
             RevertReason::TrainDown => "train_down",
             RevertReason::HoldBroken => "hold_broken",
             RevertReason::CostNotCleared => "cost_not_cleared",
+            RevertReason::CeilingReached => "cost_ceiling_reached",
         }
     }
 }
