@@ -306,10 +306,16 @@ pub fn detect_language(text: &str) -> Option<String> {
     }
 }
 
-/// The language of a visitor message when the job serves it: a valid gate B6 answer naming a served language
-/// (`b6`, the answer's option key — `other` names none) wins; else [`detect_language`] of `text`, when the job
-/// serves that language. `None` when the job serves no language list, the message's language cannot be told, or it
-/// is not served.
+/// The languages [`detect_language`] tells from the writing system alone (no word-list guess): a message in one of
+/// these scripts is certain, while the model's B6 guess can be wrong — measured live 2027-01-01: B6 answered
+/// "Arabic" (`ar`, confidence 0.92) for the Hebrew "כמה זה עולה?" and the Hebrew reply came back in Arabic.
+const SCRIPT_LANGUAGES: [&str; 4] = ["he", "ar", "ru", "zh"];
+
+/// The language of a visitor message when the job serves it: the writing system of the text decides when it is
+/// Hebrew, Arabic, Cyrillic or Chinese and the job serves that language; else a valid gate B6 answer naming a
+/// served language (`b6`, the answer's option key — `other` names none) wins; else [`detect_language`] of `text`,
+/// when the job serves that language. `None` when the job serves no language list, the message's language cannot
+/// be told, or it is not served.
 pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Option<String> {
     let served: Vec<String> = served
         .iter()
@@ -319,12 +325,18 @@ pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Opti
     if served.is_empty() {
         return None;
     }
+    let detected = detect_language(text);
+    if let Some(tag) = detected.as_deref().filter(|t| SCRIPT_LANGUAGES.contains(t))
+        && let Some(found) = served.iter().find(|s| s.as_str() == tag)
+    {
+        return Some(found.clone());
+    }
     if let Some(tag) = b6.and_then(language_tag)
         && let Some(found) = served.iter().find(|s| s.as_str() == tag.as_str())
     {
         return Some(found.clone());
     }
-    let tag = detect_language(text)?;
+    let tag = detected?;
     served.into_iter().find(|s| *s == tag)
 }
 
@@ -2023,6 +2035,32 @@ mod tests {
         assert_eq!(detect_language("Merqi"), None);
         assert_eq!(detect_language("12345"), None);
         assert_eq!(detect_language("こんにちは"), None);
+    }
+
+    #[test]
+    fn the_writing_system_beats_a_wrong_language_gate_answer() {
+        let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // live 2027-01-01: B6 answered "Arabic" (0.92) for a Hebrew message; the script is certain
+        assert_eq!(
+            message_language("כמה זה עולה?", &merqi, Some("ar")).as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            message_language("كم يكلف؟", &merqi, Some("he")).as_deref(),
+            Some("ar")
+        );
+        assert_eq!(
+            reply_locale(Some("כמה זה עולה?"), &merqi, Some("ar"), Some("en")).as_deref(),
+            Some("he")
+        );
+        // a Latin-script message still follows the B6 answer over the word-list guess
+        assert_eq!(
+            message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("fr")
+        );
     }
 
     #[test]
