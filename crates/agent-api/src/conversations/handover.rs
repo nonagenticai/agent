@@ -596,7 +596,7 @@ pub async fn notice_of_item(conn: &mut PgConnection, item_id: &str) -> ApiResult
     };
     let conversation: String = row.get("conversation_id");
     let job_id: Uuid = row.get("job_id");
-    // the notice speaks the visitor's message language when the job serves it (B6 answer, else detection), else
+    // the notice speaks the visitor's message language when the job serves it (the message's own words or script first, then the B6 answer), else
     // the session locale (live 2026-12-31: an English session with a Dutch "Kan ik met iemand spreken?" got English)
     let served = super::state::job_languages(conn, job_id).await?;
     let locale = super::state::reply_locale(conn, &conversation, None, &served).await?;

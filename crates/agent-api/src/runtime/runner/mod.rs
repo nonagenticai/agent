@@ -1118,7 +1118,7 @@ impl Runner {
                 }
                 None => None,
             };
-            // the turn's reply locale: the visitor's message language when the job serves it (B6 answer, else
+            // the turn's reply locale: the visitor's message language when the job serves it (the message's own words or script first, else the B6 answer
             // detection), else the session/interaction locale; the answer prompt replies in it and tenant hits
             // filter to it
             let locale = crate::conversations::state::reply_locale(
