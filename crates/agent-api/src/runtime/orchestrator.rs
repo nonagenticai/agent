@@ -2098,7 +2098,7 @@ impl<P: ProcedureSource> Orchestrator<P> {
             }
             None => None,
         };
-        // the turn's reply locale: the visitor's message language when the job serves it (B6 answer, else
+        // the turn's reply locale: the visitor's message language when the job serves it (the message's own words or script first, else the B6 answer
         // detection), else the session/interaction locale: the assistant prompt selects that language's variant
         // layers and replies in it
         let locale = crate::conversations::state::reply_locale(

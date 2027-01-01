@@ -306,16 +306,18 @@ pub fn detect_language(text: &str) -> Option<String> {
     }
 }
 
-/// The languages [`detect_language`] tells from the writing system alone (no word-list guess): a message in one of
-/// these scripts is certain, while the model's B6 guess can be wrong — measured live 2027-01-01: B6 answered
-/// "Arabic" (`ar`, confidence 0.92) for the Hebrew "כמה זה עולה?" and the Hebrew reply came back in Arabic.
-const SCRIPT_LANGUAGES: [&str; 4] = ["he", "ar", "ru", "zh"];
-
-/// The language of a visitor message when the job serves it: the writing system of the text decides when it is
-/// Hebrew, Arabic, Cyrillic or Chinese and the job serves that language; else a valid gate B6 answer naming a
-/// served language (`b6`, the answer's option key — `other` names none) wins; else [`detect_language`] of `text`,
-/// when the job serves that language. `None` when the job serves no language list, the message's language cannot
-/// be told, or it is not served.
+/// The language of a visitor message when the job serves it: clear evidence in the message itself —
+/// [`detect_language`] of `text`: the writing system (Hebrew, Arabic, Cyrillic, Chinese) or the strictly highest
+/// word score (en, nl, de, fr, es, pl) — decides when the job serves that language; else a valid gate B6 answer
+/// naming a served language (`b6`, the answer's option key — `other` names none) is the fallback for text the
+/// detector cannot place. `None` when the job serves no language list, the message's language cannot be told, or
+/// it is not served.
+///
+/// The message's own words beat B6 because the model's guess can be wrong — measured live 2027-01-01: B6
+/// answered "Arabic" at 0.92 for the Hebrew "כמה זה עולה?" and at 0.97 for the English "What is included in the
+/// Merqi Starter plan?", and the reply came back in Arabic both times — and because the newest B6 answer can come
+/// from an earlier message of the conversation (a handover request skips the gates: an English question then
+/// "Kan ik met iemand spreken?" gave an English handover notice).
 pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Option<String> {
     let served: Vec<String> = served
         .iter()
@@ -325,19 +327,13 @@ pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Opti
     if served.is_empty() {
         return None;
     }
-    let detected = detect_language(text);
-    if let Some(tag) = detected.as_deref().filter(|t| SCRIPT_LANGUAGES.contains(t))
-        && let Some(found) = served.iter().find(|s| s.as_str() == tag)
-    {
-        return Some(found.clone());
+    if let Some(tag) = detect_language(text) {
+        return served.into_iter().find(|s| s.as_str() == tag.as_str());
     }
-    if let Some(tag) = b6.and_then(language_tag)
-        && let Some(found) = served.iter().find(|s| s.as_str() == tag.as_str())
-    {
-        return Some(found.clone());
+    if let Some(tag) = b6.and_then(language_tag) {
+        return served.iter().find(|s| s.as_str() == tag.as_str()).cloned();
     }
-    let tag = detected?;
-    served.into_iter().find(|s| *s == tag)
+    None
 }
 
 /// The reply locale of a turn: the visitor's message language when the job serves more than one language (the job
@@ -2056,10 +2052,44 @@ mod tests {
             reply_locale(Some("כמה זה עולה?"), &merqi, Some("ar"), Some("en")).as_deref(),
             Some("he")
         );
-        // a Latin-script message still follows the B6 answer over the word-list guess
+        // live 2027-01-01: B6 answered "Arabic" (0.97) for an English question; the word score is clear
+        assert_eq!(
+            message_language(
+                "What is included in the Merqi Starter plan?",
+                &merqi,
+                Some("ar")
+            )
+            .as_deref(),
+            Some("en")
+        );
+        // live 2027-01-01: the newest B6 answer can be from an earlier message (a handover request skips the
+        // gates): an English question then a Dutch handover request must get the Dutch notice
+        assert_eq!(
+            message_language("Kan ik met iemand spreken?", &merqi, Some("en")).as_deref(),
+            Some("nl")
+        );
+        assert_eq!(
+            reply_locale(
+                Some("Kan ik met iemand spreken?"),
+                &merqi,
+                Some("en"),
+                Some("en")
+            )
+            .as_deref(),
+            Some("nl")
+        );
         assert_eq!(
             message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("de")
+        );
+        // text the detector cannot place falls back to the B6 answer
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
             Some("fr")
+        );
+        assert_eq!(
+            message_language("Merqi", &merqi, Some("en")).as_deref(),
+            Some("en")
         );
     }
 
@@ -2083,9 +2113,13 @@ mod tests {
             message_language("Kan ik met iemand spreken?", &merqi, None).as_deref(),
             Some("nl")
         );
-        // a valid B6 answer (its option key) wins over the text
+        // the message's own words beat a wrong B6 answer; B6 is the fallback for text the detector cannot place
         assert_eq!(
             message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
             Some("fr")
         );
         // the visitor's message language is the reply locale when the job serves it; session locale is the fallback
