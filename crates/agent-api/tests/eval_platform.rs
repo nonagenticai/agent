@@ -939,23 +939,25 @@ async fn rubric_judge_calls_the_named_service_and_meters_the_call() {
     );
 }
 
-/// An instrument of three scripted cases graded by one `llm_small` rubric judge (12 tokens in per call, priced at
-/// 12 cents), ready to run.
-async fn priced_judge_instrument(w: &W) -> Value {
+/// An instrument of three scripted cases graded by one rubric judge on `service` (12 tokens in per call, priced at
+/// 12 cents), ready to run. The first case fails its first `fail_attempts` attempts of every run.
+async fn priced_judge_instrument(w: &W, service: &str, fail_attempts: u64) -> Value {
     let inst = w
         .create_instrument(json!({
-            "name": "priced rubric",
+            "name": format!("priced rubric {service}"),
             "subject_kind": "scripted",
             "model_ref": "subject-m1"
         }))
         .await;
-    for n in 0..3 {
+    for (tag, fails) in [("solo", fail_attempts), ("pair", 0), ("pair", 0)] {
         w.create_case(
             &inst,
             json!({
-                "input": {"message": format!("q{n}"), "subject_output": "You have 30 days."},
+                "input": {
+                    "message": "q", "subject_output": "You have 30 days.", "fail_attempts": fails
+                },
                 "expected": "30 days",
-                "tags": ["solo"]
+                "tags": [tag]
             }),
         )
         .await;
@@ -966,7 +968,7 @@ async fn priced_judge_instrument(w: &W) -> Value {
             "key": "quality_rubric", "role": "quality", "kind": "judge", "label": "Rubric",
             "grader_kind": "rubric",
             "rubric": "Does the answer state the return window?",
-            "grader": {"model": "judge-m2", "judge_service": "llm_small"}
+            "grader": {"model": "judge-m2", "judge_service": service}
         }),
     )
     .await;
@@ -992,7 +994,7 @@ async fn cost_ceiling_stops_a_run_between_slots_and_a_raised_one_resumes_it() {
     )
     .await;
     common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
-    let inst = priced_judge_instrument(&w).await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
     let (s, run) = w.start_run(&inst, json!({"cost_ceiling_cents": 1})).await;
     assert_eq!(s, StatusCode::CREATED, "{run}");
     assert_eq!(run["status"], json!("partial"), "{run}");
@@ -1017,10 +1019,74 @@ async fn cost_ceiling_stops_a_run_between_slots_and_a_raised_one_resumes_it() {
     let detail = w.run_detail(&inst, id(&run)).await;
     assert_eq!(detail["report"]["graded"], json!(3), "{detail}");
     assert_eq!(seen.lock().unwrap().len(), 3, "a filled slot is not re-run");
+    let raised: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'eval.run.start' \
+         AND details ? 'previous_cost_ceiling_cents'",
+    )
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0]["cost_ceiling_cents"], json!(1000));
+    assert_eq!(raised[0]["previous_cost_ceiling_cents"], json!(1));
 }
 
-/// A judge call is metered like every other model call: its ledger row carries the licence and, with emit on, it has
-/// one outbox row.
+/// A round that is `partial` because a slot failed, with its spend past the ceiling but every slot attempted, was not
+/// stopped by the ceiling and is settled on its numbers.
+#[tokio::test]
+async fn a_failed_slot_past_the_ceiling_is_not_a_ceiling_stop() {
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 1).await;
+    // the first case fails its first attempt: the second start completes the baseline
+    let (_, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    let (_, run) = w.start_run(&inst, json!({})).await;
+    assert_eq!(run["status"], json!("complete"), "{run}");
+    let (s, climb) = w
+        .call(
+            &w.designer,
+            "POST",
+            &w.base(&format!("/{}/climbs", id(&inst))),
+            json!({
+                "goal": {"target": "quality_rubric", "direction": "higher"},
+                "stopping": "manual", "delta": 1.0, "reps": 1,
+                "approve_each_round": false, "cost_ceiling_cents": 20
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{climb}");
+    w.approve(&inst, &climb["plan_signoff_id"]).await;
+    // failed, 12 cents, 24 cents: the ceiling of 20 is passed by the last slot
+    let (s, r1) = w
+        .call(
+            &w.designer,
+            "POST",
+            &w.base(&format!("/{}/climbs/{}/round", id(&inst), id(&climb))),
+            json!({
+                "prediction": {
+                    "metric": "quality_rubric", "direction": "higher", "interval": [0.5, 1.0],
+                    "falsifier": "held-out delta below 1.0"
+                },
+                "change_md": "a round"
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{r1}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "no slot was skipped");
+    assert_eq!(r1["status"], json!("partial"), "{r1}");
+    assert_eq!(r1["reason"], json!("no_change"), "{r1}");
+}
+
+/// A judge call is metered like every other model call: its ledger row carries the licence and, with emit on, an
+/// `llm_small` call has one outbox row. `decision_model` and `gate_judge` calls are billed by license-authz and the
+/// router, so they have none; they still count toward the run's cost.
 #[tokio::test]
 async fn judge_calls_reach_the_metering_outbox_with_the_licence() {
     let metering_url = crate::redis_env::url().await;
@@ -1043,7 +1109,7 @@ async fn judge_calls_reach_the_metering_outbox_with_the_licence() {
     )
     .await;
     common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
-    let inst = priced_judge_instrument(&w).await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
     let (s, run) = w.start_run(&inst, json!({})).await;
     assert_eq!(s, StatusCode::CREATED, "{run}");
     assert_eq!(run["status"], json!("complete"), "{run}");
@@ -1068,6 +1134,40 @@ async fn judge_calls_reach_the_metering_outbox_with_the_licence() {
             .await
             .unwrap();
     assert_eq!(outbox, 3);
+
+    for service in ["decision_model", "gate_judge"] {
+        common::services::put(
+            &w.e,
+            w.tenant,
+            service,
+            Some("inference-router"),
+            "openai_chat",
+            &base,
+            "judge-m2",
+            "judge-key",
+        )
+        .await;
+        let inst = priced_judge_instrument(&w, service, 0).await;
+        let (s, run) = w.start_run(&inst, json!({})).await;
+        assert_eq!(s, StatusCode::CREATED, "{service}: {run}");
+        assert_eq!(run["status"], json!("complete"), "{service}: {run}");
+        let detail = w.run_detail(&inst, id(&run)).await;
+        assert_eq!(
+            detail["report"]["cost"]["judge"],
+            json!(36.0),
+            "{service}: {detail}"
+        );
+        let (rows, billed): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(o.event_key) FROM usage_event u \
+             LEFT JOIN metering_outbox o ON o.tenant_id = u.tenant_id AND o.event_key = u.event_key \
+             WHERE u.eval_run_id = $1 AND u.\"use\" = 'eval_judge'",
+        )
+        .bind(Uuid::parse_str(id(&run)).unwrap())
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+        assert_eq!((rows, billed), (3, 0), "{service}");
+    }
 }
 
 /// A pairwise metric sends the answer key as reference A and the subject's answer as candidate B; its verdict is

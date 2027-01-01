@@ -1476,7 +1476,7 @@ async fn start_run(
                 && run.cost_ceiling_cents != Some(ceiling)
             {
                 store::set_run_ceiling(&mut tx, run.id, ceiling).await?;
-                run.cost_ceiling_cents = Some(ceiling);
+                let previous = run.cost_ceiling_cents.replace(ceiling);
                 audit::record(
                     &mut tx,
                     &j.t.actor(),
@@ -1484,7 +1484,8 @@ async fn start_run(
                         .job(&j.job_key)
                         .detail("instrument", inst.id.to_string())
                         .detail("run", run.id.to_string())
-                        .detail("cost_ceiling_cents", ceiling),
+                        .detail("cost_ceiling_cents", ceiling)
+                        .detail("previous_cost_ceiling_cents", previous),
                 )
                 .await?;
             }

@@ -42,7 +42,7 @@ use crate::providers::llm::{self, Use};
 use crate::state::AppState;
 use crate::tenancy::TenantCtx;
 use crate::turn::probe::{self, ProbeOpts};
-use crate::usage::{self, UsageEvent};
+use crate::usage::{self, MeteringConfig, UsageEvent};
 
 /// The per-attempt budget of a `chat_turn` case's isolated probe turn (the draft-validation probe budget).
 const CHAT_TURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2109,7 +2109,13 @@ async fn grade_output(
                     actor: ctx.actor,
                     usage: &outcome.usage,
                 };
-                if let Err(e) = usage::emit_eval(c, &ctx.st.cfg.metering, &event, run_id).await {
+                let ledger_only = MeteringConfig::default();
+                let metering = if outcome.billed_elsewhere {
+                    &ledger_only
+                } else {
+                    &ctx.st.cfg.metering
+                };
+                if let Err(e) = usage::emit_eval(c, metering, &event, run_id).await {
                     return SlotGrade::Failed {
                         failure_class: "harness",
                         message: bounded(e.to_string()),
@@ -2911,6 +2917,17 @@ async fn run_numbers(
     })
 }
 
+/// The slots of a run that were executed, filled or failed. Only the cost ceiling leaves a slot unexecuted.
+async fn attempted_slots(c: &mut PgConnection, run_id: Uuid) -> ApiResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT case_id, rep FROM eval_case_result WHERE run_id = $1 \
+         UNION SELECT case_id, rep FROM eval_attempt_error WHERE run_id = $1) s",
+    )
+    .bind(run_id)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
 /// Recompute every round's decision from the rows and say what is still running.
 pub async fn settle_climb(
     c: &mut PgConnection,
@@ -2955,9 +2972,8 @@ pub async fn settle_climb(
         };
         // A round its ceiling stopped ran part of the instrument: a smaller spend or a partial mean is no win.
         let ceiling_stopped = row.status == "partial"
-            && row
-                .cost_ceiling_cents
-                .is_some_and(|ceiling| numbers.spend >= f64::from(ceiling));
+            && row.cost_ceiling_cents.is_some()
+            && attempted_slots(c, row.id).await? < (cases.len() as i64) * i64::from(row.reps);
         let decision = if ceiling_stopped {
             Decision::Revert(RevertReason::CeilingReached)
         } else {

@@ -93,7 +93,8 @@ and in `tests/common/classes.rs`.
   - `execute_run` runs every unfilled `(case, rep)` slot inline: skip filled slots (start = resume), failed subject
     or grader attempts append `eval_attempt_error` (never a slot), success stores the trace and grades every metric
     (judge calls metered as `eval_judge`; perf metrics measured into the grade map). Each model call is one ledger
-    row, written where the call is made (`usage::emit_eval`). The cost ceiling is read before every unfilled slot:
+    row, written where the call is made (`usage::emit_eval`). `decision_model` and `gate_judge` judge calls get no
+    outbox row (license-authz and the router bill them). The cost ceiling is read before every unfilled slot:
     a run that reaches it ends `partial`; starting it again is `409 cost_ceiling_reached` until `POST …/runs` names
     a higher `cost_ceiling_cents`. A climb round its ceiling stopped is reverted (`cost_ceiling_reached`).
   - `execute_regrade` re-grades the source run's stored `eval_trace.raw_output` under a new version — no subject
