@@ -268,9 +268,9 @@ export async function customerChat(cust: Customer | null, opening: string): Prom
 		history: async () => {
 			const h = await edge(
 				'GET',
-				`/api/webchat/conversations/${f.json.conversation_id}/messages?token=${encodeURIComponent(token)}`,
+				`/api/webchat/conversations/${f.json.conversation_id}/messages`,
 				undefined,
-				bearer,
+				{ ...bearer, 'x-webchat-token': token },
 			);
 			expect(h.status, `customer history: ${h.text.slice(0, 300)}`).toBe(200);
 			const rows: { role?: string; text?: string }[] = Array.isArray(h.json)

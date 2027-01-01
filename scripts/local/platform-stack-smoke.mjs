@@ -708,7 +708,7 @@ await step(6, 'the web chat binding is published after the applied release; a kn
 	let seen = false;
 	let last = '';
 	for (const end = Date.now() + 30000; Date.now() < end && !seen; await sleep(1500)) {
-		const h = await edge('GET', `/api/webchat/conversations/${encodeURIComponent(chat.id)}/messages?token=${encodeURIComponent(chat.token)}`, undefined, bearer);
+		const h = await edge('GET', `/api/webchat/conversations/${encodeURIComponent(chat.id)}/messages`, undefined, { ...bearer, 'x-webchat-token': chat.token });
 		last = `${h.status} ${h.text.slice(0, 160)}`;
 		seen = h.status === 200 && h.text.includes(reply);
 	}
