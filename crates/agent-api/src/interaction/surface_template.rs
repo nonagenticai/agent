@@ -86,9 +86,17 @@ pub struct Slot {
     pub kind: SlotType,
     #[serde(default)]
     pub required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bound"
+    )]
     pub min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bound"
+    )]
     pub max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
@@ -116,6 +124,33 @@ pub struct SurfaceTemplate {
 
 fn default_catalog() -> String {
     CATALOG.to_owned()
+}
+
+/// A whole bound serializes as a JSON integer (`2000`), the only shape the canonical row hash
+/// ([`crate::release::hash::row_hash`]) accepts; a fractional or out-of-range bound serializes as a float, which
+/// [`validate_slot`] refuses before it is stored. [`parse`] still reads an integer back into the `f64` field.
+fn serialize_bound<S>(bound: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match bound.and_then(|v| serde_json::Number::from_f64(v)) {
+        Some(n) if n.as_i64().is_some() => serializer.serialize_i64(n.as_i64().unwrap_or_default()),
+        Some(n) => serializer.serialize_f64(n.as_f64().unwrap_or_default()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Refuse a bound the stored template cannot carry: the canonical row hash stores integers only.
+fn whole_bounds(slot: &Slot) -> Result<(), String> {
+    for bound in [slot.min, slot.max].into_iter().flatten() {
+        if !serde_json::Number::from_f64(bound).is_some_and(|n| n.as_i64().is_some()) {
+            return Err(
+                "a slot bound must be a whole number: the stored template stores bounds as integers only"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 impl SurfaceTemplate {
@@ -481,16 +516,13 @@ fn validate_slot(slot: &Slot) -> Result<(), String> {
             if slot.max_length.is_some() || !slot.values.is_empty() {
                 return Err("an integer slot takes min/max only".to_string());
             }
-            for bound in [slot.min, slot.max].into_iter().flatten() {
-                if bound.fract() != 0.0 {
-                    return Err("an integer slot's bound is a whole number".to_string());
-                }
-            }
+            whole_bounds(slot)?;
         }
         SlotType::Number => {
             if slot.max_length.is_some() || !slot.values.is_empty() {
                 return Err("a number slot takes min/max only".to_string());
             }
+            whole_bounds(slot)?;
         }
         SlotType::Boolean => {
             if slot.min.is_some()
@@ -1082,6 +1114,33 @@ mod tests {
         match parse(&value) {
             Err(e) => e.message().to_string(),
             Ok(_) => panic!("expected a refusal for {value}"),
+        }
+    }
+
+    /// Whole-number bounds round-trip as JSON integers — the only shape the canonical row hash accepts — and read
+    /// back through [`parse`] unchanged.
+    #[test]
+    fn whole_bounds_round_trip_as_integers_and_hash() {
+        let t = parse(&template()).expect("valid");
+        let item = serde_json::to_value(&t).expect("serializes");
+        assert_eq!(item["slots"]["seats"]["min"].as_i64(), Some(1));
+        assert_eq!(item["slots"]["seats"]["max"].as_i64(), Some(2000));
+        crate::release::hash::row_hash(&item, &[]).expect("the stored shape hashes");
+        let back = parse(&item).expect("the stored shape parses");
+        assert_eq!(back.slots["seats"].min, Some(1.0));
+        assert_eq!(back.slots["seats"].max, Some(2000.0));
+    }
+
+    /// A fractional bound is refused for integer and number slots alike: the stored template stores integers only.
+    #[test]
+    fn a_fractional_bound_is_refused() {
+        for kind in ["integer", "number"] {
+            let mut value = template();
+            value["slots"]["seats"]["type"] = json!(kind);
+            value["slots"]["seats"]["max"] = json!(2000.5);
+            let msg = refused(value);
+            assert!(msg.contains("whole number"), "{msg}");
+            assert!(msg.contains("integers only"), "{msg}");
         }
     }
 
