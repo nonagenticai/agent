@@ -46,6 +46,7 @@
 	const selected = $derived(instruments.find((i) => i.id === selectedId) ?? null);
 	let cases = $state<EvalCase[]>([]);
 	let metrics = $state<EvalMetric[]>([]);
+	const humanMetrics = $derived(metrics.filter((m) => m.grader_kind === 'human'));
 	let versions = $state<EvalVersion[]>([]);
 	let runs = $state<EvalRun[]>([]);
 	let signoffs = $state<EvalSignoff[]>([]);
@@ -327,18 +328,23 @@
 		}
 	}
 
-	async function scoreHuman(row: EvalResultRow) {
+	// `metric` is named only when the instrument has more than one human metric.
+	async function scoreHuman(row: EvalResultRow, metric?: string) {
 		const id = selectedId;
 		if (!id || !selectedRunId) return;
-		const key = `${row.case_id}:${row.rep}`;
+		const key = `${row.case_id}:${row.rep}${metric ? `:${metric}` : ''}`;
 		const raw = humanScores[key];
 		const score = Number(raw);
-		if (raw === undefined || raw === '' || !Number.isFinite(score) || score < 0 || score > 1) {
+		// a cleared number input binds null, which Number() would read as a score of 0
+		if (raw == null || raw === '' || !Number.isFinite(score) || score < 0 || score > 1) {
 			toast('Enter a score between 0 and 1.', 'err');
 			return;
 		}
 		await act('Human score saved.', async () => {
-			await api().setEvalHumanScore(id, selectedRunId!, row.case_id, row.rep, { score });
+			await api().setEvalHumanScore(id, selectedRunId!, row.case_id, row.rep, {
+				score,
+				...(metric ? { metric } : {}),
+			});
 			await showRun(selectedRunId!);
 		});
 	}
@@ -949,7 +955,40 @@
 									<td class="mono">{JSON.stringify(row.grade)}</td>
 									<td>{fmt.ms(row.latency_ms)}</td>
 									<td>
-										{#if row.status === 'pending_label' && canWrite}
+										{#if humanMetrics.length > 1}
+											{#each humanMetrics as m (m.key)}
+												<div>
+													<span class="label">{m.label}</span>
+													{#if row.grade[m.key] != null}
+														{row.grade[m.key]}
+													{:else if row.status === 'pending_label'}
+														<Chip text="open" variant="warn" />
+														{#if canWrite}
+															<input
+																class="input"
+																type="number"
+																min="0"
+																max="1"
+																step="0.05"
+																placeholder="0..1"
+																aria-label={`${m.label} score`}
+																bind:value={humanScores[`${row.case_id}:${row.rep}:${m.key}`]}
+															/>
+															<button
+																class="btn sm"
+																type="button"
+																disabled={busy}
+																onclick={() => scoreHuman(row, m.key)}
+															>
+																Score
+															</button>
+														{/if}
+													{:else}
+														—
+													{/if}
+												</div>
+											{/each}
+										{:else if row.status === 'pending_label' && canWrite}
 											<input
 												class="input"
 												type="number"

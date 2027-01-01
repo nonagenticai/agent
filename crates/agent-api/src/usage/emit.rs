@@ -16,8 +16,11 @@ use uuid::Uuid;
 use super::{COST_SOURCE, LlmUsage, MeteringConfig};
 use crate::error::ApiResult;
 
-/// The sources of `usage_event_source_check` (last widened by 0287 for `authoring`).
-pub const SOURCES: [&str; 7] = [
+/// The source of an eval run's model calls: the one source whose rows name a run ([`emit_eval`]).
+pub const EVAL_SOURCE: &str = "eval";
+
+/// The sources of `usage_event_source_check` (last widened by 0315 for `eval`).
+pub const SOURCES: [&str; 8] = [
     "turn",
     "staff_test",
     "generator",
@@ -25,6 +28,7 @@ pub const SOURCES: [&str; 7] = [
     "validation",
     "gate",
     "authoring",
+    EVAL_SOURCE,
 ];
 
 /// One metered call.
@@ -52,6 +56,30 @@ pub async fn emit(
     metering: &MeteringConfig,
     e: &UsageEvent<'_>,
 ) -> ApiResult<Uuid> {
+    write(conn, metering, e, None).await
+}
+
+/// [`emit`] for a model call of the eval run `run_id`: the same one ledger row (and outbox row), with the source
+/// [`EVAL_SOURCE`] whatever `e.source` says and the run it is priced under (0315 `usage_event_eval_run_check`).
+pub async fn emit_eval(
+    conn: &mut PgConnection,
+    metering: &MeteringConfig,
+    e: &UsageEvent<'_>,
+    run_id: Uuid,
+) -> ApiResult<Uuid> {
+    let e = UsageEvent {
+        source: EVAL_SOURCE,
+        ..e.clone()
+    };
+    write(conn, metering, &e, Some(run_id)).await
+}
+
+async fn write(
+    conn: &mut PgConnection,
+    metering: &MeteringConfig,
+    e: &UsageEvent<'_>,
+    eval_run_id: Option<Uuid>,
+) -> ApiResult<Uuid> {
     let lic: Option<(Option<String>, Option<String>)> =
         sqlx::query_as("SELECT license_id, subject_id FROM agent_licence_attribution($1)")
             .bind(e.actor)
@@ -64,8 +92,9 @@ pub async fn emit(
     sqlx::query(
         "INSERT INTO usage_event (tenant_id, job_id, event_key, source, use, activity, conversation_id, case_id, \
                                   actor, provider_id, model, funding, tokens_in, tokens_out, calls, latency_ms, \
-                                  license_id, subject_id) \
-         VALUES (app_current_tenant(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, $15, $16)",
+                                  license_id, subject_id, eval_run_id) \
+         VALUES (app_current_tenant(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, $15, $16, \
+                 $17)",
     )
     .bind(e.job_id)
     .bind(key)
@@ -83,6 +112,7 @@ pub async fn emit(
     .bind(e.usage.latency_ms.max(0))
     .bind(license_id.as_deref())
     .bind(subject_id.as_deref())
+    .bind(eval_run_id)
     .execute(&mut *conn)
     .await?;
     let (tenant, at): (Uuid, DateTime<Utc>) = sqlx::query_as("SELECT app_current_tenant(), now()")

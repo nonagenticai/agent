@@ -162,6 +162,14 @@ pub struct JudgeOutcome {
     pub funding: &'static str,
     /// The call's usage (metered by the runner as `eval_judge`).
     pub usage: LlmUsage,
+    /// See [`billed_elsewhere`].
+    pub billed_elsewhere: bool,
+}
+
+/// Whether calls of this judge service are billed outside agent: license-authz bills `decision_model`, the router
+/// bills `gate_judge`. Like the gate engine's own calls they get a ledger row and never an outbox row.
+pub fn billed_elsewhere(service: &str) -> bool {
+    matches!(service, "decision_model" | "gate_judge")
 }
 
 /// Why a judge metric produced no verdict: every variant is a `grader` attempt failure, never a zero.
@@ -420,6 +428,7 @@ pub async fn invoke(
                     provider_id,
                     funding: resolved.funding,
                     usage,
+                    billed_elsewhere: billed_elsewhere(service),
                 });
             }
             Err(e) => {
