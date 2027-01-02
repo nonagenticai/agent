@@ -145,8 +145,7 @@ where
 fn whole_int(v: f64) -> bool {
     v.is_finite()
         && v.fract() == 0.0
-        && v >= -9_223_372_036_854_775_808.0
-        && v < 9_223_372_036_854_775_808.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v)
 }
 
 /// Refuse a bound the stored template cannot carry: the canonical row hash stores integers only.
