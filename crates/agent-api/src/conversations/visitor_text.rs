@@ -3,7 +3,7 @@
 //! - Each says only what is true: a block creates no handover, so it promises no follow-up; a handover names a time
 //!   only when the caller worked one out from the job's opening hours ([`super::handover::notice_of_item`]).
 //! - The language is the turn's reply locale ([`crate::knowledge::kinds::reply_locale`]): the visitor's message
-//!   language when the job serves it (B6's answer, else detection), else the session locale
+//!   language when the job serves it (the message's own words or script first, then the B6 answer), else the session locale
 //!   ([`super::state::locale`]); an unknown or absent one reads English.
 //! - A text the tenant wrote itself (a gate question's `customer_reply`) always wins over these.
 use crate::handover::hours::{OutOfHours, out_of_hours_text};

@@ -2517,7 +2517,9 @@ async fn web_presence_agui_cors_preflight_and_encoded_token() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     assert!(
-        allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+        ["authorization", "content-type", webchat::TOKEN_HEADER]
+            .iter()
+            .all(|h| allow_headers.split(", ").any(|a| a == *h)),
         "{allow_headers}"
     );
     let encoded = token.replace('~', "%7E");
@@ -2548,15 +2550,20 @@ async fn web_presence_agui_cors_preflight_and_encoded_token() {
     assert!(seen.contains("\"type\":\"RUN_FINISHED\""), "{seen}");
 }
 
-/// History and events are fetched by the widget with `fetch`, so both GET routes preflight like the POST routes.
+/// History, events and attachments are fetched by the widget with `fetch`, so the GET routes preflight like the POST
+/// routes.
 #[tokio::test]
 async fn web_presence_history_and_events_cors_preflight() {
     let c = conv::setup_runtime(redis_env::api_vars("ci-wc-cors-get").await).await;
     let edge = edge_and_core(&c).await;
-    let (_session, wire, token, _core) = conversation(&edge, "v-cors-get-1").await;
+    let (_session, wire, _token, _core) = conversation(&edge, "v-cors-get-1").await;
     for path in [
-        format!("/api/webchat/conversations/{wire}/messages?token={token}"),
-        format!("/api/webchat/conversations/{wire}/events?token={token}"),
+        format!("/api/webchat/conversations/{wire}/messages"),
+        format!("/api/webchat/conversations/{wire}/events"),
+        format!(
+            "/api/webchat/conversations/{wire}/attachments/{}",
+            Uuid::new_v4()
+        ),
     ] {
         let r = edge
             .clone()
@@ -2589,7 +2596,9 @@ async fn web_presence_history_and_events_cors_preflight() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         assert!(
-            allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+            ["authorization", "content-type", webchat::TOKEN_HEADER]
+                .iter()
+                .all(|h| allow_headers.split(", ").any(|a| a == *h)),
             "{path}: {allow_headers}"
         );
         let methods = r
@@ -2598,6 +2607,66 @@ async fn web_presence_history_and_events_cors_preflight() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         assert!(methods.contains("GET"), "{path}: {methods}");
+    }
+}
+
+/// The conversation token in its request header opens history, events and AG-UI without a query; a header decides
+/// alone, whatever `?token=` says; the query form still works without it.
+#[tokio::test]
+async fn webchat_conversation_token_rides_in_the_header() {
+    let c = conv::setup_runtime(redis_env::api_vars("ci-wc-token-header").await).await;
+    let edge = edge_and_core(&c).await;
+    let (session, wire, token, _core) = conversation(&edge, "v-token-header-1").await;
+    let base = format!("/api/webchat/conversations/{wire}");
+    let request = |route: &str, query: &str, header: Option<&str>| {
+        let url = format!("{base}/{route}{query}");
+        let mut r = if route == "agui" {
+            edge_post(
+                &url,
+                json!({"threadId": wire, "messages": [{"role": "user", "text": "hello"}]}),
+                Some(&session),
+            )
+        } else {
+            Request::get(&url)
+                .header("origin", "https://chat.nonagentic.ai")
+                .header("authorization", format!("Bearer {session}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        if let Some(h) = header {
+            r.headers_mut()
+                .insert(webchat::TOKEN_HEADER, h.parse().unwrap());
+        }
+        r
+    };
+    let good = format!("?token={token}");
+    for route in ["messages", "events", "agui"] {
+        // the SSE bodies are long-lived: only the status is read, and dropping the response closes the stream
+        for (query, header) in [
+            ("", Some(token.as_str())),
+            ("?token=wrong", Some(token.as_str())),
+            (good.as_str(), None),
+        ] {
+            let r = edge
+                .clone()
+                .oneshot(request(route, query, header))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{route} {query} {header:?}");
+        }
+        for (query, header) in [
+            ("", Some("wrong")),
+            (good.as_str(), Some("wrong")),
+            (good.as_str(), Some("")),
+            ("", None),
+        ] {
+            let (s, _, b) = edge_raw(&edge, request(route, query, header)).await;
+            assert_eq!(
+                (s, code(&b)),
+                (StatusCode::FORBIDDEN, "invalid_token"),
+                "{route} {query} {header:?}"
+            );
+        }
     }
 }
 

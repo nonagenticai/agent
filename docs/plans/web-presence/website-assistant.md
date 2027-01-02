@@ -30,8 +30,8 @@ website widget (site origin + public widget key)
   -> chat.nonagentic.ai webchat edge
      POST /api/webchat/sessions {widget_key, page_url?, referrer?}
      POST /api/webchat/messages {widget_key, visitor_id, message_id, messages:[{role,text}], stream?}
-     GET  /api/webchat/conversations/{id}/messages?token=
-     GET  /api/webchat/conversations/{id}/events?token=
+     GET  /api/webchat/conversations/{id}/messages  (X-Webchat-Token + session Bearer)
+     GET  /api/webchat/conversations/{id}/events    (the same headers)
      POST /api/webchat/conversations/{id}/agui
   -> one dedicated agent platform tenant per site, each with its own website_chat job
      jobs website_chat; selection industry it_services, profile internal_it, channel chat,

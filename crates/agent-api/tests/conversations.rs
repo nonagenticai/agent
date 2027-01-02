@@ -127,8 +127,8 @@ async fn locale_resolution_is_none_without_session_or_recorded_locale() {
 /// Live 2026-12-31 (merqi.nl): the visitor wrote German ("Was kostet das?") and Hebrew ("כמה זה עולה?") in an
 /// English-session web chat; B6 answered "other" at low confidence (0.205) and the runtime told the model
 /// `[locale] Reply in English (en)`. The turn's reply locale is now the visitor's message language when the job
-/// serves it (B6's valid answer first, else deterministic detection), the session locale as the fallback. An
-/// English-only job (raisemytickets.com) keeps its session locale unchanged.
+/// serves it (the message's own script or clear word score first, else the B6 answer), the session locale as the
+/// fallback. An English-only job (raisemytickets.com) keeps its session locale unchanged.
 #[tokio::test]
 async fn reply_locale_reads_the_visitor_message_language_when_the_job_serves_it() {
     let c = conv::setup().await;
@@ -206,14 +206,47 @@ async fn reply_locale_reads_the_visitor_message_language_when_the_job_serves_it(
             .as_deref(),
         Some("nl")
     );
-    // a valid B6 answer (its option key) wins over the message text
+    // the message's own words beat a wrong B6 answer; undecidable text falls back to the B6 answer
     b6_answer(&mut tx, &wc.id, "fr").await;
     assert_eq!(
         conv_state::reply_locale(&mut tx, &wc.id, Some("Was kostet das?"), &merqi)
             .await
             .unwrap()
             .as_deref(),
-        Some("fr")
+        Some("de"),
+        "a clear German message beats a B6 answer of French"
+    );
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, Some("Hallo"), &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fr"),
+        "text the detector cannot place falls back to the B6 answer"
+    );
+    // live 2027-01-01: B6 said Arabic (0.97) for an English question; the message's clear English wins
+    b6_answer(&mut tx, &wc.id, "ar").await;
+    assert_eq!(
+        conv_state::reply_locale(
+            &mut tx,
+            &wc.id,
+            Some("What is included in the Merqi Starter plan?"),
+            &merqi
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("en")
+    );
+    // a handover request skips the gates: the newest B6 answer can come from the earlier English message, and the
+    // Dutch request must still get the Dutch notice
+    b6_answer(&mut tx, &wc.id, "en").await;
+    assert_eq!(
+        conv_state::reply_locale(&mut tx, &wc.id, Some("Kan ik met iemand spreken?"), &merqi)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("nl")
     );
     tx.commit().await.unwrap();
 
