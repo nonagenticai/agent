@@ -546,7 +546,7 @@ pub async fn activity(conn: &mut PgConnection, t: &TenantRow, days: i32) -> ApiR
                 COALESCE(sum(events) FILTER (WHERE use = 'qualify'), 0)::bigint AS turns, \
                 COALESCE(sum(tokens_in + tokens_out), 0)::bigint AS tokens \
            FROM usage_rollup_daily \
-          WHERE day BETWEEN $1 AND $2 AND source NOT IN ('generator', 'discovery', 'authoring') \
+          WHERE day BETWEEN $1 AND $2 AND source NOT IN ('generator', 'discovery', 'authoring', 'eval') \
           GROUP BY day ORDER BY day",
     )
     .bind(from)

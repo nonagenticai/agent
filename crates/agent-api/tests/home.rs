@@ -160,6 +160,19 @@ async fn home_activity_uses_live_usage_and_cases() {
     .execute(&e.owner)
     .await
     .unwrap();
+    // Eval runs are metered under their own source and never count as conversation usage on Home.
+    sqlx::query(
+        "INSERT INTO usage_event (tenant_id, job_id, event_key, occurred_at, source, use, eval_run_id, actor, \
+                                  provider_id, model, funding, tokens_in, tokens_out) \
+         VALUES ($1, $2, $3, now(), 'eval', 'eval_subject', gen_random_uuid(), 'u-designer', 'internal', \
+                 'local-llm', 'local_gpu', 1000, 0)",
+    )
+    .bind(t)
+    .bind(job)
+    .bind(Uuid::now_v7())
+    .execute(&e.owner)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO agent_case (tenant_id, job_id, case_id, conversation_id, channel, env, draft_rev, status, \
                                  started_at) \

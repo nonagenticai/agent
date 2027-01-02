@@ -214,7 +214,7 @@ pub async fn usage_30d(conn: &mut PgConnection) -> ApiResult<Value> {
                 COALESCE(sum(tokens_in + tokens_out), 0)::bigint AS tokens, \
                 max(day) AS last_day \
            FROM usage_rollup_daily \
-          WHERE day BETWEEN $1 AND $2 AND source NOT IN ('generator', 'discovery', 'authoring')",
+          WHERE day BETWEEN $1 AND $2 AND source NOT IN ('generator', 'discovery', 'authoring', 'eval')",
     )
     .bind(from)
     .bind(today)

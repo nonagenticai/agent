@@ -1302,6 +1302,22 @@ pub async fn get_run(c: &mut PgConnection, instrument_id: Uuid, run_id: Uuid) ->
     .ok_or_else(run_not_found)
 }
 
+/// One `eval_run` of the current instrument by id, locking its row for the transaction (`FOR UPDATE`).
+pub async fn lock_run(
+    c: &mut PgConnection,
+    instrument_id: Uuid,
+    run_id: Uuid,
+) -> ApiResult<RunRow> {
+    sqlx::query_as::<_, RunRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM eval_run WHERE instrument_id = $1 AND id = $2 FOR UPDATE"
+    )))
+    .bind(instrument_id)
+    .bind(run_id)
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(run_not_found)
+}
+
 /// Every run of the current instrument, newest first.
 pub async fn list_runs(c: &mut PgConnection, instrument_id: Uuid) -> ApiResult<Vec<RunRow>> {
     Ok(sqlx::query_as::<_, RunRow>(sqlx::AssertSqlSafe(format!(

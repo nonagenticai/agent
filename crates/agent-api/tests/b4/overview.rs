@@ -498,6 +498,19 @@ async fn test_traffic_excluded_from_prod_figures() {
     for _ in 0..5 {
         usage(&fx, "qualify", true, 1000, 0).await;
     }
+    // An eval run's metered call is not production conversation usage.
+    sqlx::query(
+        "INSERT INTO usage_event (tenant_id, job_id, event_key, occurred_at, source, use, eval_run_id, actor, \
+                                  provider_id, model, funding, tokens_in, tokens_out) \
+         VALUES ($1, $2, $3, now(), 'eval', 'eval_subject', gen_random_uuid(), 'u-designer', 'internal', \
+                 'local-llm', 'local_gpu', 5000, 0)",
+    )
+    .bind(fx.f.tenant)
+    .bind(fx.f.job.job_id)
+    .bind(Uuid::now_v7())
+    .execute(&fx.e.owner)
+    .await
+    .unwrap();
 
     let o = ok(&fx, "/overview").await;
     assert_eq!(o["kpis"]["turns_30d"], 2, "{o}");

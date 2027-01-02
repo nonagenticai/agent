@@ -1410,11 +1410,11 @@ async fn start_run(
         return Err(bad("invalid_mode", "mode must be pilot or full."));
     }
     if let Some(ceiling) = input.cost_ceiling_cents
-        && ceiling < 0
+        && ceiling <= 0
     {
         return Err(bad(
             "invalid_cost_ceiling",
-            "cost_ceiling_cents cannot be negative.",
+            "cost_ceiling_cents must be greater than zero.",
         ));
     }
     let job_ref = JobRef {
@@ -1461,7 +1461,9 @@ async fn start_run(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(run_id) = existing {
-        let mut run = store::get_run(&mut tx, inst.id, run_id).await?;
+        // Lock the run row before reading its ceiling: a concurrent ceiling change committed while the
+        // raise waits is then the previous value the audit records.
+        let mut run = store::lock_run(&mut tx, inst.id, run_id).await?;
         if run.version_id != version.id {
             return Err(ApiError::Conflict(
                 "variant_taken",
