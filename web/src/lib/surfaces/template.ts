@@ -164,6 +164,18 @@ const KEY_ERROR =
 	'A template key starts with a lower-case letter and uses up to 64 lower-case letters, digits or underscores.';
 const DESCRIPTION_ERROR = `A template description is at most ${MAX_DESCRIPTION_CHARS} characters.`;
 
+/** The range a stored slot bound must fall in: `[-2^63, 2^63)`. The upper bound is strict because `i64::MAX as f64`
+ * rounds up to `2^63`; mirrors `whole_int` in `surface_template.rs`. */
+const I64_MIN = -(2 ** 63);
+const I64_MAX_EXCLUSIVE = 2 ** 63;
+const SLOT_BOUND_ERROR =
+	'a slot bound must be a whole number: the stored template stores bounds as integers only';
+
+/** A stored slot bound is whole and inside `i64`; `-0` is whole. */
+function wholeBound(value: number): boolean {
+	return Number.isInteger(value) && value >= I64_MIN && value < I64_MAX_EXCLUSIVE;
+}
+
 /** The slot rule errors, mirroring `validate_slot` in `surface_template.rs` (without the slot-name prefix). */
 export function validateSlot(slot: SurfaceSlot): string[] {
 	const errors: string[] = [];
@@ -176,18 +188,17 @@ export function validateSlot(slot: SurfaceSlot): string[] {
 	if (min != null && max != null && Number.isFinite(min) && Number.isFinite(max) && min > max) {
 		errors.push('min is above max');
 	}
+	const hasNonWholeBound = [min, max].some(
+		(bound) => bound != null && Number.isFinite(bound) && !wholeBound(bound),
+	);
 	switch (slot.type) {
 		case 'integer':
 			if (hasMaxLength || hasValues) errors.push('an integer slot takes min/max only');
-			if (
-				(min != null && Number.isFinite(min) && !Number.isInteger(min)) ||
-				(max != null && Number.isFinite(max) && !Number.isInteger(max))
-			) {
-				errors.push("an integer slot's bound is a whole number");
-			}
+			if (hasNonWholeBound) errors.push(SLOT_BOUND_ERROR);
 			break;
 		case 'number':
 			if (hasMaxLength || hasValues) errors.push('a number slot takes min/max only');
+			if (hasNonWholeBound) errors.push(SLOT_BOUND_ERROR);
 			break;
 		case 'boolean':
 			if (min != null || max != null || hasMaxLength || hasValues) {
