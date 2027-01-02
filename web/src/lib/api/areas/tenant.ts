@@ -50,6 +50,7 @@ import type {
 	SourceMapping,
 	SourceRun,
 	SourceRunDetail,
+	ReplaceReport,
 	SourceSample,
 	TenantOverview,
 	TenantHome,
@@ -284,6 +285,12 @@ export type TenantApi = {
 	resyncSource(id: string, opts?: { mapping?: SourceMapping[]; files?: File[] }): Promise<SourceRun>;
 	/** `GET /api/jobs/{job}/sources/{id}/runs/{run}` — one run with its ingest jobs and the documents it produced. */
 	sourceRun(sourceId: string, runId: string): Promise<SourceRunDetail>;
+	/**
+	 * `POST /api/jobs/{job}/sources/{id}/runs/{run}/remove-pages` (knowledge_manager) — removes exactly these
+	 * `left_pages` of the run (at most 1000). 409 run_in_progress, pages_being_removed, run_superseded,
+	 * pages_changed, removal_unavailable, removal_shared.
+	 */
+	removeSourcePages(sourceId: string, runId: string, documentIds: string[]): Promise<ReplaceReport>;
 	/**
 	 * `GET /api/jobs/{job}/knowledge/coverage` (D68) — documents per knowledge kind × language the job serves. Any
 	 * member. A gap is a warning, never a block.

@@ -389,6 +389,14 @@ fn listed(code: &str) -> Option<(&'static str, &'static str)> {
             "leaf_full",
             "This knowledge store is full; add another store for more documents.",
         ),
+        "newer_run" => (
+            "newer_run",
+            "A newer re-sync of this source exists, so these pages cannot be decided on any more.",
+        ),
+        "not_held" => (
+            "not_held",
+            "One of these pages is no longer waiting for a decision; reload and review the list again.",
+        ),
         "not_found" => (
             "not_found",
             "That knowledge item was not found; it may have been removed.",
