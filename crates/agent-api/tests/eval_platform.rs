@@ -1031,6 +1031,120 @@ async fn cost_ceiling_stops_a_run_between_slots_and_a_raised_one_resumes_it() {
     assert_eq!(raised[0]["previous_cost_ceiling_cents"], json!(1));
 }
 
+/// Spawn one request against the router and collect `(status, JSON body)`.
+fn spawn_call(
+    app: axum::Router,
+    req: axum::http::Request<axum::body::Body>,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(async move { common::send(&app, req).await })
+}
+
+/// Raising a ceiling locks the run row before reading the previous value: a concurrent ceiling change committed
+/// while the raise waits is the previous value the audit records.
+#[tokio::test]
+async fn a_ceiling_raise_records_the_previous_value_under_the_row_lock() {
+    let w = world_with_keys().await;
+    let (base, seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
+    let (s, run) = w.start_run(&inst, json!({"cost_ceiling_cents": 1})).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], json!("partial"), "{run}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let run_id = Uuid::parse_str(id(&run)).unwrap();
+
+    // Hold the run row locked, start the raise, then change the ceiling and commit from the locking transaction.
+    let mut conn = w.e.owner.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT 1 FROM eval_run WHERE id = $1 FOR UPDATE")
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let raise = spawn_call(
+        w.e.app.clone(),
+        common::json(
+            "POST",
+            &w.base(&format!("/{}/runs", id(&inst))),
+            Some(&w.designer),
+            json!({"cost_ceiling_cents": 1000}),
+        ),
+    );
+    let mut waited = false;
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query ILIKE '%eval_run%'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waited, "the ceiling raise blocks on the held run row lock");
+    sqlx::query("UPDATE eval_run SET cost_ceiling_cents = 50 WHERE id = $1")
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("COMMIT").execute(&mut *conn).await.unwrap();
+    drop(conn);
+
+    let (s, raised) = raise.await.expect("raise request");
+    assert_eq!(s, StatusCode::OK, "{raised}");
+    assert_eq!(raised["status"], json!("complete"), "{raised}");
+    let details: Vec<Value> = sqlx::query_scalar(
+        "SELECT details FROM audit_event WHERE action = 'eval.run.start' \
+         AND details ? 'previous_cost_ceiling_cents'",
+    )
+    .fetch_all(&w.e.owner)
+    .await
+    .unwrap();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert_eq!(details[0]["cost_ceiling_cents"], json!(1000));
+    assert_eq!(
+        details[0]["previous_cost_ceiling_cents"],
+        json!(50),
+        "the previous value is read after the row lock: {details:?}"
+    );
+}
+
+/// A zero cents ceiling cannot admit any slot, so it is refused before a run row is created.
+#[tokio::test]
+async fn a_zero_cost_ceiling_is_refused_at_start() {
+    let w = world_with_keys().await;
+    let (base, _seen) = fake_chat_judge(
+        200,
+        vec![r#"{"score": 0.8, "explanation": "ok"}"#],
+        "judge-m2",
+    )
+    .await;
+    common::services::llm_small(&w.e, w.tenant, &base, "judge-m2", "judge-key").await;
+    let inst = priced_judge_instrument(&w, "llm_small", 0).await;
+    let inst_id = Uuid::parse_str(id(&inst)).unwrap();
+    let (s, b) = w.start_run(&inst, json!({"cost_ceiling_cents": 0})).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_cost_ceiling"),
+        "{b}"
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM eval_run WHERE instrument_id = $1")
+        .bind(inst_id)
+        .fetch_one(&w.e.owner)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0, "no queued run was left behind");
+}
+
 /// A round that is `partial` because a slot failed, with its spend past the ceiling but every slot attempted, was not
 /// stopped by the ceiling and is settled on its numbers.
 #[tokio::test]

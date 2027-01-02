@@ -9,8 +9,8 @@
 //!   **escalated** when it went to staff (status `handover` or an escalation reason);
 //! - a **turn** is one qualifier call (`usage_daily.use = 'qualify'`, as `tenantUsage`); tokens are
 //!   `tokens_in + tokens_out`;
-//! - every figure is Production only (D54): cases `env = 'prod'`, usage without the staff test chat and the
-//!   generator's sources; the Test env's traffic is reported apart in `test_env`;
+//! - every figure is Production only (D54): cases `env = 'prod'`, usage without the staff test chat, the
+//!   generator's sources and eval runs; the Test env's traffic is reported apart in `test_env`;
 //! - `csat` is the mean rating of the answered Production `case_csat` rows (0067) answered in the window.
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,8 +34,9 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/jobs/{job}/analytics", get(analytics))
 }
 
-/// Production conversation usage: every source but the staff test chat and the generator's (D56).
-pub(crate) const PROD_USAGE: &str = "source NOT IN ('staff_test', 'generator', 'discovery')";
+/// Production conversation usage: every source but the staff test chat, the generator's (D56) and eval runs.
+pub(crate) const PROD_USAGE: &str =
+    "source NOT IN ('staff_test', 'generator', 'discovery', 'eval')";
 /// A case that resolved without going to staff.
 pub(crate) const CONTAINED: &str = "status = 'resolved' AND escalation_reason IS NULL";
 /// A case that went to staff.

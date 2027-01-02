@@ -778,6 +778,19 @@ async fn portfolio_and_footprint_use_live_read_models() {
         .await
         .unwrap();
     }
+    // Eval usage is not the tenant's production conversation usage in the platform rollup.
+    sqlx::query(
+        "INSERT INTO usage_event (tenant_id, job_id, event_key, occurred_at, source, use, eval_run_id, actor, \
+                                  provider_id, model, funding, tokens_in, tokens_out) \
+         VALUES ($1, $2, $3, now() - make_interval(days => 1), 'eval', 'eval_subject', gen_random_uuid(), \
+                 'u-designer', 'internal', 'local-llm', 'local_gpu', 5000, 0)",
+    )
+    .bind(t)
+    .bind(job)
+    .bind(Uuid::now_v7())
+    .execute(&e.owner)
+    .await
+    .unwrap();
 
     let (s, body) = send(
         &e.app,
