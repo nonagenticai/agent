@@ -1066,17 +1066,22 @@ async fn a_ceiling_raise_records_the_previous_value_under_the_row_lock() {
         .execute(&mut *conn)
         .await
         .unwrap();
-    let raise = spawn_call(
-        w.e.app.clone(),
+    let inst_id = id(&inst).to_owned();
+    let raise_request = || {
         common::json(
             "POST",
-            &w.base(&format!("/{}/runs", id(&inst))),
+            &w.base(&format!("/{inst_id}/runs")),
             Some(&w.designer),
             json!({"cost_ceiling_cents": 1000}),
-        ),
-    );
+        )
+    };
+    let mut raise = Some(spawn_call(w.e.app.clone(), raise_request()));
+    // The shared CI runner is slow (the suite has taken 40 minutes; issue #309) and the test server can briefly
+    // refuse a connection (#311): wait generously for the lock waiter and retry a request that answered 503
+    // `unavailable` from pool saturation instead of treating it as the answer to the lock test.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut waited = false;
-    for _ in 0..400 {
+    loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
              AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query ILIKE '%eval_run%'",
@@ -1088,9 +1093,28 @@ async fn a_ceiling_raise_records_the_previous_value_under_the_row_lock() {
             waited = true;
             break;
         }
+        if raise.as_ref().is_some_and(|h| h.is_finished()) {
+            let (s, b) = raise.take().unwrap().await.expect("raise request");
+            assert_eq!(
+                s,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the ceiling raise finished before blocking on the held run row lock: {s} {b}"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ceiling raise never blocked on the held run row lock (503 unavailable until the deadline)"
+            );
+            raise = Some(spawn_call(w.e.app.clone(), raise_request()));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ceiling raise did not block on the held run row lock within 60s"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(waited, "the ceiling raise blocks on the held run row lock");
+    let raise = raise.take().expect("a raise request is pending");
     sqlx::query("UPDATE eval_run SET cost_ceiling_cents = 50 WHERE id = $1")
         .bind(run_id)
         .execute(&mut *conn)
