@@ -370,6 +370,12 @@ const R1_B1: &[(&str, &str, &str)] = &[
         "/api/jobs/{job}/sources/{id}/resync",
         "knowledge_manager",
     ),
+    // pages a crawl left in place, removed by a person (strata_rag deletes + the run row)
+    (
+        "POST",
+        "/api/jobs/{job}/sources/{id}/runs/{run}/remove-pages",
+        "knowledge_manager",
+    ),
     // B3 T10 (§5.5): knowledge-kind bindings (draft)
     (
         "PUT",

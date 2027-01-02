@@ -44,6 +44,7 @@ export const B3_METHODS = [
 	'previewSourceColumns',
 	'resyncSource',
 	'sourceRun',
+	'removeSourcePages',
 	'knowledgeCoverage',
 	// §5.5 knowledge kinds (T10, R10)
 	'knowledgeKinds',
@@ -165,6 +166,12 @@ export function httpB3(req: Req, job: () => string): Pick<Api, B3Method> {
 		},
 		sourceRun: (sourceId, runId) =>
 			req<R<'sourceRun'>>('GET', `/api/jobs/${j()}/sources/${seg(sourceId)}/runs/${seg(runId)}`),
+		removeSourcePages: (sourceId, runId, documentIds) =>
+			req<R<'removeSourcePages'>>(
+				'POST',
+				`/api/jobs/${j()}/sources/${seg(sourceId)}/runs/${seg(runId)}/remove-pages`,
+				{ body: { document_ids: documentIds } },
+			),
 		knowledgeCoverage: (jobKey) =>
 			req<R<'knowledgeCoverage'>>('GET', `/api/jobs/${seg(jobKey)}/knowledge/coverage`),
 

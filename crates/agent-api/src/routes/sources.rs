@@ -33,10 +33,16 @@
 //!   ended. JSON `{mapping?}` (an edited mapping: validated, stored, the run says `mapping: "edited"`) or, for a file
 //!   source, multipart `file` parts (at most 20, 50 MB in all; a type strata_ingest does not read is reported on its
 //!   upload and not sent). 409 `source_disabled`, `run_in_progress`, `provision_pending`, `store_not_bound`; 422
-//!   `no_file`, `too_many_files`, mapping codes; 413 `too_large`. crate::knowledge::runs does the work.
+//!   `no_file`, `too_many_files`, mapping codes; 409 `pages_being_removed`; 413 `too_large`. crate::knowledge::runs does the work.
 //! - `GET …/sources/{id}/runs?before=` (member) → `Paged<SourceRun>`, newest first, 20 per page; the running run is
 //!   refreshed from strata_ingest first. `GET …/sources/{id}/runs/{run}` (member) → `SourceRunDetail`
-//!   `{run, ingest_jobs, documents}`; 404 `run_not_found` (another source's or job's run too).
+//!   `{run, ingest_jobs, documents, left_pages, left_blocked}`; 404 `run_not_found` (another source's or job's run too).
+//! - `POST …/sources/{id}/runs/{run}/remove-pages` (knowledge_manager) `{document_ids}` → `{deleted, already_gone,
+//!   kept_shared, failed}`: approves a removal strata_ingest held, or removes pages it kept, for exactly the pages
+//!   named, which must be `left_pages` of the run. No re-sync starts meanwhile. 409 `run_in_progress`,
+//!   `pages_being_removed` (also from a re-sync), `run_superseded`, `pages_changed`,
+//!   `removal_unavailable`, `removal_shared`; 422 `invalid_pages`; 404 `run_not_found`. A removal that takes longer than
+//!   a minute goes on by itself and answers with `pending`: the number of pages.
 //!
 //! `schedule` is stored and shown, never run here (D82; the scheduler is T8b's and is switched off).
 use std::time::Duration;
@@ -45,7 +51,7 @@ use axum::body::to_bytes;
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_TYPE, COOKIE};
 use axum::http::request::Parts;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -108,6 +114,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/jobs/{job}/sources/{id}/runs", get(runs_list))
         .route("/api/jobs/{job}/sources/{id}/runs/{run}", get(run_one))
+        .route(
+            "/api/jobs/{job}/sources/{id}/runs/{run}/remove-pages",
+            post(remove_pages),
+        )
 }
 
 /// The publish trigger and the read of the run it started (see `RefreshKey`): no person, no job in the path — the
@@ -185,6 +195,9 @@ async fn create(
     let mut tx = ctx.begin(&st.db).await?;
     tenancy::lock_tenant_row(&mut tx, ctx.t.tenant).await?;
     let ck = sources::validate(&mut tx, &scope(&st, &ctx, None), &p.input).await?;
+    if p.input.kind == SourceType::Website {
+        sources::check_website_login(&p.input.config, &p.credentials, None)?;
+    }
     let id = Uuid::new_v4();
     let sealed = match &p.credentials {
         CredentialsChange::Set(c) => {
@@ -233,6 +246,9 @@ async fn save(
         ));
     }
     let ck = sources::validate(&mut tx, &scope(&st, &ctx, Some(&s)), &p.input).await?;
+    if p.input.kind == SourceType::Website {
+        sources::check_website_login(&p.input.config, &p.credentials, Some(&s))?;
+    }
     let change = match &p.credentials {
         CredentialsChange::Keep
             if s.has_credentials() && !keeps_origin(&s.config, &p.input.config) =>
@@ -601,6 +617,38 @@ async fn run_one(
     Ok(Json(runs::detail(&st, &ctx, id, run).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemovePagesBody {
+    document_ids: Vec<Uuid>,
+}
+
+/// `removeSourcePages`: the pages a person reviewed on the run, and no others.
+async fn remove_pages(
+    JobRequires(ctx, _): JobRequires<role::KnowledgeManager>,
+    State(st): State<AppState>,
+    ApiPath(RunPath { id, run }): ApiPath<RunPath>,
+    ApiJson(b): ApiJson<RemovePagesBody>,
+) -> ApiResult<Json<Value>> {
+    // its own task: a closed browser tab must not leave the pages half removed and the source claimed
+    let pending = b.document_ids.len();
+    let work = tokio::spawn(async move {
+        let done = runs::remove_pages(&st, &ctx, id, run, &b.document_ids).await;
+        if let Err(e) = &done {
+            // after `pending` nobody else hears of it
+            tracing::warn!(source = %id, run = %run, code = e.code(), error = %e, "pages not removed");
+        }
+        done
+    });
+    // shorter than the public edge waits for an answer
+    match tokio::time::timeout(Duration::from_secs(60), work).await {
+        Ok(done) => Ok(Json(done.map_err(|e| ApiError::Internal(e.into()))??)),
+        Err(_) => Ok(Json(json!({
+            "deleted": 0, "already_gone": 0, "kept_shared": 0, "failed": [], "pending": pending,
+        }))),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Test connection (stores nothing)
 
@@ -718,6 +766,12 @@ async fn fetch(
             let name = config["auth"]["header_name"].as_str().unwrap_or_default();
             req = req.header(name, s);
         }
+        // a website's login (sources::validate_website_auth)
+        ("basic", Some(s)) => {
+            let (user, password) = s.split_once(':').unwrap_or((s, ""));
+            req = req.basic_auth(user, Some(password));
+        }
+        ("cookie", Some(s)) => req = req.header(COOKIE, s),
         _ => {}
     }
     let mut resp = match req.send().await {
@@ -796,8 +850,12 @@ async fn test_with(
         .ok_or_else(|| invalid("Enter the URL the source reads from."))?;
     let tenant = ctx.t.tenant;
     let url = sources::check_source_url(&raw_url, st.connectors.policy(), tenant)?;
-    sources::validate_auth(config.get("auth"))?;
-    let uses_key = kind.structured() && sources::auth_type(&config) != "none";
+    if kind == SourceType::Website {
+        sources::validate_website_auth(config.get("auth"))?;
+    } else {
+        sources::validate_auth(config.get("auth"))?;
+    }
+    let uses_key = sources::auth_type(&config) != "none";
     let secret: Option<String> = match change {
         CredentialsChange::Set(c) => Some(c.secret),
         CredentialsChange::Clear => None,

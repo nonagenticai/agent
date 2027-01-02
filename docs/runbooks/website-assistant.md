@@ -285,6 +285,15 @@ comparing or reporting it, never from a copied value.
   of the run with its `added_at`. Then confirm `/api/jobs/website_chat/knowledge/coverage` reports
   `gaps: 0`. A source row can remain `running` after an agent-api restart while its ingest jobs
   have already finished; the runs read finalises it.
+- **Pages that disappear from a site (crawl and sitemap sources):** strata_ingest removes them, the app never does. When
+  a run misses many known pages at once it removes none and the run carries `pages.held`; pages it is not sure about are
+  counted in `pages.kept`. The newest run's `left_pages` lists the pages still in the knowledge that the run did not
+  deliver, and those in the store the source wrote to before or from a crawl it no longer does. A knowledge manager
+  picks the ones that are really gone in the run's details, or
+  POST `/api/jobs/website_chat/sources/{id}/runs/{run}/remove-pages` with `{"document_ids": [...]}`. The app passes
+  the pages on to strata_ingest (`/api/ingest/jobs/{id}/removals`), which removes and forgets them; `left_blocked`
+  `unavailable` means that strata_ingest has no such route yet or did not answer, and nothing can be removed. Do not send
+  strata_ingest `accept_removals` for this: it lets a new crawl remove any number of pages, also ones nobody reviewed.
 - **Surface templates:** per-job overlay object `surface_template`, key regex
   `^[a-z][a-z0-9_]{0,63}$`, validated against the Basic Catalog
   (`422 invalid_surface_template`) and managed through

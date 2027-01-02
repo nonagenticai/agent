@@ -2,7 +2,11 @@
 // onto the U1 fixture types: mapping targets come from the job's effective ontology (`MappingTarget`).
 import type {
 	KnowledgeStore,
+	LeftBlocked,
+	LeftPage,
 	MappingTarget,
+	ReplaceReport,
+	RunPages,
 	RunStatus,
 	Source,
 	SourceInput,
@@ -28,6 +32,24 @@ export const WEBSITE_MODES: [WebsiteMode, string, string][] = [
 /** api and datatable carry a mapping and credentials. */
 export const structured = (t: SourceType) => t === 'api' || t === 'datatable';
 
+export type AuthType = 'none' | 'bearer' | 'header' | 'basic' | 'cookie';
+/** How a source of this type can sign in, with what the user picks and what goes in the credentials field. */
+export const authChoices = (t: SourceType): [AuthType, string, string][] =>
+	t === 'website'
+		? [
+				['none', 'No login', ''],
+				['cookie', 'Session cookie', 'Paste the Cookie header, for example session=…'],
+				['basic', 'User name and password', 'name:password'],
+				['bearer', 'Bearer token', 'Paste the token'],
+			]
+		: structured(t)
+			? [
+					['none', 'None', ''],
+					['bearer', 'Bearer token', 'Paste the token or key'],
+					['header', 'API key header', 'Paste the token or key'],
+				]
+			: [['none', 'None', '']];
+
 export interface SourceDraft {
 	name: string;
 	type: SourceType;
@@ -37,7 +59,9 @@ export interface SourceDraft {
 	maxDepth: number | null;
 	maxPages: number | null;
 	allowedDomains: string;
-	authType: 'none' | 'bearer' | 'header';
+	authType: AuthType;
+	/** Website behind a login: text every signed-in page contains. */
+	marker: string;
 	headerName: string;
 	format: 'csv' | 'xlsx';
 	/** Datatable: the XLSX sheet to read ('' = the first) and whether the first row names the columns. */
@@ -64,6 +88,10 @@ const listOf = (t: string) =>
 		.filter(Boolean);
 const obj = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
 
+/** The draft's login, 'none' when its type cannot use it (the type was changed after the login was picked). */
+export const authOf = (d: Pick<SourceDraft, 'type' | 'authType'>): AuthType =>
+	authChoices(d.type).some(([a]) => a === d.authType) ? d.authType : 'none';
+
 export function draftOf(s: Source | null): SourceDraft {
 	const c = (s?.config ?? {}) as Record<string, unknown>;
 	const auth = obj(c.auth);
@@ -77,7 +105,8 @@ export function draftOf(s: Source | null): SourceDraft {
 		maxDepth: num(crawl.max_depth),
 		maxPages: num(crawl.max_pages),
 		allowedDomains: lines(crawl.allowed_domains),
-		authType: auth.type === 'bearer' || auth.type === 'header' ? auth.type : 'none',
+		authType: authChoices(s?.type ?? 'website').find(([a]) => a === auth.type)?.[0] ?? 'none',
+		marker: str(auth.marker),
 		headerName: str(auth.header_name),
 		format: c.format === 'xlsx' ? 'xlsx' : 'csv',
 		sheet: str(c.sheet),
@@ -95,7 +124,10 @@ export function draftOf(s: Source | null): SourceDraft {
 /** The POST/PUT body. `credentials` is left out (keep) unless a new secret was typed or removal was asked for. */
 export function inputOf(d: SourceDraft, hadCredentials: boolean): SourceInput {
 	const config: Record<string, unknown> = {};
+	const login = authOf(d);
 	if (d.type === 'website') {
+		if (login !== 'none')
+			config.auth = d.marker.trim() ? { type: login, marker: d.marker.trim() } : { type: login };
 		if (d.mode === 'urls') config.urls = listOf(d.urls);
 		else {
 			config.mode = d.mode;
@@ -111,8 +143,7 @@ export function inputOf(d: SourceDraft, hadCredentials: boolean): SourceInput {
 	}
 	if (structured(d.type)) {
 		config.url = d.url.trim();
-		config.auth =
-			d.authType === 'header' ? { type: 'header', header_name: d.headerName.trim() } : { type: d.authType };
+		config.auth = login === 'header' ? { type: 'header', header_name: d.headerName.trim() } : { type: login };
 	}
 	if (d.type === 'datatable') {
 		config.format = d.format;
@@ -129,7 +160,7 @@ export function inputOf(d: SourceDraft, hadCredentials: boolean): SourceInput {
 		enabled: d.enabled,
 	};
 	if (d.language) input.language = d.language;
-	const uses = structured(d.type) && d.authType !== 'none';
+	const uses = login !== 'none';
 	if (uses && d.secret !== '') input.credentials = { secret: d.secret };
 	else if (hadCredentials && (d.clearSecret || !uses)) input.credentials = null;
 	return input;
@@ -141,8 +172,31 @@ export function draftDirty(d: SourceDraft, saved: Source): boolean {
 	return JSON.stringify(inputOf(d, had)) !== JSON.stringify(inputOf(draftOf(saved), had));
 }
 
+const originOf = (u: string) => {
+	try {
+		return new URL(u).origin;
+	} catch {
+		return u;
+	}
+};
+
+/** What is wrong with a website draft's login: the key and the login go together, and the key goes to one site. */
+function loginErrors(d: SourceDraft, saved: Source | null): string[] {
+	const login = authOf(d);
+	if (login === 'none') return [];
+	const e: string[] = [];
+	const stored = !!saved?.has_credentials && !d.clearSecret && draftOf(saved).authType === login;
+	if (!d.secret && !stored) e.push('Enter the login under Credentials, or choose No login.');
+	if (login === 'basic' && d.secret && !d.secret.includes(':'))
+		e.push('Enter the user name and password as name:password.');
+	if (d.mode === 'urls' && new Set(listOf(d.urls).map(originOf)).size > 1)
+		e.push('With a login, all pages must be on the same site.');
+	if (d.marker.trim().length > 200) e.push('The text on signed-in pages is at most 200 characters.');
+	return e;
+}
+
 /** Client-side checks before a save; the server repeats them (and also rejects unknown attributes, 422). */
-export function draftErrors(d: SourceDraft): string[] {
+export function draftErrors(d: SourceDraft, saved: Source | null = null): string[] {
 	const e: string[] = [];
 	if (!d.name.trim()) e.push('Give the source a name.');
 	if (!d.targetStoreId) e.push('Pick the store the documents go into.');
@@ -152,6 +206,7 @@ export function draftErrors(d: SourceDraft): string[] {
 			e.push('The start URL must start with http:// or https://.');
 		if (d.maxDepth != null && (d.maxDepth < 1 || d.maxDepth > 5)) e.push('Link depth is 1 to 5.');
 		if (d.maxPages != null && (d.maxPages < 1 || d.maxPages > 500)) e.push('Max pages is 1 to 500.');
+		e.push(...loginErrors(d, saved));
 	}
 	if (structured(d.type) && !/^https?:\/\/\S+$/.test(d.url.trim()))
 		e.push('The URL must start with http:// or https://.');
@@ -232,6 +287,115 @@ export function pagesSummary(
 		.filter(([, n]) => n > 0)
 		.map(([st, n]) => `${n} ${st}`);
 	return `${p.total} page${p.total === 1 ? '' : 's'}${parts.length ? `: ${parts.join(' · ')}` : ''}`;
+}
+
+export interface LeftNotice {
+	kind: 'gap' | 'info';
+	title: string;
+	text: string;
+}
+
+const BLOCKED: Record<LeftBlocked, LeftNotice> = {
+	newer_run: {
+		kind: 'gap',
+		title: 'A later re-sync did not finish',
+		text: 'Pages can only be removed on the last re-sync. Re-sync the source again and review the pages there.',
+	},
+	busy: {
+		kind: 'info',
+		title: 'An earlier removal is still going on',
+		text: 'Reload in a moment to remove more pages.',
+	},
+	failed: {
+		kind: 'gap',
+		title: 'The last removal did not finish',
+		text: 'Select its pages below and remove them again to finish it. If an upload or another source uses one of them by now, re-sync the source instead and review its pages on the new run.',
+	},
+	unavailable: {
+		kind: 'gap',
+		title: 'Pages cannot be removed right now',
+		text:
+			'The ingest service does not support removing single pages yet, or it did not answer. The pages are shown so ' +
+			'that you can check them.',
+	},
+};
+
+/** Why pages wait for a person, in plain words: what the run held back, what it did not see, and where pages come from. */
+export function leftNotices(
+	p: RunPages | null,
+	pages: LeftPage[],
+	blocked: LeftBlocked | null = null,
+): LeftNotice[] {
+	const out: LeftNotice[] = [];
+	if (blocked) out.push(BLOCKED[blocked]);
+	const n = (why: LeftPage['why']) => pages.filter((x) => x.why === why).length;
+	const some = (c: number) => (c === 1 ? '1 page' : `${c} pages`);
+	if (p?.held)
+		out.push({
+			kind: 'gap',
+			title: 'Removals waiting for your approval',
+			text:
+				`${p.held.to_remove} of the ${p.held.known} pages this source had are gone from the site according to this run. ` +
+				'That many at once can mean the site had a problem, so nothing was removed. Remove the pages that are really gone.',
+		});
+	if (p?.complete === false && blocked && n('not_delivered'))
+		out.push({
+			kind: 'info',
+			title: 'This run did not see the whole site',
+			text:
+				'It reached its page limit, or a page could not be opened. Pages in this list may simply not have been ' +
+				'looked at: do not take them for deleted.',
+		});
+	if (n('untracked'))
+		out.push({
+			kind: 'info',
+			title: `${some(n('untracked'))} from before pages were tracked`,
+			text: 'They were added by an older version. No re-sync updates or removes them: remove the ones that are out of date.',
+		});
+	if (n('earlier_crawl'))
+		out.push({
+			kind: 'info',
+			title: `${some(n('earlier_crawl'))} from an earlier crawl`,
+			text: 'This source now reads a list of pages. These are not on it, and no re-sync updates or removes them.',
+		});
+	if (n('other_store'))
+		out.push({
+			kind: 'gap',
+			title: `${some(n('other_store'))} in the previous store`,
+			text:
+				'This source now writes to another store. The old copies are still used in answers wherever that store is ' +
+				'used, and no re-sync updates or removes them.',
+		});
+	return out;
+}
+
+/** The runs list's one line about pages that need a look; '' when there are none. */
+export function leftSummary(r: Pick<SourceRun, 'pages' | 'replace_report'>): string {
+	if (r.pages?.held) return 'Removals waiting for approval';
+	const n = r.replace_report?.to_review ?? 0;
+	return n ? `${n} page${n === 1 ? '' : 's'} to review` : '';
+}
+
+/** Most pages one removal request takes. */
+export const REMOVE_BATCH = 500;
+
+/** Two removal reports as one. */
+export const addReports = (a: ReplaceReport, b: ReplaceReport): ReplaceReport => ({
+	deleted: a.deleted + b.deleted,
+	already_gone: a.already_gone + b.already_gone,
+	kept_shared: a.kept_shared + b.kept_shared,
+	failed: [...a.failed, ...b.failed],
+	pending: (a.pending ?? 0) + (b.pending ?? 0),
+});
+
+/** The toast after a person removed left pages. */
+export function removedToast(r: ReplaceReport): string {
+	const n = r.deleted + r.already_gone;
+	const parts = [`${n} page${n === 1 ? '' : 's'} removed.`];
+	if (r.kept_shared) parts.push(`${r.kept_shared} kept: another source or an upload uses the same text.`);
+	if (r.failed.length) parts.push(`${r.failed.length} could not be removed; try again.`);
+	if (r.pending) parts.push(`${r.pending} still being removed; reload in a moment.`);
+	return parts.join(' ');
 }
 
 /** Depth-first from the roots in list order; an orphan is shown at depth 0. */

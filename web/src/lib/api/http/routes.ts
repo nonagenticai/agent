@@ -262,6 +262,7 @@ export const ROUTES = {
 	previewSourceColumns: ['POST /api/jobs/{job}/sources/preview-columns'], // JSON or multipart
 	resyncSource: ['POST /api/jobs/{job}/sources/{id}/resync'], // JSON or multipart; 202 while following
 	sourceRun: ['GET /api/jobs/{job}/sources/{id}/runs/{run}'],
+	removeSourcePages: ['POST /api/jobs/{job}/sources/{id}/runs/{run}/remove-pages'],
 	knowledgeCoverage: ['GET /api/jobs/{job}/knowledge/coverage'],
 	knowledgeKinds: ['GET /api/jobs/{job}/knowledge-kinds'],
 	bindKnowledgeKind: ['PUT /api/jobs/{job}/knowledge-kinds/{stage}/{kind}'],
