@@ -40,10 +40,12 @@
 //! (staff replies, notices, CSAT) arrive on
 //!
 //! ```text
-//! GET /api/webchat/conversations/{id}/events?token=&session=                  SSE `: connected`, then `message`
-//!     [&last_event_id=]                                                       {id, kind, text, name?}; keep-alive 15 s
-//! GET /api/webchat/conversations/{id}/messages?token=&after_ms=  the stored history (reconnect), from core
+//! GET /api/webchat/conversations/{id}/events[?last_event_id=]    SSE `: connected`, then `message`
+//!                                                                {id, kind, text, name?}; keep-alive 15 s
+//! GET /api/webchat/conversations/{id}/messages[?after_ms=]       the stored history (reconnect), from core
 //! ```
+//!
+//! Every conversation route takes the conversation token in `X-Webchat-Token` and the session as the Bearer.
 //!
 //! The stream is agent-api's (crate::conversations::webchat_stream): after the token check the edge proxies
 //! `GET /api/internal/channel/webchat/conversations/{core id}/events` and re-emits only well-formed `message`
@@ -117,6 +119,8 @@ use crate::interaction::model::{
 pub const CHANNEL: &str = "web_chat";
 /// The edge's public origin when `WEBCHAT_PUBLIC_URL` is unset.
 pub const DEFAULT_PUBLIC_URL: &str = "https://chat.nonagentic.ai";
+/// The request header that carries the conversation token.
+pub const TOKEN_HEADER: &str = "x-webchat-token";
 /// A message body above this is 413 before parsing.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The most recent messages forwarded per request; older ones are dropped.
@@ -929,7 +933,7 @@ async fn preflight(State(st): State<EdgeState>, headers: HeaderMap) -> Response 
     );
     h.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type, authorization"),
+        HeaderValue::from_static("content-type, authorization, x-webchat-token"),
     );
     h.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     r
@@ -2503,6 +2507,7 @@ fn hex_val(c: u8) -> Option<u8> {
 /// The conversation's core id when the web chat is on with a core link, the id is well formed and the token
 /// verifies; otherwise the error answer. The `Origin` must be allowed for the binding the token names (S-03): another
 /// tenant's allow-listed site is not a CORS origin for this conversation, and a foreign one is 403.
+/// The token is the [`TOKEN_HEADER`] header; when it is present, `?token=` is not read.
 fn conversation_access(
     st: &EdgeState,
     headers: &HeaderMap,
@@ -2512,9 +2517,13 @@ fn conversation_access(
     let (Some(wc), Some(core)) = (st.webchat.as_deref(), st.core.as_deref()) else {
         return Err((StatusCode::NOT_FOUND, "web_chat_not_configured"));
     };
-    let core_id = valid_conversation_id(id)
-        .then(|| raw_param(query, "token"))
-        .flatten()
+    let token = match headers.get(TOKEN_HEADER) {
+        Some(v) => v.to_str().ok().map(str::to_string),
+        // Still accepted: the homepage's agui-client.js and already open tabs send the query form.
+        None => raw_param(query, "token"),
+    };
+    let core_id = token
+        .filter(|_| valid_conversation_id(id))
         .and_then(|t| verify_token(&core.key, id, &t));
     let Some(core_id) = core_id else {
         return Err((StatusCode::FORBIDDEN, "invalid_token"));
@@ -2587,7 +2596,7 @@ fn customer_files_on(st: &EdgeState, token_core_id: &str) -> bool {
 }
 
 /// A conversation token must not outlive its session: the stream and history also prove the SESSION. The session
-/// token is the Bearer (a `fetch`) or `?session=` (an `EventSource` cannot set a header); core checks it is known on
+/// token is the Bearer, or `?session=` from a client that still sends the query form; core checks it is known on
 /// this binding, unexpired, not blocked and, for an identified session, inside `session_hours`. `Err` is the
 /// answer to send.
 #[allow(clippy::result_large_err)]
@@ -2758,7 +2767,7 @@ async fn handle_upload(
     }
 }
 
-/// `GET /api/webchat/conversations/{id}/attachments/{att}?token=`: the file's bytes, proxied from core, for the
+/// `GET /api/webchat/conversations/{id}/attachments/{att}`: the file's bytes, proxied from core, for the
 /// holder of the conversation token AND the session (`Authorization: Bearer <session token>`). Always
 /// `nosniff`, `private, no-store` and a sandboxing CSP; inline only for images, a PDF is a download.
 async fn fetch_attachment(
@@ -2851,7 +2860,7 @@ fn attachment_response(media_type: &str, name: &str, bytes: Vec<u8>) -> Response
     r
 }
 
-/// `GET /api/webchat/conversations/{id}/events?token=`: SSE `message` events for later messages, proxied from
+/// `GET /api/webchat/conversations/{id}/events`: SSE `message` events for later messages, proxied from
 /// agent-api's stream of the conversation (see the module doc).
 async fn events(
     State(st): State<EdgeState>,
@@ -2981,7 +2990,7 @@ async fn events(
     cors_opt(r, origin)
 }
 
-/// `GET /api/webchat/conversations/{id}/messages?token=&after_ms=`: the stored history, from core.
+/// `GET /api/webchat/conversations/{id}/messages?after_ms=`: the stored history, from core.
 async fn history(
     State(st): State<EdgeState>,
     Path(id): Path<String>,

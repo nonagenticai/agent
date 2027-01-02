@@ -14,7 +14,7 @@
 #   job authoring       docs/plans/job-authoring-assistant/DESIGN.md
 #   KNOW-*              issue #313
 #   CHAT-*              issue #314
-#   SAFE-*              issue #317 (open, not implemented)
+#   CHAT-SILENT-1       written from the existing tests it names
 #   live-measured       issues #270, #272, #275, #289, #294, #295
 #
 # The scenario -> test manifest is bdd/chat-manifest.json; the validator is
@@ -661,66 +661,15 @@ Feature: the website chat is honest and complete (#314)
     When the turn is answered
     Then the assistant and the knowledge step are given both messages in order and none of another turn
 
-Feature: safety information in the chat (#317 — open, not implemented)
-  Pruned from PR #318 by the owner; no module, route or test exists in this repo.
+Feature: a conversation that is with a person
+  Written from the existing tests, not copied from an issue.
 
-  @verify=SAFE-TEXT-1 @unimplemented
-  Scenario: the text follows the signal
-    Given a message with a self-harm signal, a danger signal or both
-    When the request gate hands the conversation over
-    Then the visitor reads the self-harm, the danger or the combined text in the conversation's language
-    And a language outside the ten reads English
-
-  @verify=SAFE-TEXT-2 @unimplemented
-  Scenario: a job's own text
-    Given a job with its own text for one of the two questions
-    When only that question fires
-    Then the visitor reads the job's own text
-    And when both fire the visitor reads the combined text
-
-  @verify=SAFE-TEXT-3 @unimplemented
-  Scenario: the approved wording
-    Given the approved texts
-    When the application is built
-    Then every text is equal to the approved one, character for character
-
-  @verify=SAFE-WORDS-1 @unimplemented
-  Scenario: explicit wording in ten languages
-    Given explicit wording in one of the ten languages
-    When it is checked without a model
-    Then the signal is found, and ordinary sentences with similar words are not
-
-  @verify=SAFE-PERSON-1 @unimplemented
-  Scenario: a request for a person
-    Given a message that asks for a person
-    When it is received
-    Then the request gate also reads it
-    And there is exactly one handover, whatever the gate answers
-
-  @verify=SAFE-OPEN-1 @unimplemented
-  Scenario: a conversation that is already with a person
-    Given an open handover or staff control
-    When a message with a signal arrives
-    Then the visitor reads the safety text once per handover and type
-    And staff see the message with a clear mark
-
-  @verify=SAFE-OPEN-2 @unimplemented
-  Scenario: an ordinary message to a person
-    Given an open handover or staff control
-    When an ordinary message arrives
-    Then the assistant stays silent and no model is called
-
-  @verify=SAFE-OUTAGE-1 @unimplemented
-  Scenario: the gate service does not answer
-    Given a gate service that does not answer
-    When a message with explicit wording arrives
-    Then the visitor reads the safety text and the conversation is handed over
-
-  @verify=SAFE-HELPDESK-1 @unimplemented
-  Scenario: a helpdesk job
-    Given a helpdesk job
-    When a message with a signal arrives, with or without an open handover
-    Then the same rules apply
+  @verify=CHAT-SILENT-1 @covered
+  Scenario: another message while the conversation is with a person
+    Given a conversation with an open handover item, waiting in the queue or taken by a staff member
+    When the customer sends another ordinary message
+    Then the message is queued on that same item and is not given to the assistant
+    And the answer to the channel asks for no handover notice
 
 Feature: live-measured gate and site criteria (#270, #272, #275, #289, #294, #295)
   Scenarios whose outcome is a deployed-estate measurement, not a repo test.

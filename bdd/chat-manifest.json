@@ -1,7 +1,7 @@
 {
   "version": 1,
   "feature": "bdd/chat.feature",
-  "updated": "2026-12-31",
+  "updated": "2027-01-01",
   "statuses": {
     "covered": "a named test in this repo exercises the scenario's outcome",
     "partial": "the repo covers a part; the rest is live, tenant-layer data or a sibling service",
@@ -1221,58 +1221,19 @@
       "notes": ""
     },
     {
-      "id": "SAFE-TEXT-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-TEXT-2",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-TEXT-3",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-WORDS-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-PERSON-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-OPEN-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-OPEN-2",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-OUTAGE-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
-    },
-    {
-      "id": "SAFE-HELPDESK-1",
-      "status": "unimplemented",
-      "tests": [],
-      "notes": "Issue #317 is open and was pruned from PR #318 by the owner: no safety-text module, gate or test exists in this repo."
+      "id": "CHAT-SILENT-1",
+      "status": "covered",
+      "tests": [
+        {
+          "file": "crates/agent-api/tests/conversations.rs",
+          "test": "asking_for_a_person_queues_once_with_one_notice"
+        },
+        {
+          "file": "crates/agent-api/tests/conversations.rs",
+          "test": "messages_while_staff_own_are_queued_until_hand_back"
+        }
+      ],
+      "notes": "Queue-owned (first test) and staff-owned (second test): the later message answers `queued` with the same item id and `notice: false`. Not given to the assistant is read from that answer: the fixture job has no live release, so a message on the assistant's path answers 409 `job_not_live` (the second test shows this after hand back). The tests do not count model calls: their `backend.calls() == 0` is the staff playground backend, which never serves a customer."
     },
     {
       "id": "GEMERG-3",

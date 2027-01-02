@@ -16,6 +16,7 @@ type DelayOpts = { minDelayMs?: number; maxDelayMs?: number; maxRetryAfterMs?: n
 type OpenOpts = {
 	url: string | ((lastEventId: string) => string);
 	fetch: (url: string, init: RequestInit) => Promise<unknown>;
+	headers?: () => Record<string, string>;
 	onEvent?: (ev: StreamEvent) => void;
 	onFatal?: (status: number) => void;
 	minDelayMs?: number;
@@ -125,7 +126,7 @@ describe('webchat stream client reconnect loop', () => {
 		});
 		const fatal = vi.fn();
 		const handle = SC.open({
-			url: 'https://chat.example/events?token=t',
+			url: 'https://chat.example/events',
 			fetch,
 			onEvent: vi.fn(),
 			onFatal: fatal,
@@ -191,8 +192,7 @@ describe('webchat stream client reconnect loop', () => {
 		const fatal = vi.fn();
 		const handle = SC.open({
 			url: (lastId: string) =>
-				'https://chat.example/events?token=t' +
-				(lastId ? '&last_event_id=' + encodeURIComponent(lastId) : ''),
+				'https://chat.example/events' + (lastId ? '?last_event_id=' + encodeURIComponent(lastId) : ''),
 			fetch,
 			onEvent: (ev) => events.push(ev),
 			onFatal: fatal,
@@ -205,8 +205,32 @@ describe('webchat stream client reconnect loop', () => {
 		// the stream ended cleanly; a reconnect goes out after the minimum backoff with the cursor
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(calls).toHaveLength(2);
-		expect(calls[1]).toBe('https://chat.example/events?token=t&last_event_id=msg%2Fabc');
+		expect(calls[1]).toBe('https://chat.example/events?last_event_id=msg%2Fabc');
 		expect(fatal).toHaveBeenCalledWith(403);
+		handle.close();
+	});
+
+	it('sends the caller headers, read again on every reconnect', async () => {
+		vi.useFakeTimers();
+		const sent: unknown[] = [];
+		const responses = [reply(503), reply(403)];
+		const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+			sent.push(init.headers);
+			return responses.shift();
+		});
+		let token = 'one';
+		const handle = SC.open({
+			url: 'https://chat.example/events',
+			headers: () => ({ 'x-webchat-token': token }),
+			fetch,
+		});
+		await tick();
+		token = 'two';
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(sent).toEqual([
+			{ 'x-webchat-token': 'one', accept: 'text/event-stream' },
+			{ 'x-webchat-token': 'two', accept: 'text/event-stream' },
+		]);
 		handle.close();
 	});
 

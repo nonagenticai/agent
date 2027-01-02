@@ -209,6 +209,13 @@ const LANGUAGE_WORDS: [(&str, &str); 6] = [
 /// language not carried here. The tags are the primary subtags gate B6's options use; callers apply the result
 /// only when the job serves that language ([`message_language`]).
 pub fn detect_language(text: &str) -> Option<String> {
+    detect_language_scored(text).map(|(tag, _)| tag)
+}
+
+/// [`detect_language`] with the strength of its evidence: the count of letters in the script (at least 2), else
+/// the highest word score. A word score of 1 against 0 is a single word — possibly shared or a loan word — and is
+/// weak; a score of 2 or more, or any script match, is clear.
+fn detect_language_scored(text: &str) -> Option<(String, usize)> {
     let mut latin = 0usize;
     let mut hebrew = 0usize;
     let mut arabic = 0usize;
@@ -249,7 +256,7 @@ pub fn detect_language(text: &str) -> Option<String> {
         && *count >= 2
         && *count >= latin
     {
-        return Some(tag.to_string());
+        return Some((tag.to_string(), *count));
     }
     if latin == 0 {
         return None;
@@ -292,24 +299,52 @@ pub fn detect_language(text: &str) -> Option<String> {
     {
         bump(&mut scores, "pl", 2);
     }
-    if lower.contains('ç') || lower.contains('œ') || lower.contains('ë') || lower.contains('ï')
-    {
+    if lower.contains('ç') || lower.contains('œ') {
         bump(&mut scores, "fr", 2);
+    }
+    // ë and ï are French and Dutch ("Noël", "België", "geïnteresseerd") and stand in names and loan words of any
+    // language ("Zoë", "naïve"): on their own they name no language, they only strengthen the one a word of its own
+    // points to ("de" is both French and Dutch, "is" both Dutch and English)
+    if lower.contains('ë') || lower.contains('ï') {
+        let words = |lang: &str| {
+            LANGUAGE_WORDS
+                .iter()
+                .filter(move |(l, _)| *l == lang)
+                .flat_map(|(_, words)| words.split_whitespace())
+                .filter(|w| tokens.contains(w))
+                .collect::<Vec<_>>()
+        };
+        let (french, dutch, english) = (words("fr"), words("nl"), words("en"));
+        if french.iter().any(|w| !dutch.contains(w)) {
+            bump(&mut scores, "fr", 1);
+        } else if dutch.iter().any(|w| !english.contains(w)) {
+            bump(&mut scores, "nl", 1);
+        }
     }
     scores.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     let (lang, best) = scores[0];
     let second = scores.get(1).map_or(0, |(_, n)| *n);
     if best > 0 && best > second {
-        Some(lang.to_string())
+        Some((lang.to_string(), best))
     } else {
         None
     }
 }
 
-/// The language of a visitor message when the job serves it: a valid gate B6 answer naming a served language
-/// (`b6`, the answer's option key — `other` names none) wins; else [`detect_language`] of `text`, when the job
-/// serves that language. `None` when the job serves no language list, the message's language cannot be told, or it
-/// is not served.
+/// The language of a visitor message when the job serves it: clear evidence in the message itself —
+/// [`detect_language_scored`] of `text`: the writing system (Hebrew, Arabic, Cyrillic, Chinese) or a word score of
+/// 2 or more (en, nl, de, fr, es, pl) — decides when the job serves that language. A weak word score (1 against
+/// 0: a single word, possibly a shared or loan word) yields to a gate B6 answer that names another served
+/// language. Else a valid gate B6 answer naming a served language (`b6`, the answer's option key — `other` names
+/// none) is the fallback for text the detector cannot place. `None` when the job serves no language list, the
+/// message's language is unknown or not served, or the text is undecidable and B6 names no served language.
+///
+/// The message's own words beat B6 because the model's guess can be wrong — measured live 2027-01-01: B6
+/// answered "Arabic" at 0.92 for the Hebrew "כמה זה עולה?" and at 0.97 for the English "What is included in the
+/// Merqi Starter plan?", and the reply came back in Arabic both times — and because the newest B6 answer can come
+/// from an earlier message of the conversation (a handover request skips the gates: an English question then
+/// "Kan ik met iemand spreken?" gave an English handover notice). A B6 answer naming a script language (he, ar,
+/// ru, zh) whose letters do not appear in the message at all is impossible and is ignored.
 pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Option<String> {
     let served: Vec<String> = served
         .iter()
@@ -319,13 +354,55 @@ pub fn message_language(text: &str, served: &[String], b6: Option<&str>) -> Opti
     if served.is_empty() {
         return None;
     }
-    if let Some(tag) = b6.and_then(language_tag)
-        && let Some(found) = served.iter().find(|s| s.as_str() == tag.as_str())
-    {
+    let b6 = b6
+        .and_then(language_tag)
+        .filter(|tag| has_script(text, tag));
+    let b6_served = b6
+        .as_ref()
+        .and_then(|tag| served.iter().find(|s| s.as_str() == tag.as_str()));
+    let Some((tag, score)) = detect_language_scored(text) else {
+        return b6_served.cloned();
+    };
+    let Some(found) = served.iter().find(|s| s.as_str() == tag.as_str()) else {
+        // the message's language is clear and the job does not serve it: a model guess is no more right
+        return None;
+    };
+    if score >= 2 {
         return Some(found.clone());
     }
-    let tag = detect_language(text)?;
-    served.into_iter().find(|s| *s == tag)
+    // one word against no word is weak: a B6 answer naming another served language stands
+    match b6_served {
+        Some(other) if other.as_str() != found.as_str() => Some(other.clone()),
+        _ => Some(found.clone()),
+    }
+}
+
+/// Whether `text` has at least one letter in the writing system of the script language `tag` (he, ar, ru, zh);
+/// any other tag is not a script language and has nothing to prove. Used to discard a B6 answer that names a
+/// script the message is not written in (live 2027-01-01: B6 answered Arabic at 0.97 for Latin-script messages).
+fn has_script(text: &str, tag: &str) -> bool {
+    if !matches!(tag, "he" | "ar" | "ru" | "zh") {
+        return true;
+    }
+    text.chars().any(|c| {
+        let u = c as u32;
+        match tag {
+            "he" => (0x0590..=0x05FF).contains(&u),
+            "ar" => {
+                (0x0600..=0x06FF).contains(&u)
+                    || (0x0750..=0x077F).contains(&u)
+                    || (0x08A0..=0x08FF).contains(&u)
+                    || (0xFB50..=0xFDFF).contains(&u)
+                    || (0xFE70..=0xFEFF).contains(&u)
+            }
+            "ru" => (0x0400..=0x04FF).contains(&u),
+            _ => {
+                (0x3400..=0x4DBF).contains(&u)
+                    || (0x4E00..=0x9FFF).contains(&u)
+                    || (0xF900..=0xFAFF).contains(&u)
+            }
+        }
+    })
 }
 
 /// The reply locale of a turn: the visitor's message language when the job serves more than one language (the job
@@ -2025,6 +2102,132 @@ mod tests {
         assert_eq!(detect_language("こんにちは"), None);
     }
 
+    /// ë and ï are no evidence of French on their own: Dutch uses both, and names and loan words carry them anywhere.
+    #[test]
+    fn a_diaeresis_alone_does_not_make_a_message_french() {
+        for (text, want) in [
+            ("Ik ben geïnteresseerd", Some("nl")),
+            ("Leveren jullie in België?", Some("nl")),
+            ("De winkel in België", Some("nl")),
+            ("What is the naïve approach?", Some("en")),
+            ("My name is Zoë", Some("en")),
+            // "I" and "am" are also Polish and German words: undecidable, so the caller's fallback applies
+            ("I am Zoë", None),
+            ("Zoë", None),
+            // French stays French, with and without the letters
+            ("Livraison en Israël ?", Some("fr")),
+            ("Est-ce que vous êtes ouverts à Noël ?", Some("fr")),
+            ("Livrez-vous en Israël ?", Some("fr")),
+            ("Combien ça coûte ?", Some("fr")),
+            ("Je voudrais parler avec une personne", Some("fr")),
+        ] {
+            assert_eq!(detect_language(text).as_deref(), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_writing_system_beats_a_wrong_language_gate_answer() {
+        let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // live 2027-01-01: B6 answered "Arabic" (0.92) for a Hebrew message; the script is certain
+        assert_eq!(
+            message_language("כמה זה עולה?", &merqi, Some("ar")).as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            message_language("كم يكلف؟", &merqi, Some("he")).as_deref(),
+            Some("ar")
+        );
+        assert_eq!(
+            reply_locale(Some("כמה זה עולה?"), &merqi, Some("ar"), Some("en")).as_deref(),
+            Some("he")
+        );
+        // live 2027-01-01: B6 answered "Arabic" (0.97) for an English question; the word score is clear
+        assert_eq!(
+            message_language(
+                "What is included in the Merqi Starter plan?",
+                &merqi,
+                Some("ar")
+            )
+            .as_deref(),
+            Some("en")
+        );
+        // live 2027-01-01: the newest B6 answer can be from an earlier message (a handover request skips the
+        // gates): an English question then a Dutch handover request must get the Dutch notice
+        assert_eq!(
+            message_language("Kan ik met iemand spreken?", &merqi, Some("en")).as_deref(),
+            Some("nl")
+        );
+        assert_eq!(
+            reply_locale(
+                Some("Kan ik met iemand spreken?"),
+                &merqi,
+                Some("en"),
+                Some("en")
+            )
+            .as_deref(),
+            Some("nl")
+        );
+        assert_eq!(
+            message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("de")
+        );
+        // text the detector cannot place falls back to the B6 answer
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
+            Some("fr")
+        );
+        assert_eq!(
+            message_language("Merqi", &merqi, Some("en")).as_deref(),
+            Some("en")
+        );
+        // a weak one-word score (1 against 0) yields to a B6 answer naming another served language
+        assert_eq!(
+            message_language("Preis", &merqi, Some("fr")).as_deref(),
+            Some("fr")
+        );
+        assert_eq!(
+            message_language("Preis", &merqi, Some("other")).as_deref(),
+            Some("de")
+        );
+        // a diaeresis is not French evidence: a Dutch message with "België" has a clear Dutch score
+        assert_eq!(
+            message_language("Leveren jullie in België?", &merqi, Some("fr")).as_deref(),
+            Some("nl")
+        );
+    }
+
+    #[test]
+    fn a_script_language_b6_answer_without_that_script_is_ignored() {
+        let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        // Latin text: a B6 answer naming a script the message is not written in is impossible
+        assert_eq!(
+            message_language("Pricing?", &merqi, Some("ar")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            message_language("Pricing?", &merqi, Some("ru")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(message_language("Hallo", &merqi, Some("ar")), None);
+        assert_eq!(message_language("Merqi", &merqi, Some("he")), None);
+        // with the script present the B6 answer is kept (the detector still decides Hebrew text)
+        assert_eq!(
+            message_language("כמה זה עולה?", &merqi, Some("ar")).as_deref(),
+            Some("he")
+        );
+        // a Latin B6 answer on undecidable Latin text still stands
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
+            Some("fr")
+        );
+    }
+
     #[test]
     fn a_served_message_language_beats_the_session_locale_but_not_an_english_only_job() {
         let merqi: Vec<String> = ["en", "nl", "fr", "de", "es", "pl", "ar", "he"]
@@ -2045,9 +2248,13 @@ mod tests {
             message_language("Kan ik met iemand spreken?", &merqi, None).as_deref(),
             Some("nl")
         );
-        // a valid B6 answer (its option key) wins over the text
+        // the message's own words beat a wrong B6 answer; B6 is the fallback for text the detector cannot place
         assert_eq!(
             message_language("Was kostet das?", &merqi, Some("fr")).as_deref(),
+            Some("de")
+        );
+        assert_eq!(
+            message_language("Hallo", &merqi, Some("fr")).as_deref(),
             Some("fr")
         );
         // the visitor's message language is the reply locale when the job serves it; session locale is the fallback

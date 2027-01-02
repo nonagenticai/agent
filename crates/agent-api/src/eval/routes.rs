@@ -1461,7 +1461,7 @@ async fn start_run(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(run_id) = existing {
-        let run = store::get_run(&mut tx, inst.id, run_id).await?;
+        let mut run = store::get_run(&mut tx, inst.id, run_id).await?;
         if run.version_id != version.id {
             return Err(ApiError::Conflict(
                 "variant_taken",
@@ -1470,6 +1470,25 @@ async fn start_run(
         }
         // A partial run is resumable: only a terminal status skips execution.
         if !matches!(run.status.as_str(), "complete" | "void" | "cancelled") {
+            // A run its ceiling stopped resumes under a higher one. A climb round keeps the ceiling its plan signed.
+            if let Some(ceiling) = input.cost_ceiling_cents
+                && run.round == 0
+                && run.cost_ceiling_cents != Some(ceiling)
+            {
+                store::set_run_ceiling(&mut tx, run.id, ceiling).await?;
+                let previous = run.cost_ceiling_cents.replace(ceiling);
+                audit::record(
+                    &mut tx,
+                    &j.t.actor(),
+                    Event::new("eval.run.start", "eval_run", run.id.to_string())
+                        .job(&j.job_key)
+                        .detail("instrument", inst.id.to_string())
+                        .detail("run", run.id.to_string())
+                        .detail("cost_ceiling_cents", ceiling)
+                        .detail("previous_cost_ceiling_cents", previous),
+                )
+                .await?;
+            }
             store::execute_run(&mut tx, &ctx, &inst, &version, &run).await?;
         }
         let run = store::get_run(&mut tx, inst.id, run_id).await?;
@@ -2805,8 +2824,9 @@ struct HumanIn {
 }
 
 /// `POST …/runs/{run_id}/results/{case_id}/{rep}/human` — a person scores a `pending_label` result for one human
-/// metric of the instrument. A slot that is not `pending_label` is 409 `not_pending_label`; the slot becomes `ok`
-/// with the human score in its grade map (the report then counts it).
+/// metric of the instrument, into the slot's grade map. The slot stays `pending_label` until every human metric has a
+/// score, then becomes `ok` (the report then counts it); a slot that is not `pending_label` is 409
+/// `not_pending_label`. `human_score` holds the completing score (0315 keeps it NULL on a pending slot).
 async fn set_human_score(
     JobRequires(j, _): JobRequires<role::JobDesigner>,
     State(st): State<AppState>,
@@ -2861,7 +2881,7 @@ async fn set_human_score(
     };
     let row: Option<(String, Value, Value)> = sqlx::query_as(
         "SELECT status, grade, explanation FROM eval_case_result \
-         WHERE run_id = $1 AND case_id = $2 AND rep = $3",
+         WHERE run_id = $1 AND case_id = $2 AND rep = $3 FOR UPDATE",
     )
     .bind(run.id)
     .bind(case.id)
@@ -2889,15 +2909,18 @@ async fn set_human_score(
         metric.key.clone(),
         json!({"human": true, "by": j.t.caller.sub}),
     );
+    let all_scored = humans.iter().all(|m| grade_map.contains_key(&m.key));
+    let status = if all_scored { "ok" } else { "pending_label" };
     let grade = Value::Object(grade_map);
     let explanation = Value::Object(expl_map);
     sqlx::query(
-        "UPDATE eval_case_result SET status = 'ok', grade = $1, explanation = $2, human_score = $3 \
-         WHERE run_id = $4 AND case_id = $5 AND rep = $6 AND status = 'pending_label'",
+        "UPDATE eval_case_result SET status = $1, grade = $2, explanation = $3, human_score = $4 \
+         WHERE run_id = $5 AND case_id = $6 AND rep = $7 AND status = 'pending_label'",
     )
+    .bind(status)
     .bind(&grade)
     .bind(&explanation)
-    .bind(input.score)
+    .bind(all_scored.then_some(input.score))
     .bind(run.id)
     .bind(case.id)
     .bind(rep_no)
@@ -2923,7 +2946,7 @@ async fn set_human_score(
         "run_id": run.id,
         "case_id": case.id,
         "rep": rep_no,
-        "status": "ok",
+        "status": status,
         "metric": metric.key,
         "human_score": input.score,
         "grade": grade,

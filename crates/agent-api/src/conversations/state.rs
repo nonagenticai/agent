@@ -259,8 +259,9 @@ pub async fn latest_customer_text(
 }
 
 /// The latest gate B6 (language) answer of a conversation: its option key (`de`, `nl`, …, or `other`), when one
-/// was recorded in the last half hour (the turn's own gate check runs seconds before its answer; an older answer
-/// belongs to another turn, whose message may have been in another language).
+/// was recorded in the last half hour. It is only the fallback for a message the deterministic detector cannot
+/// place ([`crate::knowledge::kinds::message_language`]): a handover request skips the gates, so the newest B6
+/// answer can belong to an earlier message of the conversation.
 pub async fn language_answer(
     conn: &mut PgConnection,
     conversation: &str,
@@ -276,10 +277,10 @@ pub async fn language_answer(
     .await?)
 }
 
-/// The reply locale of a conversation's turn: the visitor's message language when the job serves it (the latest
-/// B6 gate answer first, else deterministic detection; [`crate::knowledge::kinds::reply_locale`]), else the
-/// conversation's session/interaction [`locale`]. `text`: the turn's message when known; `None` reads the newest
-/// customer message of the conversation.
+/// The reply locale of a conversation's turn: the visitor's message language when the job serves it (the message's
+/// own script or clear word score first, else the latest B6 gate answer;
+/// [`crate::knowledge::kinds::reply_locale`]), else the conversation's session/interaction [`locale`]. `text`:
+/// the turn's message when known; `None` reads the newest customer message of the conversation.
 pub async fn reply_locale(
     conn: &mut PgConnection,
     conversation: &str,

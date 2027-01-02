@@ -137,6 +137,7 @@ async fn run(st: &AppState, p: Point<'_>) -> GateVerdict {
             activity: p.activity,
             conversation_id: Some(p.conversation_id),
             case_id: p.case_id,
+            eval_run_id: None,
         },
         log: Some(LogAt {
             case: &p.design.case,
