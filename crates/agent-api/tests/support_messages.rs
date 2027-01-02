@@ -430,7 +430,9 @@ async fn a_note_is_never_in_the_worker_handover_excerpt() {
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     c.verify_all().await;
-    let (id, _) = c.customer_case("wc-1", "wc-1-1", "My parcel is late").await;
+    let (id, _) = c
+        .customer_session_case("wc-1", "wc-1-1", "My parcel is late")
+        .await;
     let (s, b) = c
         .send_message(&id, "u-agent", "note", "internal-vip customer", None)
         .await;

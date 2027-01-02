@@ -332,13 +332,14 @@ pub const IDENTITY_UNAVAILABLE: &str = "state_unavailable";
 
 /// Write the identity an IAM procedure established, in the caller's transaction (the runner's declared-output
 /// transaction): conversation state `subject`/`email`/`name` with `identity_source = iam`, `identity_strength`, the
-/// web chat session row (when the conversation has one) and one audit row. Never a value
+/// web chat session row (when the conversation has one and is now verified) and one audit row. Never a value
 /// in a log line, an audit detail or a metric: the audit carries the procedure, the strength, the step and the
 /// previous source only.
 ///
 /// One conversation is one person (owner 2026-11-01): a produced subject that differs from the conversation's
 /// existing one is [`IDENTITY_CONFLICT`] and nothing changes. The same subject refreshes email/name. The strength
-/// never goes down: a verified conversation refreshed by an identified procedure stays verified.
+/// never goes down: a verified conversation, whatever verified it, stays verified when an identified procedure
+/// refreshes it.
 pub async fn upgrade_identity(
     conn: &mut PgConnection,
     upgrade: IdentityUpgrade<'_>,
@@ -386,8 +387,13 @@ pub async fn upgrade_identity(
         .map(str::to_owned)
         .or_else(|| text(state::EMAIL));
     let previous_source = text(state::IDENTITY_SOURCE);
-    // the strength of the conversation: verified stays verified whatever refreshes it
-    let previous_strength = text(state::IDENTITY_STRENGTH).map(|s| strength_of(&s));
+    // the strength of the conversation: verified stays verified whatever refreshes it. Only an IAM identity stores a
+    // strength; the other known sources (an assertion, a staff pick) are verified without one
+    let previous_strength = if state::known_subject(&state).is_some() {
+        Some(IdentityStrength::Verified)
+    } else {
+        text(state::IDENTITY_STRENGTH).map(|s| strength_of(&s))
+    };
     let strength = match previous_strength {
         Some(prev) if prev.level() > strength.level() => prev,
         _ => strength,
@@ -417,21 +423,24 @@ pub async fn upgrade_identity(
     )
     .await
     .map_err(|_| IDENTITY_UNAVAILABLE)?;
-    // a web chat session keeps the identity over a reload: the session row is the authority (0183). A different
-    // ref is never overwritten.
-    sqlx::query(
-        "UPDATE web_chat_session \
-            SET customer_ref = $2, \
-                customer_email = COALESCE($3, customer_email), \
-                identified_at = COALESCE(identified_at, clock_timestamp()) \
-          WHERE conversation_id = $1 AND (customer_ref IS NULL OR customer_ref = $2)",
-    )
-    .bind(conversation)
-    .bind(&subject)
-    .bind(email.as_deref())
-    .execute(&mut *conn)
-    .await
-    .map_err(|_| IDENTITY_UNAVAILABLE)?;
+    // a web chat session keeps a VERIFIED identity over a reload: the session row is the authority (0183), and a
+    // customer on it is read as a verified one. A person who is only identified is known in conversation state alone.
+    // A different ref is never overwritten.
+    if strength == IdentityStrength::Verified {
+        sqlx::query(
+            "UPDATE web_chat_session \
+                SET customer_ref = $2, \
+                    customer_email = COALESCE($3, customer_email), \
+                    identified_at = COALESCE(identified_at, clock_timestamp()) \
+              WHERE conversation_id = $1 AND (customer_ref IS NULL OR customer_ref = $2)",
+        )
+        .bind(conversation)
+        .bind(&subject)
+        .bind(email.as_deref())
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| IDENTITY_UNAVAILABLE)?;
+    }
     audit::record(
         conn,
         &crate::audit::Actor::agent(actor_role),

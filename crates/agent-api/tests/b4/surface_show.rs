@@ -11,10 +11,12 @@ use agent_api::runtime::Env;
 use agent_api::runtime::design::DesignCache;
 use agent_api::runtime::domain::{OpCall, OpState};
 use agent_api::runtime::runner::Runner;
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::b4::design::put_target;
 use crate::b4::flow::{self, Fx};
+use crate::common::{self, design_contract, insert_user, json as req, person, send};
 use crate::redis_env as r;
 
 /// `(surfaceId, envelopes, dataModel)` of a stored surface, read as the owner (RLS bypassed).
@@ -38,7 +40,7 @@ fn template() -> Value {
         "key": "licence_estimate",
         "description": "An estimated licence price",
         "slots": {
-            "seats": {"type": "integer", "required": true, "min": 1.0, "max": 2000.0},
+            "seats": {"type": "integer", "required": true, "min": 1, "max": 2000},
             "plan": {"type": "enum", "values": ["basic", "pro"]}
         },
         "components": [
@@ -47,6 +49,53 @@ fn template() -> Value {
             {"id": "seats", "component": "Text", "text": {"@path": "/seats"}}
         ]
     })
+}
+
+/// @verify=surface-template-refused-catalog: a component outside the Basic Catalog is refused at authoring
+/// @verify=surface-template-refused-graph: a dangling child reference is refused
+/// The designer's save over HTTP: a refused template writes no row, and the same template without the fault does.
+#[tokio::test]
+async fn a_refused_template_save_is_422_and_writes_no_row() {
+    let e = common::env().await;
+    let f = design_contract::new_job(&e).await;
+    let sub = format!("u-surface-{}", f.tenant.simple());
+    insert_user(&e.owner, &sub, f.tenant, "job_designer").await;
+    let tok = person(&sub, &[]);
+    let uri = format!(
+        "/api/jobs/{}/surface-templates/licence_estimate",
+        f.job.job_key
+    );
+    let save = async |body: Value| send(&e.app, req("PUT", &uri, Some(&tok), body)).await;
+    let rows = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM job_overlay_row WHERE job_id = $1 AND object = 'surface_template'",
+        )
+        .bind(f.job.job_id)
+        .fetch_one(&e.owner)
+        .await
+        .unwrap()
+    };
+
+    let mut chart = template();
+    chart["components"][1]["component"] = json!("Chart");
+    let mut dangling = template();
+    dangling["components"][0]["children"] = json!(["title", "seats", "cta"]);
+    for (body, names) in [(chart, "Chart"), (dangling, "cta")] {
+        let (s, b) = save(body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert_eq!(b["error"]["code"], json!("invalid_surface_template"), "{b}");
+        assert!(
+            b["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(names)),
+            "the refusal names {names}: {b}"
+        );
+        assert_eq!(rows().await, 0, "{names}: nothing is written");
+    }
+
+    let (s, b) = save(template()).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(rows().await, 1);
 }
 
 /// The fixture, its target selection, the authored template, a web-chat conversation with its customer ref and the

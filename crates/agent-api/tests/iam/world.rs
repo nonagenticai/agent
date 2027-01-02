@@ -667,6 +667,7 @@ impl World {
         let mut e = common::env_with(|v| {
             v.extend(vars);
             conv::with_keys(v);
+            v.insert("EDGE_INTERNAL_KEY".into(), conv::EDGE_KEY.into());
             provider_keys(v);
             if webhooks {
                 v.insert("INTERACTION_WEBHOOK_KEY".into(), webhook_key());

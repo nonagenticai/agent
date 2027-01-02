@@ -14,9 +14,11 @@ use agent_api::runtime::design::DesignCache;
 use agent_api::runtime::domain::{OP_CALL, OpCall};
 use agent_api::runtime::runner::Runner;
 use agent_api::runtime::{Env, Envelope, Scope};
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use super::world::*;
+use crate::common::{conv, json as req, send};
 
 /// The serving tool: `party_id` is the conversation's subject.
 fn serving_policy() -> Value {
@@ -114,6 +116,51 @@ async fn anonymous_conversation(w: &World, conv: &str, case: &str) -> String {
     .await
     .unwrap();
     placeholder
+}
+
+/// The wire ref of [`anonymous_conversation`]'s conversation, as its first inbound message stores it.
+async fn wire_ref(w: &World, conv: &str) {
+    sqlx::query(
+        "INSERT INTO channel_conversation_refs \
+            (tenant_id, job_id, conversation_id, side, item_id, channel, external_id, route, updated_at) \
+         VALUES ($1, $2, $3, 'customer', NULL, 'web_chat', 'wire-a6', '{}'::jsonb, now())",
+    )
+    .bind(w.f.tenant)
+    .bind(w.f.job.job_id)
+    .bind(conv)
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+}
+
+/// One web chat message of the session whose token is `token`, in the conversation of [`wire_ref`], through the
+/// edge's inbound route: accepted and stored, not answered.
+async fn inbound(w: &World, token: &str, msg: &str, text: &str) -> (StatusCode, Value) {
+    let (sid, binding): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "SELECT id, binding_id FROM web_chat_session WHERE token_hash = sha256($1::text::bytea)",
+    )
+    .bind(token)
+    .fetch_one(&w.e.owner)
+    .await
+    .unwrap();
+    let body = json!({
+        "kind": "web_chat", "external_id": "wk_test", "binding_id": binding, "tenant": w.f.tenant,
+        "job_id": w.f.job.job_id, "job_key": w.f.job.job_key,
+        "conversation": {"channel": "web_chat", "id": "wire-a6", "route": {}},
+        "message_id": msg, "party": {"id": format!("wc:{sid}"), "verified": false}, "text": text,
+        "session_token": token, "ip_hash": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"ip")),
+        "accept_only": true,
+    });
+    send(
+        &w.e.app,
+        req(
+            "POST",
+            "/api/internal/channel/inbound",
+            Some(conv::EDGE_KEY),
+            body,
+        ),
+    )
+    .await
 }
 
 fn call(case: &str, conv: &str, step: &str, input: Value) -> OpCall {
@@ -387,14 +434,143 @@ async fn an_identified_procedure_makes_a_known_person_but_not_a_verified_custome
     assert_eq!(conv.identified_subject(), Some(CUSTOMER));
     assert_eq!(conv.known_customer(), None);
 
-    // the web chat session keeps the person (a reload is a known person, not a stranger)
-    let ref_: Option<String> = sqlx::query_scalar(
-        "SELECT customer_ref FROM web_chat_session WHERE conversation_id = 'conv-a6i'",
+    // the web chat session does not carry the person: a customer on the session row is a verified one
+    let session: (Option<String>, Option<String>, bool) = sqlx::query_as(
+        "SELECT customer_ref, customer_email, identified_at IS NOT NULL FROM web_chat_session \
+          WHERE conversation_id = 'conv-a6i'",
     )
     .fetch_one(&w.e.owner)
     .await
     .unwrap();
-    assert_eq!(ref_.as_deref(), Some(CUSTOMER));
+    assert_eq!(session, (None, None, false));
+
+    // the same session's next message continues the conversation and verifies nobody
+    wire_ref(&w, "conv-a6i").await;
+    conv::serve(&w.e.state, f.tenant, &f.job.job_key, Env::Test).await;
+    let (s, b) = inbound(&w, "t", "m-2", "and my other orders?").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        (b["status"].as_str(), b["conversation_id"].as_str()),
+        (Some("accepted"), Some("conv-a6i")),
+        "{b}"
+    );
+    let mut tx = store::begin_job(&w.e.state.db, f.tenant, f.job.job_id)
+        .await
+        .unwrap();
+    let conv = store::conversation_or_404(&mut tx, "conv-a6i")
+        .await
+        .unwrap();
+    let state_now = state::load(&mut tx, "conv-a6i").await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(conv.identity_source.as_deref(), Some(state::SOURCE_IAM));
+    assert_eq!(conv.identity_strength.as_deref(), Some("identified"));
+    assert_eq!(conv.identity_level(), 1);
+    assert_eq!(conv.known_customer(), None);
+    assert_eq!(state::known_subject(&state_now), None);
+    assert_eq!(state::identified_subject(&state_now), Some(CUSTOMER));
+    let again = call("CS-962", "conv-a6i", "s4", json!({}));
+    runner(&w)
+        .await
+        .on_call(
+            Envelope::new(
+                &format!("order-support.anything_else.{OP_CALL}"),
+                "orchestrator",
+                "CS-962",
+                &again,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (state, code, detail) = outcome(&w, &again.call_id).await;
+    assert_eq!(
+        (state.as_str(), code.as_deref()),
+        ("denied", Some("identity_required")),
+        "{detail:?}"
+    );
+    assert!(!w.sys.paths().iter().any(|p| p == "/order/list"));
+
+    // the person's conversation is theirs through its session only: another session is refused
+    sqlx::query(
+        "INSERT INTO web_chat_session (tenant_id, job_id, binding_id, token_hash, origin, ip_hash, expires_at) \
+         SELECT tenant_id, job_id, binding_id, sha256('u'::bytea), origin, ip_hash, expires_at \
+           FROM web_chat_session WHERE conversation_id = 'conv-a6i'",
+    )
+    .execute(&w.e.owner)
+    .await
+    .unwrap();
+    let (s, b) = inbound(&w, "u", "m-3", "hello").await;
+    assert_eq!(
+        (s.as_u16(), b["error"]["code"].as_str()),
+        (401, Some("session_invalid")),
+        "{b}"
+    );
+}
+
+/// The strength never goes down, whatever verified the conversation: an `identified` procedure that names the same
+/// person on an assertion-verified conversation leaves it verified. Mutation: reading the previous strength from the
+/// stored key alone, which only an IAM identity has.
+#[tokio::test]
+async fn an_identified_procedure_keeps_a_verified_conversation_verified() {
+    let w = World::build("iam-a6-keeps", say_only(ANSWER), false).await;
+    let f = &w.f;
+    w.wire(f, "test").await;
+    attach_signin(&w, "identified").await;
+    anonymous_conversation(&w, "conv-a6k", "CS-964").await;
+    put_state(&w, "conv-a6k", state::SUBJECT, CUSTOMER).await;
+    put_state(
+        &w,
+        "conv-a6k",
+        state::IDENTITY_SOURCE,
+        state::SOURCE_ASSERTION,
+    )
+    .await;
+
+    // the procedure's lookup step, called directly: it produces the same subject
+    let mut step = call(
+        "CS-964",
+        "conv-a6k",
+        "k1",
+        json!({"email": CUSTOMER_EMAIL, "order_id": TOKEN}),
+    );
+    step.operation = LOOKUP.to_owned();
+    step.agent_role = "procedure".to_owned();
+    step.identity_level = 2;
+    runner(&w)
+        .await
+        .on_call(
+            Envelope::new(
+                &format!("order-support.anything_else.{OP_CALL}"),
+                "orchestrator",
+                "CS-964",
+                &step,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (state, code, detail) = outcome(&w, &step.call_id).await;
+    assert_eq!(
+        (state.as_str(), code.as_deref()),
+        ("ok", None),
+        "{detail:?}"
+    );
+
+    let mut tx = store::begin_job(&w.e.state.db, f.tenant, f.job.job_id)
+        .await
+        .unwrap();
+    let conv = store::conversation_or_404(&mut tx, "conv-a6k")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        conv.identity_source.as_deref(),
+        Some(state::SOURCE_IAM),
+        "the procedure wrote the identity"
+    );
+    assert_eq!(conv.identity_strength.as_deref(), Some("verified"));
+    assert_eq!(conv.identity_level(), 2);
+    assert_eq!(conv.known_customer(), Some(CUSTOMER));
 }
 
 /// The gate is the conversation's IAM strength, not the tool policy: an IAM-`identified` person is refused a level-2

@@ -1681,6 +1681,106 @@ mod tests {
         );
     }
 
+    /// Words that say a colleague has the request or will act on it. An offer ("ask for a colleague", "a colleague can
+    /// explain") is none of them.
+    fn promises_a_colleague(text: &str) -> bool {
+        let t = text.to_lowercase();
+        [
+            "colleague will",
+            "colleague needs to",
+            "to a colleague, who",
+            "passed this",
+            "follow up",
+            "call you back",
+            "get back to you",
+            "be in touch",
+            "will reply",
+        ]
+        .iter()
+        .any(|w| t.contains(w))
+    }
+
+    /// @verify=CHAT-TRUE-1: no reply promises a colleague without a handover
+    #[test]
+    fn a_case_that_ends_without_a_handover_promises_no_colleague() {
+        let types = [
+            "order_status",
+            "delivery_status",
+            "delivery_problem",
+            "track_parcel",
+            "return",
+            "warranty_claim",
+            "payment_error",
+            "payment_errors",
+            "pending_charge",
+            "refund_status",
+            "refund_request",
+            "cancel_order",
+            "redirect",
+            "faq",
+            "complaint_intake",
+            "data_rights",
+            "ticket_status",
+            "gift_card",
+            "request",
+            "",
+        ];
+        let codes = [
+            None,
+            Some("precondition_unmet"),
+            Some("no_matching_order"),
+            Some("no_matching_record"),
+            Some("ineligible:RET-01"),
+            Some("ineligible:WAR-01"),
+            Some("ineligible:PAY-04"),
+            Some("ineligible:DIS-02"),
+            Some("ineligible:ARR-01"),
+            Some("not_cancellable"),
+            Some("choice_required"),
+            Some("input_required"),
+        ];
+        let facts = [
+            json!({}),
+            json!({"order": {"status": "shipped"}}),
+            json!({"payments": {"rows": []}}),
+            json!({"resolved": {"return": {"status": "rejected"}}}),
+            json!({"faq": {"answer": "maybe", "citations": []}}),
+        ];
+        for outcome in [
+            "resolved",
+            "not_eligible",
+            "confirmation_required",
+            "cancelled_offboard",
+        ] {
+            for request_type in types {
+                for code in codes {
+                    for facts in &facts {
+                        for wrote in [false, true] {
+                            let r = res(json!({"case_id": "CS-1", "request_type": request_type,
+                                "outcome": outcome, "code": code, "facts": facts, "wrote": wrote}));
+                            for locale in [None, Some("nl")] {
+                                let text = compose_in(&r, locale);
+                                assert!(
+                                    !promises_a_colleague(&text),
+                                    "{outcome} {request_type} {code:?} wrote={wrote}: {text}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!promises_a_colleague(&with_floor("")));
+        // the same words are found in the replies of a case a colleague does take over
+        for outcome in ["handover", "identity_required", "failed"] {
+            let text = compose(&res(json!({"case_id": "CS-1", "outcome": outcome})));
+            assert!(promises_a_colleague(&text), "{outcome}: {text}");
+        }
+        let step_up =
+            res(json!({"case_id": "CS-1", "outcome": "handover", "code": "step_up_required"}));
+        assert!(promises_a_colleague(&compose(&step_up)));
+    }
+
     /// Live CS-58: a parcel-tracking case answers from the shipment read, else from the order read; a blank field
     /// is never printed.
     #[test]

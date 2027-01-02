@@ -83,7 +83,9 @@ describe('validateTemplate mirrors the server validator', () => {
 			flag: { type: 'boolean', min: 0 },
 		};
 		const errors = validateTemplate(template({ slots }));
-		expect(errors).toContain("slot seats: an integer slot's bound is a whole number");
+		expect(errors).toContain(
+			'slot seats: a slot bound must be a whole number: the stored template stores bounds as integers only',
+		);
 		expect(errors).toContain('slot count: min is above max');
 		expect(errors).toContain('slot plan: the enum value "basic" is declared twice');
 		expect(errors).toContain("slot email: a string slot's max_length is 1..=200");
