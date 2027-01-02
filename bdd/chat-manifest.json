@@ -338,9 +338,13 @@
         {
           "file": "crates/agent-api/src/interaction/surface_template.rs",
           "test": "a_component_outside_the_catalog_is_refused"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_refused_template_save_is_422_and_writes_no_row"
         }
       ],
-      "notes": "Authoring validation unit test."
+      "notes": "The designer's PUT with a Chart component is 422 invalid_surface_template and no row is written; the unit test covers the validator."
     },
     {
       "id": "surface-template-refused-graph",
@@ -349,9 +353,13 @@
         {
           "file": "crates/agent-api/src/interaction/surface_template.rs",
           "test": "a_dangling_child_is_refused"
+        },
+        {
+          "file": "crates/agent-api/tests/b4/surface_show.rs",
+          "test": "a_refused_template_save_is_422_and_writes_no_row"
         }
       ],
-      "notes": ""
+      "notes": "The designer's PUT with the undeclared child cta is 422, the message names cta and no row is written; the unit test covers the validator."
     },
     {
       "id": "surface-show-offered",
@@ -605,9 +613,13 @@
         {
           "file": "crates/agent-api/tests/poppy_routes.rs",
           "test": "a_direct_conversation_opens_linked_to_its_parent"
+        },
+        {
+          "file": "crates/agent-api/tests/poppy_routes.rs",
+          "test": "a_second_open_is_refused_naming_the_first"
         }
       ],
-      "notes": ""
+      "notes": "The second test covers the retry that names the open conversation."
     },
     {
       "id": "poppy-direct-requested-event",
@@ -671,9 +683,17 @@
         {
           "file": "crates/agent-api/tests/authoring/session.rs",
           "test": "answer_question_tool_resolves_blocking_doubt_and_unblocks_accept"
+        },
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "answer_question_refuses_same_turn_questions_and_attachments_only_turns"
+        },
+        {
+          "file": "crates/agent-api/tests/authoring/session.rs",
+          "test": "answer_question_tool_refuses_waive_and_keeps_question_asked"
         }
       ],
-      "notes": ""
+      "notes": "The second test covers the same-turn question and the attachments-only reply, the third the waive request."
     },
     {
       "id": "ja-files.1",
@@ -741,9 +761,17 @@
         {
           "file": "crates/agent-api/tests/authoring/synthesis.rs",
           "test": "draft_proposal_existing_job_emits_journey_draft_and_accept_starts_run"
+        },
+        {
+          "file": "crates/agent-api/tests/authoring/synthesis.rs",
+          "test": "journey_draft_accept_starts_tenant_generator_run"
+        },
+        {
+          "file": "crates/agent-api/tests/authoring/synthesis.rs",
+          "test": "journey_draft_accept_without_generator_service_keeps_proposal_open"
         }
       ],
-      "notes": ""
+      "notes": "The second test covers the stored {run_id, job_key} and the refused roles; the third a failed start that writes no run and leaves the proposal open."
     },
     {
       "id": "ja-portfolio.1",
@@ -1083,9 +1111,13 @@
         {
           "file": "crates/agent-api/src/runtime/reply.rs",
           "test": "an_empty_turn_is_the_help_message_never_empty"
+        },
+        {
+          "file": "crates/agent-api/src/runtime/reply.rs",
+          "test": "a_case_that_ends_without_a_handover_promises_no_colleague"
         }
       ],
-      "notes": "The fixed replies for resolved/not-found/read-only outcomes in reply.rs assert no colleague-follow-up promise; the qualify fixed replies are exercised in the turn::qualify unit tests."
+      "notes": "Every fixed reply of a case that ends without a handover (resolved, not eligible, confirmation, offboarded, over the request types, codes and written/read-only) is searched for promise wording, which the handover and failed replies are shown to contain. The other tests pin the wording. The block text is CHAT-BLOCK-1."
     },
     {
       "id": "CHAT-RATE-1",

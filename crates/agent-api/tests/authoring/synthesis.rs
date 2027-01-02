@@ -2086,6 +2086,7 @@ async fn journey_fixture(with_provider: bool) -> JourneyFixture {
     }
 }
 
+/// @verify=ja-journey.1: an existing-job draft emits a journey draft proposal and accepting it starts a tenant generator run
 /// E2: accepting a journey_draft proposal starts a tenant generator run (scope tenant, tenant_byo,
 /// provider snapshot, steps/stages, audit generator.start) and no design draft_ledger write; the
 /// proposal records the run id in result. Role gates: release_manager lacks job_designer, an observer
@@ -2304,6 +2305,7 @@ async fn journey_draft_accept_starts_tenant_generator_run() {
     assert_eq!(b["proposal"]["accepted_by"], json!("u-admin"), "{b}");
 }
 
+/// @verify=ja-journey.1: an existing-job draft emits a journey draft proposal and accepting it starts a tenant generator run
 /// E2: without a tenant `llm_medium` service row the accept is 503 `unconfigured`;
 /// the transaction rolls back: proposal stays open, no run and no generator.start audit row.
 #[tokio::test]

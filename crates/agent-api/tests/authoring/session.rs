@@ -2082,6 +2082,7 @@ async fn answer_question_tool_resolves_blocking_doubt_and_unblocks_accept() {
     );
 }
 
+/// @verify=ja-doubt.3: an admin chat reply resolves an earlier doubt through the answer_question tool
 /// E1 (security): `answer_question` never waives a doubt — waiving is the admin's action in the
 /// Questions card (the answer endpoint). `waive: true` through the tool is refused and the
 /// question stays `asked` with no reviewer recorded.
@@ -2243,6 +2244,7 @@ async fn answer_question_tool_refuses_string_waive_and_keeps_question_asked() {
     assert!(round2.contains("refused"), "{round2}");
 }
 
+/// @verify=ja-doubt.3: an admin chat reply resolves an earlier doubt through the answer_question tool
 /// E1 (security): a question raised in the same turn cannot be answered by the model itself
 /// (structured question + answer_question in one response), and an attachments-only turn (no
 /// admin text) cannot resolve an earlier doubt.

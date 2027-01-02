@@ -423,6 +423,34 @@ impl Ctx {
     /// conversations, cases and staff — not about answering (D109: only the runtime answers). `(conversation_id,
     /// case_id)`.
     pub async fn customer_case(&self, wc: &str, msg: &str, text: &str) -> (String, String) {
+        self.customer_case_as(wc, msg, text, "cust-1").await
+    }
+
+    /// The same fixture for a conversation a later [`Ctx::inbound`] continues: it opens the web chat session the
+    /// first inbound message would have opened, registers it for `wc` so [`Ctx::inbound`] reuses it, and stores the
+    /// conversation under the session's anonymous placeholder (`wc:<session_id>`) as that first message does.
+    /// `(conversation_id, case_id)`.
+    pub async fn customer_session_case(&self, wc: &str, msg: &str, text: &str) -> (String, String) {
+        let ip = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(wc.as_bytes()));
+        let (sid, tok) = self
+            .session(&ip)
+            .await
+            .expect("a web chat session on the verified binding");
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(wc.to_string(), (sid.clone(), tok, ip));
+        self.customer_case_as(wc, msg, text, &format!("wc:{sid}"))
+            .await
+    }
+
+    async fn customer_case_as(
+        &self,
+        wc: &str,
+        msg: &str,
+        text: &str,
+        customer_id: &str,
+    ) -> (String, String) {
         use agent_api::conversations::store;
         let mut tx = store::begin_job(&self.e.state.db, self.t, self.job)
             .await
@@ -438,7 +466,7 @@ impl Ctx {
             self.job,
             "web_chat",
             &cref,
-            "cust-1",
+            customer_id,
             Some("Femke"),
             "prod",
         )

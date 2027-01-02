@@ -86,9 +86,17 @@ pub struct Slot {
     pub kind: SlotType,
     #[serde(default)]
     pub required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bound"
+    )]
     pub min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_bound"
+    )]
     pub max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
@@ -116,6 +124,41 @@ pub struct SurfaceTemplate {
 
 fn default_catalog() -> String {
     CATALOG.to_owned()
+}
+
+/// A whole, in-range bound is a JSON integer (`2000`), the only shape the canonical row hash
+/// ([`crate::release::hash::row_hash`]) accepts; a fractional or out-of-range bound serializes as a float, which
+/// [`validate_slot`] refuses before it is stored. [`parse`] still reads an integer back into the `f64` field.
+fn serialize_bound<S>(bound: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match bound {
+        Some(v) if whole_int(*v) => serializer.serialize_i64(*v as i64),
+        Some(v) => serializer.serialize_f64(*v),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// A bound the stored template can carry: whole and inside `i64` (the strict upper bound matters — `i64::MAX as
+/// f64` rounds up to `2^63`). `-0.0` is whole and casts to `0`.
+fn whole_int(v: f64) -> bool {
+    v.is_finite()
+        && v.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v)
+}
+
+/// Refuse a bound the stored template cannot carry: the canonical row hash stores integers only.
+fn whole_bounds(slot: &Slot) -> Result<(), String> {
+    for bound in [slot.min, slot.max].into_iter().flatten() {
+        if !whole_int(bound) {
+            return Err(
+                "a slot bound must be a whole number: the stored template stores bounds as integers only"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 impl SurfaceTemplate {
@@ -481,16 +524,13 @@ fn validate_slot(slot: &Slot) -> Result<(), String> {
             if slot.max_length.is_some() || !slot.values.is_empty() {
                 return Err("an integer slot takes min/max only".to_string());
             }
-            for bound in [slot.min, slot.max].into_iter().flatten() {
-                if bound.fract() != 0.0 {
-                    return Err("an integer slot's bound is a whole number".to_string());
-                }
-            }
+            whole_bounds(slot)?;
         }
         SlotType::Number => {
             if slot.max_length.is_some() || !slot.values.is_empty() {
                 return Err("a number slot takes min/max only".to_string());
             }
+            whole_bounds(slot)?;
         }
         SlotType::Boolean => {
             if slot.min.is_some()
@@ -1083,6 +1123,40 @@ mod tests {
             Err(e) => e.message().to_string(),
             Ok(_) => panic!("expected a refusal for {value}"),
         }
+    }
+
+    /// Whole-number bounds round-trip as JSON integers — the only shape the canonical row hash accepts — and read
+    /// back through [`parse`] unchanged.
+    #[test]
+    fn whole_bounds_round_trip_as_integers_and_hash() {
+        let t = parse(&template()).expect("valid");
+        let item = serde_json::to_value(&t).expect("serializes");
+        assert_eq!(item["slots"]["seats"]["min"].as_i64(), Some(1));
+        assert_eq!(item["slots"]["seats"]["max"].as_i64(), Some(2000));
+        crate::release::hash::row_hash(&item, &[]).expect("the stored shape hashes");
+        let back = parse(&item).expect("the stored shape parses");
+        assert_eq!(back.slots["seats"].min, Some(1.0));
+        assert_eq!(back.slots["seats"].max, Some(2000.0));
+    }
+
+    /// A fractional bound is refused for integer and number slots alike, and so is a whole bound outside `i64`:
+    /// the stored template stores integers only.
+    #[test]
+    fn a_fractional_bound_is_refused() {
+        for kind in ["integer", "number"] {
+            let mut value = template();
+            value["slots"]["seats"]["type"] = json!(kind);
+            value["slots"]["seats"]["max"] = json!(2000.5);
+            let msg = refused(value);
+            assert!(msg.contains("whole number"), "{msg}");
+            assert!(msg.contains("integers only"), "{msg}");
+        }
+        let mut big = template();
+        big["slots"]["seats"]["max"] = json!(1e20);
+        assert!(
+            refused(big).contains("whole number"),
+            "a whole out-of-range bound"
+        );
     }
 
     /// @verify=surface-template-refused-catalog: a component outside the Basic Catalog is refused at authoring

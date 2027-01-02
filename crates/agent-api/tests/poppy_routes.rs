@@ -1016,6 +1016,7 @@ async fn a_direct_conversation_opens_linked_to_its_parent() {
     assert_eq!(row_event, event_id);
 }
 
+/// @verify=poppy-direct-open: a direct conversation opens linked to its parent
 #[tokio::test]
 async fn a_second_open_is_refused_naming_the_first() {
     let e = common::env().await;

@@ -438,7 +438,7 @@ async fn asking_for_a_person_queues_once_with_one_notice() {
 #[tokio::test]
 async fn messages_while_staff_own_are_queued_until_hand_back() {
     let c = conv::setup().await;
-    let (id, _) = c.customer_case("wc-1", "m1", "Hi").await;
+    let (id, _) = c.customer_session_case("wc-1", "m1", "Hi").await;
     let (s, b) = c.take(&id, "u-agent", "agent").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["owner"], "user:u-agent");
@@ -773,7 +773,7 @@ async fn runtime(tag: &str) -> Ctx {
 /// A resolved case on web chat conversation `wc` with the agent's request armed (`awaiting_confirmation`): the case id.
 async fn armed(c: &Ctx, wc: &str) -> String {
     let (_, case_id) = c
-        .customer_case(wc, &format!("{wc}-m0"), "Where is my order?")
+        .customer_session_case(wc, &format!("{wc}-m0"), "Where is my order?")
         .await;
     sqlx::query("UPDATE agent_case SET status = 'resolved' WHERE case_id = $1")
         .bind(&case_id)
